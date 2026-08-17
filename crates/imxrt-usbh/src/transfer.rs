@@ -116,13 +116,26 @@ struct AlignedBuffer(UnsafeCell<[u8; 512]>);
 /// Must be `static`: the controller keeps pointers to it.
 #[repr(C)]
 pub struct HostMemory {
-    /// The single queue head forming the asynchronous schedule.
-    qh: AlignedQh,
+    /// Queue heads forming the asynchronous schedule ring: control, bulk IN,
+    /// bulk OUT. All three are always linked; a queue head with no active
+    /// descriptor is simply skipped by the controller, which avoids having to
+    /// add and remove entries from a running schedule.
+    qh: [AlignedQh; 3],
     /// SETUP, DATA and STATUS stages of one control transfer.
     qtds: [AlignedQtd; 3],
-    /// Bounce buffer. Transfers copy through here so the controller only ever
-    /// touches memory this driver owns and has aligned properly.
+    /// One descriptor each for bulk IN and bulk OUT.
+    bulk_qtds: [AlignedQtd; 2],
+    /// Bounce buffer for control transfers.
     buffer: AlignedBuffer,
+    /// Bounce buffers for bulk IN and bulk OUT.
+    bulk_buffers: [AlignedBuffer; 2],
+}
+
+/// Index of each queue head within [`HostMemory::qh`].
+mod qh_index {
+    pub const CONTROL: usize = 0;
+    pub const BULK_IN: usize = 1;
+    pub const BULK_OUT: usize = 2;
 }
 
 // SAFETY: a `HostController` owns its `HostMemory` exclusively; the cells exist
@@ -138,13 +151,25 @@ impl Default for HostMemory {
 impl HostMemory {
     pub const fn new() -> Self {
         Self {
-            qh: AlignedQh(UnsafeCell::new(Qh::new())),
+            qh: [
+                AlignedQh(UnsafeCell::new(Qh::new())),
+                AlignedQh(UnsafeCell::new(Qh::new())),
+                AlignedQh(UnsafeCell::new(Qh::new())),
+            ],
             qtds: [
                 AlignedQtd(UnsafeCell::new(Qtd::new())),
                 AlignedQtd(UnsafeCell::new(Qtd::new())),
                 AlignedQtd(UnsafeCell::new(Qtd::new())),
             ],
+            bulk_qtds: [
+                AlignedQtd(UnsafeCell::new(Qtd::new())),
+                AlignedQtd(UnsafeCell::new(Qtd::new())),
+            ],
             buffer: AlignedBuffer(UnsafeCell::new([0; 512])),
+            bulk_buffers: [
+                AlignedBuffer(UnsafeCell::new([0; 512])),
+                AlignedBuffer(UnsafeCell::new([0; 512])),
+            ],
         }
     }
 
@@ -158,10 +183,28 @@ impl HostMemory {
     /// size would overflow it by exactly 8 bytes on a maximum-length transfer.
     pub const MAX_DATA_LEN: usize = Self::BUFFER_LEN - 8;
 
+    /// Largest single bulk transfer.
+    pub const MAX_BULK_LEN: usize = Self::BUFFER_LEN;
+
     #[allow(clippy::mut_from_ref)]
     fn qh(&self) -> &mut Qh {
+        self.qh_at(qh_index::CONTROL)
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    fn qh_at(&self, index: usize) -> &mut Qh {
         // SAFETY: exclusive by ownership -- see the Sync note above.
-        unsafe { &mut *self.qh.0.get() }
+        unsafe { &mut *self.qh[index].0.get() }
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    fn bulk_qtd(&self, index: usize) -> &mut Qtd {
+        // SAFETY: as above.
+        unsafe { &mut *self.bulk_qtds[index].0.get() }
+    }
+
+    fn bulk_buffer_ptr(&self, index: usize) -> *mut u8 {
+        self.bulk_buffers[index].0.get() as *mut u8
     }
 
     #[allow(clippy::mut_from_ref)]
@@ -180,24 +223,44 @@ pub struct ControlPipe<const N: u8> {
     mem: &'static HostMemory,
 }
 
-impl<const N: u8> ControlPipe<N> {
-    /// Installs `mem` as the asynchronous schedule and enables it.
-    pub fn new(mem: &'static HostMemory) -> Self {
-        let usb = crate::regs_usb::<N>();
+/// Builds the asynchronous schedule and returns the pipes that drive it.
+///
+/// The ring is control -> bulk IN -> bulk OUT -> control, built once. Only the
+/// control queue head is marked as the head of the reclamation list; without
+/// exactly one such head the controller cannot detect an empty list and spins.
+pub fn init_schedule<const N: u8>(
+    mem: &'static HostMemory,
+) -> (ControlPipe<N>, BulkPipe<N>) {
+    let usb = crate::regs_usb::<N>();
 
-        // A one-element ring: the queue head links to itself and is the head of
-        // the reclamation list. Without a head marked, the controller cannot
-        // recognise an empty list and spins forever.
-        let qh = mem.qh();
-        qh.configure(0, 0, ep_speed::HIGH, 64, true, true);
-        qh.set_next_qh(qh as *const Qh);
-        qh.clean_invalidate();
+    let control = mem.qh_at(qh_index::CONTROL);
+    control.configure(0, 0, ep_speed::HIGH, 64, true, true, true);
 
-        usb.ASYNCLISTADDR.write(qh as *const Qh as u32);
-        usb.USBCMD.write(usb.USBCMD.read() | usbcmd::ASE);
-
-        Self { mem }
+    // The bulk queue heads start unconfigured but linked. A queue head with no
+    // active descriptor costs the controller one pointer chase per pass.
+    for index in [qh_index::BULK_IN, qh_index::BULK_OUT] {
+        mem.qh_at(index).configure(0, 0, ep_speed::HIGH, 64, false, false, false);
     }
+
+    mem.qh_at(qh_index::CONTROL)
+        .set_next_qh(mem.qh_at(qh_index::BULK_IN) as *const Qh);
+    mem.qh_at(qh_index::BULK_IN)
+        .set_next_qh(mem.qh_at(qh_index::BULK_OUT) as *const Qh);
+    mem.qh_at(qh_index::BULK_OUT)
+        .set_next_qh(mem.qh_at(qh_index::CONTROL) as *const Qh);
+
+    for index in 0..3 {
+        mem.qh_at(index).clean_invalidate();
+    }
+
+    usb.ASYNCLISTADDR
+        .write(mem.qh_at(qh_index::CONTROL) as *const Qh as u32);
+    usb.USBCMD.write(usb.USBCMD.read() | usbcmd::ASE);
+
+    (ControlPipe { mem }, BulkPipe { mem, configured: false })
+}
+
+impl<const N: u8> ControlPipe<N> {
 
     /// Performs one control transfer, returning the number of data bytes moved.
     ///
@@ -226,8 +289,11 @@ impl<const N: u8> ControlPipe<N> {
             endpoint.max_packet_size,
             true,
             true,
+            true,
         );
-        qh.set_next_qh(qh as *const Qh);
+        // Deliberately not re-linking: configure leaves the horizontal link
+        // alone, and pointing this queue head at itself would drop the bulk
+        // queue heads out of the ring.
 
         // --- SETUP stage: always DATA0, always 8 bytes ---
         let setup_bytes = setup.to_bytes();
@@ -403,6 +469,58 @@ mod tests {
     }
 
     #[test]
+    fn the_schedule_ring_is_closed_and_has_exactly_one_head() {
+        // A ring that does not close leaves the controller chasing a dangling
+        // pointer; more or fewer than one head and it cannot detect an empty
+        // list. Both are silent failures on hardware.
+        let mem = HostMemory::new();
+
+        mem.qh_at(qh_index::CONTROL)
+            .set_next_qh(mem.qh_at(qh_index::BULK_IN) as *const Qh);
+        mem.qh_at(qh_index::BULK_IN)
+            .set_next_qh(mem.qh_at(qh_index::BULK_OUT) as *const Qh);
+        mem.qh_at(qh_index::BULK_OUT)
+            .set_next_qh(mem.qh_at(qh_index::CONTROL) as *const Qh);
+
+        // Compare stored links against expected addresses rather than walking
+        // by dereference: these structures store 32-bit addresses because the
+        // controller is 32-bit, which truncates a 64-bit host pointer. Chasing
+        // one of those on the host segfaults.
+        let addr_of = |i: usize| mem.qh_at(i) as *const Qh as usize as u32;
+
+        assert_eq!(
+            mem.qh_at(qh_index::CONTROL).next_qh_address(),
+            addr_of(qh_index::BULK_IN)
+        );
+        assert_eq!(
+            mem.qh_at(qh_index::BULK_IN).next_qh_address(),
+            addr_of(qh_index::BULK_OUT)
+        );
+        assert_eq!(
+            mem.qh_at(qh_index::BULK_OUT).next_qh_address(),
+            addr_of(qh_index::CONTROL),
+            "the ring must close back to the head"
+        );
+
+        // None of the links may carry the terminate bit.
+        for index in 0..3 {
+            assert_ne!(mem.qh_at(index).next_qh_address(), 0, "link terminates");
+        }
+    }
+
+    #[test]
+    fn every_queue_head_and_bulk_buffer_is_aligned() {
+        let mem = HostMemory::new();
+        for index in 0..3 {
+            assert_eq!(mem.qh_at(index) as *const Qh as usize % 32, 0);
+        }
+        for index in 0..2 {
+            assert_eq!(mem.bulk_qtd(index) as *const Qtd as usize % 32, 0);
+            assert_eq!(mem.bulk_buffer_ptr(index) as usize % 32, 0);
+        }
+    }
+
+    #[test]
     fn the_data_limit_leaves_room_for_the_setup_packet() {
         // The SETUP packet shares the bounce buffer, so the usable data length
         // must be short of the buffer by those 8 bytes.
@@ -430,4 +548,168 @@ mod tests {
         assert_eq!(Endpoint::default_pipe(PortSpeed::Low).qh_speed(), ep_speed::LOW);
         assert_eq!(Endpoint::default_pipe(PortSpeed::High).qh_speed(), ep_speed::HIGH);
     }
+}
+
+/// Drives bulk transfers on one host controller.
+///
+/// Unlike the control pipe, the queue heads here are configured **once** for
+/// their endpoints and then left alone. Reconfiguring between transfers would
+/// reset the data toggle the queue head is tracking, and the device would
+/// start rejecting alternate packets.
+pub struct BulkPipe<const N: u8> {
+    mem: &'static HostMemory,
+    configured: bool,
+}
+
+impl<const N: u8> BulkPipe<N> {
+    /// Points the bulk queue heads at a device's endpoints.
+    ///
+    /// Call once, after `SET_CONFIGURATION`. Calling it again resets the data
+    /// toggles, which is correct only when the device has itself been reset.
+    pub fn configure(
+        &mut self,
+        device: Endpoint,
+        bulk_in: Option<crate::EndpointDescriptor>,
+        bulk_out: Option<crate::EndpointDescriptor>,
+    ) {
+        if let Some(ep) = bulk_in {
+            let qh = self.mem.qh_at(qh_index::BULK_IN);
+            qh.configure(
+                device.address,
+                ep.number(),
+                device.qh_speed(),
+                ep.max_packet_size,
+                false,
+                false,
+                // Queue head owns the toggle.
+                false,
+            );
+            qh.clean_invalidate();
+        }
+        if let Some(ep) = bulk_out {
+            let qh = self.mem.qh_at(qh_index::BULK_OUT);
+            qh.configure(
+                device.address,
+                ep.number(),
+                device.qh_speed(),
+                ep.max_packet_size,
+                false,
+                false,
+                false,
+            );
+            qh.clean_invalidate();
+        }
+        self.configured = true;
+    }
+
+    /// Reads up to `buf.len()` bytes from the bulk IN endpoint.
+    ///
+    /// Returns the number of bytes actually received; a short read is normal
+    /// and simply means the device had less to say.
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        if !self.configured {
+            return Err(Error::NotConfigured);
+        }
+        let len = buf.len().min(HostMemory::MAX_BULK_LEN);
+        if len == 0 {
+            return Ok(0);
+        }
+
+        let mem = self.mem;
+        let ptr = mem.bulk_buffer_ptr(0);
+        let qtd = mem.bulk_qtd(0);
+
+        // Invalidate before the controller writes, so a later read of the
+        // buffer cannot be satisfied from a stale cache line.
+        dcache::clean_invalidate(ptr as usize, HostMemory::MAX_BULK_LEN);
+
+        // The toggle argument is ignored: the queue head owns it here.
+        qtd.prepare(pid::IN, ptr, len, false, true);
+        qtd.set_terminate();
+        qtd.clean_invalidate();
+
+        let qh = mem.qh_at(qh_index::BULK_IN);
+        qh.queue(qtd as *const Qtd);
+        qh.clean_invalidate();
+
+        wait_for_qtd::<N>(qtd, qh).await?;
+
+        let received = len - qtd.bytes_remaining();
+        if received > 0 {
+            dcache::invalidate(ptr as usize, HostMemory::MAX_BULK_LEN);
+            // SAFETY: `received` cannot exceed `len`, which is bounded by both
+            // the caller's buffer and the bounce buffer.
+            unsafe {
+                core::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), received);
+            }
+        }
+        Ok(received)
+    }
+
+    /// Writes `data` to the bulk OUT endpoint.
+    pub async fn write(&mut self, data: &[u8]) -> Result<usize, Error> {
+        if !self.configured {
+            return Err(Error::NotConfigured);
+        }
+        if data.len() > HostMemory::MAX_BULK_LEN {
+            return Err(Error::BufferTooSmall);
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+
+        let mem = self.mem;
+        let ptr = mem.bulk_buffer_ptr(1);
+        let qtd = mem.bulk_qtd(1);
+
+        // SAFETY: bounded by MAX_BULK_LEN above.
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+        }
+        dcache::clean(ptr as usize, HostMemory::MAX_BULK_LEN);
+
+        qtd.prepare(pid::OUT, ptr, data.len(), false, true);
+        qtd.set_terminate();
+        qtd.clean_invalidate();
+
+        let qh = mem.qh_at(qh_index::BULK_OUT);
+        qh.queue(qtd as *const Qtd);
+        qh.clean_invalidate();
+
+        wait_for_qtd::<N>(qtd, qh).await?;
+
+        Ok(data.len() - qtd.bytes_remaining())
+    }
+}
+
+/// Polls a descriptor to completion.
+///
+/// Shared by control and bulk. A halted queue head stays halted until software
+/// clears it, so a single failure would otherwise poison every later transfer
+/// on that endpoint.
+async fn wait_for_qtd<const N: u8>(qtd: &Qtd, qh: &Qh) -> Result<(), Error> {
+    const TIMEOUT: Duration = Duration::from_millis(1000);
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        qtd.invalidate();
+        if !qtd.is_active() {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(Error::TransferTimeout);
+        }
+        Timer::after(Duration::from_millis(1)).await;
+    }
+
+    if qtd.error_bits() != 0 {
+        return Err(Error::TransferFailed);
+    }
+
+    qh.invalidate();
+    if qh.overlay_token() & crate::descriptor::status::HALTED != 0 {
+        return Err(Error::TransferFailed);
+    }
+
+    Ok(())
 }

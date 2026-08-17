@@ -40,7 +40,10 @@ pub use descriptors::{
     EndpointDescriptor, InterfaceInfo,
 };
 pub use regs::PortSpeed;
-pub use transfer::{descriptor_type, request, ControlPipe, Endpoint, HostMemory, SetupPacket};
+pub use transfer::{
+    descriptor_type, init_schedule, request, BulkPipe, ControlPipe, Endpoint, HostMemory,
+    SetupPacket,
+};
 
 use regs::{portsc, usbcmd, usbmode, usbphy_ctrl};
 
@@ -72,6 +75,8 @@ pub enum Error {
     BufferTooSmall,
     /// A descriptor came back malformed.
     BadDescriptor,
+    /// A bulk transfer was attempted before the endpoints were configured.
+    NotConfigured,
 }
 
 /// What enumeration learned about the attached device.

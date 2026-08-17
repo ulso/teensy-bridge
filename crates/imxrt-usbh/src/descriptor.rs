@@ -242,6 +242,16 @@ impl Qh {
     /// `is_head` marks it as the head of the asynchronous reclamation list;
     /// exactly one queue head in the ring must have it set or the controller
     /// cannot detect an empty list and will spin.
+    ///
+    /// `toggle_from_qtd` selects who owns the DATA0/DATA1 toggle. Control
+    /// transfers set it: each stage's toggle is dictated by the protocol
+    /// (SETUP is DATA0, the data stage starts at DATA1, status is DATA1).
+    /// Bulk and interrupt endpoints must clear it, so the queue head carries
+    /// the toggle across transfers -- software cannot track it correctly
+    /// through short packets and retries.
+    ///
+    /// This does **not** touch the horizontal link: the ring is built once at
+    /// init and reconfiguring an endpoint must not unlink it.
     #[allow(clippy::too_many_arguments)]
     pub fn configure(
         &mut self,
@@ -251,16 +261,18 @@ impl Qh {
         max_packet_size: u16,
         is_control: bool,
         is_head: bool,
+        toggle_from_qtd: bool,
     ) {
         let mut chars = ((address as u32) << EP_ADDR_SHIFT)
             | ((endpoint as u32) << EP_NUMBER_SHIFT)
             | (speed << EP_SPEED_SHIFT)
             | ((max_packet_size as u32) << EP_MAX_PACKET_SHIFT)
-            // Control transfers set the toggle per stage, so take it from the
-            // qTD rather than letting the queue head track it.
-            | EP_DTC
             // Retry a NAKing endpoint rather than giving up immediately.
             | (15 << EP_NAK_RELOAD_SHIFT);
+
+        if toggle_from_qtd {
+            chars |= EP_DTC;
+        }
 
         // The control flag is only meaningful for full and low speed control
         // endpoints; a high speed control endpoint must leave it clear.
@@ -295,6 +307,17 @@ impl Qh {
         // Clearing status hands ownership to the controller cleanly.
         self.overlay.token.write(0);
         self.current_qtd.write(0);
+    }
+
+    /// The address this queue head links to, with the type and terminate bits
+    /// masked off.
+    pub fn next_qh_address(&self) -> u32 {
+        let link = self.horizontal_link.read();
+        if link & TERMINATE != 0 {
+            0
+        } else {
+            link & !0b11111
+        }
     }
 
     pub fn overlay_token(&self) -> u32 {
@@ -399,7 +422,7 @@ mod tests {
     #[test]
     fn qh_configure_high_speed_control_omits_the_control_flag() {
         let mut qh = Qh::new();
-        qh.configure(0, 0, ep_speed::HIGH, 64, true, true);
+        qh.configure(0, 0, ep_speed::HIGH, 64, true, true, true);
         let chars = qh.endpoint_characteristics.read();
 
         assert_eq!(
@@ -416,7 +439,7 @@ mod tests {
     #[test]
     fn qh_configure_full_speed_control_sets_the_control_flag() {
         let mut qh = Qh::new();
-        qh.configure(5, 0, ep_speed::FULL, 8, true, false);
+        qh.configure(5, 0, ep_speed::FULL, 8, true, false, true);
         let chars = qh.endpoint_characteristics.read();
 
         assert_ne!(chars & EP_CONTROL, 0);
@@ -428,7 +451,7 @@ mod tests {
     #[test]
     fn qh_non_control_endpoint_never_sets_the_control_flag() {
         let mut qh = Qh::new();
-        qh.configure(3, 2, ep_speed::FULL, 64, false, false);
+        qh.configure(3, 2, ep_speed::FULL, 64, false, false, false);
         assert_eq!(qh.endpoint_characteristics.read() & EP_CONTROL, 0);
         assert_eq!((qh.endpoint_characteristics.read() >> EP_NUMBER_SHIFT) & 0xf, 2);
     }
@@ -437,11 +460,37 @@ mod tests {
     fn qh_mult_is_never_zero() {
         // Mult of zero means the controller issues no transactions at all.
         let mut qh = Qh::new();
-        qh.configure(0, 0, ep_speed::HIGH, 64, true, true);
+        qh.configure(0, 0, ep_speed::HIGH, 64, true, true, true);
         assert_ne!(
             (qh.endpoint_capabilities.read() >> CAP_MULT_SHIFT) & 0b11,
             0
         );
+    }
+
+    #[test]
+    fn bulk_endpoints_let_the_queue_head_own_the_toggle() {
+        // With DTC clear the controller carries DATA0/DATA1 across transfers.
+        // Setting it for bulk would restart every transfer at the qTD's toggle
+        // and the device would reject alternate packets.
+        let mut qh = Qh::new();
+        qh.configure(1, 1, ep_speed::FULL, 64, false, false, false);
+        assert_eq!(qh.endpoint_characteristics.read() & EP_DTC, 0);
+
+        qh.configure(1, 0, ep_speed::FULL, 8, true, false, true);
+        assert_ne!(qh.endpoint_characteristics.read() & EP_DTC, 0);
+    }
+
+    #[test]
+    fn configure_does_not_disturb_the_horizontal_link() {
+        // The ring is built once; reconfiguring an endpoint mid-session must
+        // not unlink its queue head from the schedule.
+        let mut qh = Qh::new();
+        let other = Qh::new();
+        qh.set_next_qh(&other);
+        let link = qh.horizontal_link.read();
+
+        qh.configure(3, 1, ep_speed::FULL, 64, false, false, false);
+        assert_eq!(qh.horizontal_link.read(), link);
     }
 
     #[test]
@@ -459,7 +508,7 @@ mod tests {
     #[test]
     fn queueing_clears_the_overlay_status() {
         let mut qh = Qh::new();
-        qh.configure(0, 0, ep_speed::HIGH, 64, true, true);
+        qh.configure(0, 0, ep_speed::HIGH, 64, true, true, true);
         // Leave a stale halted status behind.
         qh.overlay.token.write(status::HALTED | status::ACTIVE);
 

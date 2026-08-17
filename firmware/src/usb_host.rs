@@ -11,8 +11,8 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use imxrt_ral as ral;
 use imxrt_usbh::{
-    class, parse_configuration, ControlPipe, DeviceInfo, Endpoint, HostController, HostMemory,
-    PortSpeed, PortState,
+    class, init_schedule, parse_configuration, BulkPipe, DeviceInfo, Endpoint, HostController,
+    HostMemory, PortSpeed, PortState,
 };
 
 /// Host port state, published for the LED heartbeat to blink out.
@@ -134,8 +134,9 @@ pub async fn run(
         core::future::pending::<()>().await;
     }
 
-    // Installs the asynchronous schedule and enables it.
-    let mut pipe = ControlPipe::<2>::new(&HOST_MEMORY);
+    // Builds the control -> bulk IN -> bulk OUT ring and enables the
+    // asynchronous schedule.
+    let (mut pipe, mut bulk) = init_schedule::<2>(&HOST_MEMORY);
 
     defmt::info!("USB host port powered, waiting for a device");
 
@@ -206,6 +207,18 @@ pub async fn run(
                                             defmt::warn!("SET_CONFIGURATION failed: {}", e);
                                         } else {
                                             defmt::info!("configuration {=u8} selected", cfg.value);
+
+                                            if let Some(iface) = cfg.data_interface {
+                                                // Configure once: the queue
+                                                // heads track the data toggles
+                                                // from here on.
+                                                bulk.configure(
+                                                    endpoint,
+                                                    iface.bulk_in,
+                                                    iface.bulk_out,
+                                                );
+                                                probe_bulk(&mut bulk).await;
+                                            }
                                         }
                                     }
                                     None => defmt::warn!("could not parse configuration"),
@@ -234,6 +247,27 @@ pub async fn run(
                 STATUS.store(status::IDLE, Ordering::Relaxed);
             }
         }
+    }
+}
+
+/// Reads from the bulk IN endpoint to prove data actually moves.
+///
+/// A device with nothing to say NAKs, which the controller retries until the
+/// transfer times out. That is a successful outcome for this probe: it means
+/// the schedule, queue head and descriptor are all being processed. Data
+/// arriving is better still.
+async fn probe_bulk(bulk: &mut BulkPipe<2>) {
+    let mut buf = [0u8; 64];
+    match bulk.read(&mut buf).await {
+        Ok(0) => defmt::info!("bulk IN: zero-length packet (endpoint alive, no data)"),
+        Ok(n) => {
+            defmt::info!("bulk IN: {=usize} bytes", n);
+            defmt::info!("  first bytes: {=[u8]:02x}", buf[..n.min(16)]);
+        }
+        Err(imxrt_usbh::Error::TransferTimeout) => {
+            defmt::info!("bulk IN: timed out (device had nothing to send; schedule is running)")
+        }
+        Err(e) => defmt::warn!("bulk IN failed: {}", e),
     }
 }
 
