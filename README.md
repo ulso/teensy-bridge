@@ -14,17 +14,50 @@ A Rust/embassy USB bridge for the Teensy 4.1 (i.MX RT1062).
 |---|---|
 | Workspace, boot, linker, flashing | done |
 | `embassy-time` driver on GPT2 | done |
-| embassy-usb driver for the i.MXRT device controller | written, **not yet tested on hardware** |
-| CDC-NCM + embassy-net | written, **not yet tested on hardware** |
-| DHCP server + mDNS/DNS-SD | written, **not yet tested on hardware** |
+| embassy-usb driver for the i.MXRT device controller | **working on hardware** (high speed) |
+| CDC-NCM + embassy-net | **working on hardware** |
+| DHCP server + mDNS/DNS-SD | **working on hardware** |
 | EHCI USB host controller driver | not started |
 | Host enumeration + CDC-ACM class | not started |
 | RTL2832U/R828D driver | not started |
 | `rtl_tcp` server | not started |
 
-Everything above builds clean and the host-testable logic passes its unit
-tests, but nothing has been run against a real Teensy or a real host yet. The
-device side is the next thing to bring up on the bench.
+The device side is verified on a Teensy 4.1 against macOS: it enumerates at
+high speed as CDC-NCM, the DHCP server hands the host `192.168.7.2`, ping to
+`192.168.7.1` runs at ~1.2 ms with no loss, `teensy-bridge.local` resolves over
+mDNS, and `_rtl_tcp._tcp.local` is browsable with the right port and TXT
+record. The host side is not started.
+
+### Bugs that only hardware found
+
+Worth recording, because none of them are visible to the compiler or to host
+tests, and three of the four look identical from the outside (a dead board):
+
+1. `StaticCell::init(NetDeviceState::new())` builds ~24 KB of NCM packet
+   buffers **on the stack** before moving them into the static. The stack is
+   16 KiB, so it hard faulted before USB started. Use `ConstStaticCell` for
+   anything large.
+2. embassy-usb only calls `Bus::enable()` in response to
+   `Event::PowerDetected`. A driver that never reports it never sets the
+   run/stop bit, so the D+ pull-up never engages and the host sees nothing at
+   all.
+3. smoltcp does not answer pings without `auto-icmp-echo-reply`.
+4. mDNS needs the `multicast` feature **and** an explicit
+   `join_multicast_group(224.0.0.251)`. Binding a socket to the mDNS address
+   is not sufficient — queries are filtered before smoltcp sees them.
+
+### Bring-up without a debug probe
+
+The Teensy has no SWD probe attached by default, so defmt/RTT is silent. The
+firmware blinks pin 13 instead: counted bursts at each boot stage, then a
+brief blip every two seconds once the executor is running. A panic flickers
+fast; a hard fault blinks slowly at 50% duty. Keep those three patterns
+obviously distinct — an earlier version used 700 ms for the fault against a
+500 ms heartbeat, and they were impossible to tell apart by eye.
+
+`embassy_usb_imxrt::diagnostics::<1>()` returns a snapshot of the controller
+(enable count, bus resets, SETUP packets, run/stop, connect status, speed) for
+the same reason.
 
 ## What had to be written from scratch
 
