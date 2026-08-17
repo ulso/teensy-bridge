@@ -41,23 +41,32 @@ pub async fn run(
     let mut rx = [0u8; 1024];
     let mut tx = [0u8; 1024];
 
-    while is_attached() {
-        let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
-        // No timeout: a serial session may legitimately sit idle for hours.
-        socket.set_timeout(None);
+    // One socket, reused. Constructing a TcpSocket inside the accept loop
+    // takes a fresh handle from the stack's socket set on every retry, which
+    // exhausts StackResources and takes every other TCP service down with it.
+    let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
+    // No timeout: a serial session may legitimately sit idle for hours.
+    socket.set_timeout(None);
 
-        if socket.accept(SERIAL_PORT).await.is_err() {
-            // Must await something here, or a failing accept spins and starves
-            // every other task on this executor.
-            Timer::after(Duration::from_millis(100)).await;
-            continue;
+    defmt::info!("serial bridge: listening on port {=u16}", SERIAL_PORT);
+
+    while is_attached() {
+        match socket.accept(SERIAL_PORT).await {
+            Ok(()) => {
+                defmt::info!("serial bridge: client connected");
+                pump(&mut socket, bulk, &is_attached).await;
+                defmt::info!("serial bridge: client disconnected");
+            }
+            Err(e) => {
+                defmt::warn!("serial bridge: accept failed: {}", defmt::Debug2Format(&e));
+                // Must await something here, or a failing accept spins and
+                // starves every other task on this executor.
+                Timer::after(Duration::from_millis(200)).await;
+            }
         }
 
-        defmt::info!("serial bridge: client connected");
-        pump(&mut socket, bulk, &is_attached).await;
-        defmt::info!("serial bridge: client disconnected");
-
         socket.abort();
+        // Let the peer see the reset before the socket is reused.
         Timer::after(Duration::from_millis(50)).await;
     }
 }

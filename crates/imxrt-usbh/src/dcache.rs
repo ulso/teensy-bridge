@@ -26,6 +26,10 @@ use cortex_m::peripheral::CBP;
 pub const LINE_SIZE: usize = 32;
 
 /// Rounds `size` up to a whole number of cache lines.
+///
+/// Unused here: this crate's buffers are fixed-size and aligned by type. Kept
+/// so the module stays identical to its twin in `embassy-usb-imxrt`.
+#[allow(dead_code)]
 pub const fn round_up_to_line(size: usize) -> usize {
     size.div_ceil(LINE_SIZE) * LINE_SIZE
 }
@@ -86,6 +90,7 @@ pub fn clean_invalidate(addr: usize, size: usize) {
 }
 
 /// Cleans and invalidates the lines backing `value`.
+#[allow(dead_code)]
 pub fn clean_invalidate_obj<T>(value: &T) {
     clean_invalidate(value as *const T as usize, core::mem::size_of::<T>());
 }

@@ -29,10 +29,12 @@ pub async fn run(stack: Stack<'static>) -> ! {
     // spinning on a socket that cannot accept yet would starve the executor.
     stack.wait_config_up().await;
 
-    loop {
-        let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
-        socket.set_timeout(Some(Duration::from_secs(10)));
+    // One socket, reused: see the note in serial_bridge. Allocating a fresh
+    // socket per accept exhausts the stack's socket set.
+    let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
+    socket.set_timeout(Some(Duration::from_secs(10)));
 
+    loop {
         if socket.accept(DEBUG_PORT).await.is_err() {
             // This retry MUST await something. `continue` on its own is a
             // tight loop with no yield point, and on a cooperative
