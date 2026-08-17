@@ -2,7 +2,9 @@
 resolver = "2"
 members = [
     "firmware",
+    "crates/bridge-core",
     "crates/embassy-time-imxrt",
+    "crates/embassy-usb-imxrt",
 ]
 
 [workspace.package]
@@ -49,10 +51,12 @@ defmt-rtt = "1"
 panic-probe = { version = "1", features = ["print-defmt"] }
 static_cell = "2"
 heapless = "0.9"
-rand_core = "0.9"
+rand_core = { version = "0.10", default-features = false }
 
 # --- Local crates ---
+bridge-core = { path = "crates/bridge-core" }
 embassy-time-imxrt = { path = "crates/embassy-time-imxrt" }
+embassy-usb-imxrt = { path = "crates/embassy-usb-imxrt" }
 
 [profile.dev]
 opt-level = 1

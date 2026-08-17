@@ -14,13 +14,17 @@ A Rust/embassy USB bridge for the Teensy 4.1 (i.MX RT1062).
 |---|---|
 | Workspace, boot, linker, flashing | done |
 | `embassy-time` driver on GPT2 | done |
-| embassy-usb driver for the i.MXRT device controller | not started |
-| CDC-NCM + embassy-net | not started |
-| DHCP server + mDNS/DNS-SD | not started |
+| embassy-usb driver for the i.MXRT device controller | written, **not yet tested on hardware** |
+| CDC-NCM + embassy-net | written, **not yet tested on hardware** |
+| DHCP server + mDNS/DNS-SD | written, **not yet tested on hardware** |
 | EHCI USB host controller driver | not started |
 | Host enumeration + CDC-ACM class | not started |
 | RTL2832U/R828D driver | not started |
 | `rtl_tcp` server | not started |
+
+Everything above builds clean and the host-testable logic passes its unit
+tests, but nothing has been run against a real Teensy or a real host yet. The
+device side is the next thing to bring up on the bench.
 
 ## What had to be written from scratch
 
@@ -38,8 +42,8 @@ are being written here:
    which is C++; the schedules, QH/qTD handling, and enumeration are ported
    rather than wrapped.
 
-A third, smaller gap — no `embassy-time` driver for this chip — is already
-closed by `crates/embassy-time-imxrt`.
+A third, smaller gap — no `embassy-time` driver for this chip — is closed by
+`crates/embassy-time-imxrt`.
 
 ## Hardware notes
 
@@ -80,9 +84,35 @@ Logging is defmt over RTT. With a debug probe attached to the SWD pads:
 probe-rs attach --chip MIMXRT1062 target/thumbv7em-none-eabihf/release/teensy-bridge
 ```
 
+## Tests
+
+The firmware binary only links for `thumbv7em-none-eabihf`, so it cannot be
+unit tested. Logic worth testing lives in the library crates instead and runs
+on the host:
+
+```bash
+cargo test --target aarch64-apple-darwin -p bridge-core -p embassy-usb-imxrt -p embassy-time-imxrt
+```
+
+## Network layout
+
+The board is a peer on a private link, not a gateway. The DHCP offer carries
+no router and no DNS option on purpose — advertising a default route would
+make the host try to send its internet traffic down a USB cable that goes
+nowhere.
+
+| | |
+|---|---|
+| Board | `192.168.7.1/24`, `teensy-bridge.local` |
+| Host | `192.168.7.2/24`, via DHCP |
+| `rtl_tcp` | TCP 1234, advertised as `_rtl_tcp._tcp.local` |
+| Bridged serial | TCP 2000 |
+
 ## Layout
 
 ```
 firmware/                     the application binary
+crates/bridge-core/           pure logic, host-testable
 crates/embassy-time-imxrt/    embassy-time driver on GPT2
+crates/embassy-usb-imxrt/     embassy-usb driver for the device controller
 ```

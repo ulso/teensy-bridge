@@ -1,0 +1,17 @@
+[package]
+name = "embassy-usb-imxrt"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "embassy-usb driver for the ChipIdea USB device controller in NXP i.MX RT10xx"
+
+[dependencies]
+imxrt-ral.workspace = true
+cortex-m.workspace = true
+critical-section.workspace = true
+embassy-usb-driver.workspace = true
+embassy-sync.workspace = true
+defmt = { workspace = true, optional = true }
+
+[features]
+defmt = ["dep:defmt", "embassy-usb-driver/defmt"]

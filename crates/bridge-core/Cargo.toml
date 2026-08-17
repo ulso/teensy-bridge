@@ -1,0 +1,9 @@
+[package]
+name = "bridge-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Pure logic for teensy-bridge: protocol codecs and helpers, testable on the host"
+
+[dependencies]
+rand_core.workspace = true
