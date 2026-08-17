@@ -18,7 +18,8 @@ A Rust/embassy USB bridge for the Teensy 4.1 (i.MX RT1062).
 | CDC-NCM + embassy-net | **working on hardware** |
 | DHCP server + mDNS/DNS-SD | **working on hardware** |
 | EHCI host bring-up (clocks, PHY, VBUS, port reset) | **working on hardware** |
-| EHCI transfers (schedules, QH/qTD) | not started |
+| EHCI control transfers + enumeration | written, awaiting hardware test |
+| EHCI bulk/interrupt transfers | not started |
 | Host enumeration + CDC-ACM class | not started |
 | RTL2832U/R828D driver | not started |
 | `rtl_tcp` server | not started |
@@ -220,4 +221,25 @@ firmware/                     the application binary
 crates/bridge-core/           pure logic, host-testable
 crates/embassy-time-imxrt/    embassy-time driver on GPT2
 crates/embassy-usb-imxrt/     embassy-usb driver for the device controller
+crates/imxrt-usbh/            EHCI host controller driver
 ```
+
+## EHCI notes
+
+Three structure-layout traps, each of which fails silently rather than loudly,
+and each now covered by a host test:
+
+- **A qTD is 32 bytes here, not 52.** The spec's extra high-address dwords
+  exist only when the controller advertises 64-bit addressing in `HCCPARAMS`.
+  Including them corrupts the stride between chained descriptors.
+- **A QH is 48 bytes**, so anything placed after one in a plain struct lands on
+  a 16-byte boundary, violating both the 32-byte alignment the controller
+  requires and the cache-line ownership that invalidation depends on.
+  Alignment therefore lives on per-field wrapper types.
+- **`Mult` in the endpoint capabilities must be at least 1.** Zero means the
+  controller issues no transactions at all, with everything else looking
+  perfectly configured.
+
+Completion is currently polled rather than interrupt-driven. Enumeration is not
+throughput-critical and the poll yields to the executor, but bulk streaming for
+the SDR will need real interrupt completion.
