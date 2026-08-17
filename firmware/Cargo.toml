@@ -31,7 +31,6 @@ embassy-usb-imxrt.workspace = true
 
 defmt.workspace = true
 defmt-rtt.workspace = true
-panic-probe.workspace = true
 static_cell.workspace = true
 heapless.workspace = true
 

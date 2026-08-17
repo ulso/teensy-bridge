@@ -9,3 +9,7 @@ rustflags = [
 
 [env]
 DEFMT_LOG = "debug"
+# teensy4-bsp defaults to 16 KiB. The network stack and USB descriptors are
+# static, but smoltcp does a fair amount of work on the stack from interrupt
+# and task context, so give it room.
+TEENSY4_STACK_SIZE = "32768"

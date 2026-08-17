@@ -12,7 +12,7 @@ use embassy_usb::class::cdc_ncm::embassy_net::{
 use embassy_usb::class::cdc_ncm::{CdcNcmClass, State as NcmState};
 use embassy_usb::{Builder, Config, UsbDevice};
 use embassy_usb_imxrt::{Driver, EndpointMemory, Instances, Speed, State as UsbState};
-use static_cell::StaticCell;
+use static_cell::{ConstStaticCell, StaticCell};
 
 /// Ethernet MTU carried inside NCM frames.
 ///
@@ -51,11 +51,31 @@ extern "C" fn USB_OTG1() {
     embassy_usb_imxrt::on_interrupt::<1>();
 }
 
-/// Brings up the USB device, the NCM class, and the network stack.
+/// Everything the executor needs to run the USB device side.
+pub struct NetParts {
+    usb: UsbDevice<'static, UsbDriver>,
+    ncm: NcmRunner<'static, UsbDriver, MTU>,
+    net: NetRunner<'static, Device<'static, MTU>>,
+    stack: Stack<'static>,
+}
+
+impl NetParts {
+    /// Spawns the three long-running tasks and hands back the stack.
+    pub fn spawn(self, spawner: Spawner) -> Stack<'static> {
+        spawner.spawn(usb_task(self.usb).unwrap());
+        spawner.spawn(ncm_task(self.ncm).unwrap());
+        spawner.spawn(net_task(self.net).unwrap());
+        self.stack
+    }
+}
+
+/// Builds the USB device, the NCM class, and the network stack.
 ///
-/// Returns the stack so callers can open sockets on it.
-pub fn init(spawner: Spawner, instances: Instances<1>, seed: u64) -> Stack<'static> {
+/// Deliberately takes no `Spawner`: this all runs before the executor starts,
+/// which keeps the boot sequence linear.
+pub fn build(instances: Instances<1>, seed: u64) -> NetParts {
     let driver = Driver::new(instances, &EP_MEMORY, &USB_STATE, Speed::High);
+    crate::diag::stage(4);
 
     let mut config = Config::new(0x16c0, 0x27dd);
     config.manufacturer = Some("teensy-bridge");
@@ -71,19 +91,24 @@ pub fn init(spawner: Spawner, instances: Instances<1>, seed: u64) -> Stack<'stat
     config.device_sub_class = 0x02;
     config.device_protocol = 0x01;
 
-    static CONFIG_DESC: StaticCell<[u8; 256]> = StaticCell::new();
-    static BOS_DESC: StaticCell<[u8; 256]> = StaticCell::new();
-    static MSOS_DESC: StaticCell<[u8; 256]> = StaticCell::new();
-    static CONTROL_BUF: StaticCell<[u8; 128]> = StaticCell::new();
+    // ConstStaticCell, not StaticCell: `StaticCell::init(v)` materialises `v`
+    // on the caller's stack before moving it into the static. For the big
+    // buffers below that overflows the 16 KiB stack outright. ConstStaticCell
+    // builds the value in a const context, so it only ever exists in .bss.
+    static CONFIG_DESC: ConstStaticCell<[u8; 256]> = ConstStaticCell::new([0; 256]);
+    static BOS_DESC: ConstStaticCell<[u8; 256]> = ConstStaticCell::new([0; 256]);
+    static MSOS_DESC: ConstStaticCell<[u8; 256]> = ConstStaticCell::new([0; 256]);
+    static CONTROL_BUF: ConstStaticCell<[u8; 128]> = ConstStaticCell::new([0; 128]);
 
     let mut builder = Builder::new(
         driver,
         config,
-        CONFIG_DESC.init([0; 256]),
-        BOS_DESC.init([0; 256]),
-        MSOS_DESC.init([0; 256]),
-        CONTROL_BUF.init([0; 128]),
+        CONFIG_DESC.take(),
+        BOS_DESC.take(),
+        MSOS_DESC.take(),
+        CONTROL_BUF.take(),
     );
+    crate::diag::stage(5);
 
     static NCM_STATE: StaticCell<NcmState> = StaticCell::new();
     let class = CdcNcmClass::new(
@@ -95,14 +120,20 @@ pub fn init(spawner: Spawner, instances: Instances<1>, seed: u64) -> Stack<'stat
         // this is the packet size the whole SDR stream has to fit through.
         512,
     );
+    // Endpoint allocation happened above; the queue heads and descriptors are
+    // now initialised, which is the first cache-maintenance work we do.
+    crate::diag::stage(6);
 
+    // build() calls Driver::start(), the first code to touch the USB
+    // registers and the PHY.
     let usb = builder.build();
+    crate::diag::stage(7);
 
-    static NET_DEVICE_STATE: StaticCell<NetDeviceState<MTU, 8, 8>> = StaticCell::new();
-    let (ncm_runner, device) = class.into_embassy_net_device::<MTU, 8, 8>(
-        NET_DEVICE_STATE.init(NetDeviceState::new()),
-        BOARD_MAC,
-    );
+    // 16 packet buffers of MTU bytes: about 24 KiB, which must never touch
+    // the stack. This one is what was faulting the board at boot.
+    static NET_DEVICE_STATE: ConstStaticCell<NetDeviceState<MTU, 8, 8>> =
+        ConstStaticCell::new(NetDeviceState::new());
+    let (ncm, device) = class.into_embassy_net_device::<MTU, 8, 8>(NET_DEVICE_STATE.take(), BOARD_MAC);
 
     // Static addressing: the board is the gateway-less server side of the
     // link, and hands the host its address over DHCP.
@@ -112,19 +143,13 @@ pub fn init(spawner: Spawner, instances: Instances<1>, seed: u64) -> Stack<'stat
         dns_servers: heapless::Vec::new(),
     });
 
+    // StackResources holds a raw pointer so it is not Send, which rules out
+    // ConstStaticCell. It is small and almost entirely MaybeUninit, so it
+    // costs nothing meaningful on the stack.
     static RESOURCES: StaticCell<StackResources<8>> = StaticCell::new();
-    let (stack, net_runner) = embassy_net::new(
-        device,
-        net_config,
-        RESOURCES.init(StackResources::new()),
-        seed,
-    );
+    let (stack, net) = embassy_net::new(device, net_config, RESOURCES.init(StackResources::new()), seed);
 
-    spawner.spawn(usb_task(usb).unwrap());
-    spawner.spawn(ncm_task(ncm_runner).unwrap());
-    spawner.spawn(net_task(net_runner).unwrap());
-
-    stack
+    NetParts { usb, ncm, net, stack }
 }
 
 #[embassy_executor::task]

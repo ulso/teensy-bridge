@@ -454,7 +454,7 @@ impl<'d, const N: u8> DriverTrait<'d> for Driver<'d, N> {
             ep_in,
         };
 
-        (Bus::<N> { _private: () }, control)
+        (Bus::<N> { powered: false }, control)
     }
 }
 
@@ -496,7 +496,11 @@ impl<'d, const N: u8> Driver<'d, N> {
 
 /// Bus control for USB core `N`.
 pub struct Bus<const N: u8> {
-    _private: (),
+    /// Whether `Event::PowerDetected` has been reported yet.
+    ///
+    /// embassy-usb only calls `Bus::enable` in response to that event, so a
+    /// driver that never reports it never attaches to the bus at all.
+    powered: bool,
 }
 
 impl<const N: u8> Bus<N> {
@@ -579,6 +583,18 @@ impl<const N: u8> embassy_usb_driver::Bus for Bus<N> {
 
     async fn poll(&mut self) -> Event {
         let shared = self.shared();
+
+        // embassy-usb gates `Bus::enable` on this event, so it has to come
+        // first — without it the run/stop bit is never set, the D+ pull-up
+        // never engages, and the host never sees the device.
+        //
+        // The i.MX RT can report VBUS through OTGSC, but a bus-powered board
+        // is by definition powered whenever this code is executing, so report
+        // it unconditionally on the first poll.
+        if !self.powered {
+            self.powered = true;
+            return Event::PowerDetected;
+        }
 
         loop {
             let events = poll_fn(|cx| {

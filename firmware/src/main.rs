@@ -12,13 +12,26 @@
 #![no_main]
 
 use defmt_rtt as _;
-use panic_probe as _;
+
+/// Blinks rather than halting silently, so a panic is visible without a probe.
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    diag::panic_blink()
+}
+
+/// Same idea for faults: the default handler spins silently, which looks
+/// exactly like a hang.
+#[cortex_m_rt::exception]
+unsafe fn HardFault(_frame: &cortex_m_rt::ExceptionFrame) -> ! {
+    diag::hardfault_blink()
+}
 
 use embassy_executor::{Executor, Spawner};
 use embassy_time::{Duration, Instant, Timer};
 use static_cell::StaticCell;
 use teensy4_bsp as bsp;
 
+mod diag;
 mod services;
 mod usb_net;
 
@@ -28,13 +41,17 @@ static EXECUTOR: StaticCell<Executor> = StaticCell::new();
 fn main() -> ! {
     let mut board = bsp::board::t41(bsp::board::instances());
 
+    // Configures the pad and direction; diag drives the pin raw from here on,
+    // so blink codes work even where nothing else does.
+    let led = bsp::board::led(&mut board.gpio2, board.pins.p13);
+    diag::stage(1);
+
     // GPT2 becomes the embassy-time monotonic clock. Everything after this
     // point may use `embassy_time`.
     embassy_time_imxrt::init(board.gpt2);
+    diag::stage(2);
 
     defmt::info!("teensy-bridge booting ({} MHz)", bsp::board::ARM_FREQUENCY / 1_000_000);
-
-    let led = bsp::board::led(&mut board.gpio2, board.pins.p13);
 
     // teensy4-bsp hands out the USB1 instances in imxrt-usbd's shape; the
     // fields are the same RAL instances our driver wants.
@@ -43,13 +60,19 @@ fn main() -> ! {
 
     // smoltcp wants a random seed for TCP sequence numbers and port choice.
     let seed = random_seed(&mut board.trng);
+    diag::stage(3);
+
+    // Built before the executor starts: none of this needs a spawner, and
+    // keeping it out of the run() closure makes the boot sequence linear and
+    // so the blink codes unambiguous.
+    let net = usb_net::build(instances, seed);
+    diag::stage(8);
 
     let executor = EXECUTOR.init(Executor::new());
-    executor.run(|spawner| {
+    executor.run(move |spawner| {
+        let stack = net.spawn(spawner);
         spawner.spawn(heartbeat(led).unwrap());
         spawner.spawn(clock_check(spawner).unwrap());
-
-        let stack = usb_net::init(spawner, instances, seed);
         spawner.spawn(link_watch(stack).unwrap());
         spawner.spawn(services::dhcp_server(stack).unwrap());
         spawner.spawn(services::mdns_responder(stack, seed).unwrap());
@@ -58,9 +81,13 @@ fn main() -> ! {
 
 #[embassy_executor::task]
 async fn heartbeat(led: bsp::board::Led) {
+    // A brief blip rather than a 50% duty cycle, so a healthy board cannot be
+    // confused with the hard-fault pattern.
     loop {
-        led.toggle();
-        Timer::after(Duration::from_millis(500)).await;
+        led.set();
+        Timer::after(Duration::from_millis(50)).await;
+        led.clear();
+        Timer::after(Duration::from_millis(1950)).await;
     }
 }
 
