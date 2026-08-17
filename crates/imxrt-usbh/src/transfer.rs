@@ -148,8 +148,15 @@ impl HostMemory {
         }
     }
 
+    /// Size of the bounce buffer.
+    const BUFFER_LEN: usize = 512;
+
     /// Largest data stage a single control transfer can carry.
-    pub const BUFFER_LEN: usize = 512;
+    ///
+    /// The SETUP packet occupies the first 8 bytes of the same buffer, so the
+    /// data stage has that much less room. Checking against the full buffer
+    /// size would overflow it by exactly 8 bytes on a maximum-length transfer.
+    pub const MAX_DATA_LEN: usize = Self::BUFFER_LEN - 8;
 
     #[allow(clippy::mut_from_ref)]
     fn qh(&self) -> &mut Qh {
@@ -202,7 +209,7 @@ impl<const N: u8> ControlPipe<N> {
         data: &mut [u8],
     ) -> Result<usize, Error> {
         let length = setup.length as usize;
-        if length > data.len() || length > HostMemory::BUFFER_LEN {
+        if length > data.len() || length > HostMemory::MAX_DATA_LEN {
             return Err(Error::BufferTooSmall);
         }
 
@@ -393,6 +400,13 @@ mod tests {
         assert_eq!(Endpoint::default_pipe(PortSpeed::Full).max_packet_size, 8);
         assert_eq!(Endpoint::default_pipe(PortSpeed::Low).max_packet_size, 8);
         assert_eq!(Endpoint::default_pipe(PortSpeed::High).address, 0);
+    }
+
+    #[test]
+    fn the_data_limit_leaves_room_for_the_setup_packet() {
+        // The SETUP packet shares the bounce buffer, so the usable data length
+        // must be short of the buffer by those 8 bytes.
+        assert_eq!(HostMemory::MAX_DATA_LEN + 8, HostMemory::BUFFER_LEN);
     }
 
     #[test]

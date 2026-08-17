@@ -498,7 +498,7 @@ impl<const N: u8> HostController<N> {
         }
         // Clamp rather than fail: a partial configuration still tells us about
         // the interfaces it does contain.
-        let want = total.min(buf.len()).min(HostMemory::BUFFER_LEN);
+        let want = total.min(buf.len()).min(HostMemory::MAX_DATA_LEN);
 
         let got = pipe
             .transfer(

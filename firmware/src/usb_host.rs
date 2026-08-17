@@ -94,15 +94,22 @@ pub async fn run(
     // Bounded rather than unconditional: if the link never comes up, the host
     // side must still run, or a network problem would hide the USB host
     // entirely and make it impossible to debug either.
+    // wait_link_up, NOT wait_config_up. With a static IP the configuration is
+    // up before the USB cable has even enumerated, so gating on it does
+    // nothing at all -- which is exactly the mistake that made this look
+    // fixed once and then come back.
     match embassy_time::with_timeout(
-        embassy_time::Duration::from_secs(10),
-        stack.wait_config_up(),
+        embassy_time::Duration::from_secs(15),
+        stack.wait_link_up(),
     )
     .await
     {
-        Ok(()) => defmt::info!("bridge link ready, starting USB host"),
-        Err(_) => defmt::warn!("bridge link not up after 10s, starting USB host anyway"),
+        Ok(()) => defmt::info!("bridge link up, starting USB host"),
+        Err(_) => defmt::warn!("bridge link not up after 15s, starting USB host anyway"),
     }
+
+    // Let the link settle before competing for the executor with it.
+    embassy_time::Timer::after(embassy_time::Duration::from_millis(500)).await;
 
     // SAFETY: nothing else in this firmware touches USB2 or USBPHY2. The BSP
     // drops those instances during board setup rather than handing them out,
