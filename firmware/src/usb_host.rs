@@ -11,8 +11,8 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use imxrt_ral as ral;
 use imxrt_usbh::{
-    class, init_schedule, parse_configuration, BulkPipe, DeviceInfo, Endpoint, HostController,
-    HostMemory, PortSpeed, PortState,
+    class, init_schedule, parse_configuration, BulkPipe, ControlPipe, DeviceInfo, Endpoint,
+    HostController, HostMemory, PortSpeed, PortState,
 };
 
 /// Host port state, published for the LED heartbeat to blink out.
@@ -217,6 +217,20 @@ pub async fn run(
                                                     iface.bulk_in,
                                                     iface.bulk_out,
                                                 );
+
+                                                // A CDC-ACM device stays mute
+                                                // until DTR is asserted, so
+                                                // this is required before any
+                                                // bulk traffic means anything.
+                                                if info.class == class::CDC_CONTROL
+                                                    || iface.class == class::CDC_DATA
+                                                {
+                                                    open_cdc_acm(
+                                                        &mut host, &mut pipe, endpoint,
+                                                    )
+                                                    .await;
+                                                }
+
                                                 probe_bulk(&mut bulk).await;
                                             }
                                         }
@@ -250,23 +264,60 @@ pub async fn run(
     }
 }
 
-/// Reads from the bulk IN endpoint to prove data actually moves.
+/// Brings up the CDC-ACM control interface.
 ///
-/// A device with nothing to say NAKs, which the controller retries until the
-/// transfer times out. That is a successful outcome for this probe: it means
-/// the schedule, queue head and descriptor are all being processed. Data
-/// arriving is better still.
+/// The control interface is number 0 on every CDC-ACM device seen so far; a
+/// general driver should take it from the union functional descriptor.
+async fn open_cdc_acm(host: &mut Host, pipe: &mut ControlPipe<2>, endpoint: Endpoint) {
+    const CONTROL_INTERFACE: u8 = 0;
+
+    match host
+        .set_line_coding(pipe, endpoint, CONTROL_INTERFACE, 115_200)
+        .await
+    {
+        Ok(()) => defmt::info!("CDC-ACM: line coding set to 115200 8N1"),
+        Err(e) => defmt::warn!("CDC-ACM: SET_LINE_CODING failed: {}", e),
+    }
+
+    match host
+        .set_control_line_state(pipe, endpoint, CONTROL_INTERFACE, true, true)
+        .await
+    {
+        Ok(()) => defmt::info!("CDC-ACM: DTR and RTS asserted"),
+        Err(e) => defmt::warn!("CDC-ACM: SET_CONTROL_LINE_STATE failed: {}", e),
+    }
+}
+
+/// Writes a command and reads the reply, to prove bulk works in both
+/// directions.
+///
+/// A bulk IN that times out is **not** proof of anything: a NAKed transfer
+/// leaves the descriptor active while the controller retries, which is
+/// indistinguishable from a schedule that never ran. Only a reply that comes
+/// back distinguishes the two, which is why this writes first.
 async fn probe_bulk(bulk: &mut BulkPipe<2>) {
+    // "AT" is the BleuIO's identify command; a CDC device that does not speak
+    // AT simply will not answer, which is a legitimate outcome.
+    const COMMAND: &[u8] = b"AT\r\n";
+
+    match bulk.write(COMMAND).await {
+        Ok(n) => defmt::info!("bulk OUT: wrote {=usize} bytes", n),
+        Err(e) => {
+            defmt::warn!("bulk OUT failed: {}", e);
+            return;
+        }
+    }
+
     let mut buf = [0u8; 64];
     match bulk.read(&mut buf).await {
-        Ok(0) => defmt::info!("bulk IN: zero-length packet (endpoint alive, no data)"),
+        Ok(0) => defmt::info!("bulk IN: zero-length packet"),
         Ok(n) => {
-            defmt::info!("bulk IN: {=usize} bytes", n);
-            defmt::info!("  first bytes: {=[u8]:02x}", buf[..n.min(16)]);
+            defmt::info!("bulk IN: {=usize} bytes -- BULK WORKS BOTH WAYS", n);
+            defmt::info!("  bytes: {=[u8]:02x}", buf[..n.min(32)]);
         }
-        Err(imxrt_usbh::Error::TransferTimeout) => {
-            defmt::info!("bulk IN: timed out (device had nothing to send; schedule is running)")
-        }
+        Err(imxrt_usbh::Error::TransferTimeout) => defmt::warn!(
+            "bulk IN: timed out. Inconclusive: a NAK and a dead schedule look identical here"
+        ),
         Err(e) => defmt::warn!("bulk IN failed: {}", e),
     }
 }

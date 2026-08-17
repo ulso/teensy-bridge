@@ -550,3 +550,93 @@ impl<const N: u8> HostController<N> {
         Ok(())
     }
 }
+
+/// CDC-ACM class requests.
+///
+/// A CDC-ACM device typically stays silent until the host asserts DTR, so
+/// these are not optional extras: without them a bulk read just NAKs forever
+/// and looks identical to a schedule that is not running.
+pub mod cdc_acm {
+    /// SET_LINE_CODING: baud, stop bits, parity, data bits.
+    pub const SET_LINE_CODING: u8 = 0x20;
+    /// SET_CONTROL_LINE_STATE: DTR and RTS.
+    pub const SET_CONTROL_LINE_STATE: u8 = 0x22;
+
+    pub const DTR: u16 = 1 << 0;
+    pub const RTS: u16 = 1 << 1;
+
+    /// Builds a `SET_LINE_CODING` payload.
+    ///
+    /// Seven bytes: 32-bit baud little-endian, stop bits, parity, data bits.
+    pub fn line_coding(baud: u32, stop_bits: u8, parity: u8, data_bits: u8) -> [u8; 7] {
+        let mut out = [0u8; 7];
+        out[0..4].copy_from_slice(&baud.to_le_bytes());
+        out[4] = stop_bits;
+        out[5] = parity;
+        out[6] = data_bits;
+        out
+    }
+}
+
+/// CDC-ACM class operations.
+impl<const N: u8> HostController<N> {
+    /// Sets the line coding on a CDC-ACM device.
+    ///
+    /// `interface` is the *control* interface number, not the data interface.
+    pub async fn set_line_coding(
+        &mut self,
+        pipe: &mut ControlPipe<N>,
+        endpoint: Endpoint,
+        interface: u8,
+        baud: u32,
+    ) -> Result<(), Error> {
+        // 1 stop bit, no parity, 8 data bits.
+        let mut coding = cdc_acm::line_coding(baud, 0, 0, 8);
+        pipe.transfer(
+            endpoint,
+            SetupPacket {
+                // Class request, host to device, to an interface.
+                request_type: 0x21,
+                request: cdc_acm::SET_LINE_CODING,
+                value: 0,
+                index: interface as u16,
+                length: coding.len() as u16,
+            },
+            &mut coding,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Asserts or clears DTR and RTS.
+    pub async fn set_control_line_state(
+        &mut self,
+        pipe: &mut ControlPipe<N>,
+        endpoint: Endpoint,
+        interface: u8,
+        dtr: bool,
+        rts: bool,
+    ) -> Result<(), Error> {
+        let mut value = 0;
+        if dtr {
+            value |= cdc_acm::DTR;
+        }
+        if rts {
+            value |= cdc_acm::RTS;
+        }
+
+        pipe.transfer(
+            endpoint,
+            SetupPacket {
+                request_type: 0x21,
+                request: cdc_acm::SET_CONTROL_LINE_STATE,
+                value,
+                index: interface as u16,
+                length: 0,
+            },
+            &mut [],
+        )
+        .await?;
+        Ok(())
+    }
+}

@@ -327,6 +327,13 @@ mod tests {
     }
 
     #[test]
+    fn line_coding_is_seven_bytes_little_endian() {
+        let coding = crate::cdc_acm::line_coding(115_200, 0, 0, 8);
+        // 115200 = 0x0001C200
+        assert_eq!(coding, [0x00, 0xc2, 0x01, 0x00, 0, 0, 8]);
+    }
+
+    #[test]
     fn rejects_a_non_configuration_descriptor() {
         // A device descriptor, not a configuration.
         let device = [0x12, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x40, 0x00];
