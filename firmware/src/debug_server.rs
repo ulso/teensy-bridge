@@ -13,7 +13,7 @@
 
 use embassy_net::tcp::TcpSocket;
 use embassy_net::Stack;
-use embassy_time::Duration;
+use embassy_time::{Duration, Timer};
 
 use crate::usb_host;
 
@@ -25,11 +25,21 @@ pub async fn run(stack: Stack<'static>) -> ! {
     let mut rx = [0u8; 512];
     let mut tx = [0u8; 1024];
 
+    // Nothing can be accepted before the interface has an address, and
+    // spinning on a socket that cannot accept yet would starve the executor.
+    stack.wait_config_up().await;
+
     loop {
         let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
         socket.set_timeout(Some(Duration::from_secs(10)));
 
         if socket.accept(DEBUG_PORT).await.is_err() {
+            // This retry MUST await something. `continue` on its own is a
+            // tight loop with no yield point, and on a cooperative
+            // single-threaded executor that starves every other task --
+            // including the NCM runner, which silently takes the network link
+            // down. That bug cost a debugging round; do not remove this.
+            Timer::after(Duration::from_millis(100)).await;
             continue;
         }
 
@@ -41,7 +51,7 @@ pub async fn run(stack: Stack<'static>) -> ! {
         socket.close();
 
         // Let the peer see the FIN before the socket is reused.
-        embassy_time::Timer::after(Duration::from_millis(50)).await;
+        Timer::after(Duration::from_millis(50)).await;
         socket.abort();
     }
 }
