@@ -41,6 +41,14 @@ pub struct Shared {
     pub setup_pending: AtomicBool,
     /// Latched [`event`] flags.
     pub bus_events: AtomicU32,
+
+    // --- Bring-up counters, read via `crate::diagnostics` ---
+    /// Times `Bus::enable` has run.
+    pub enables: AtomicU32,
+    /// Bus resets seen from the host.
+    pub resets: AtomicU32,
+    /// SETUP packets latched.
+    pub setups: AtomicU32,
 }
 
 impl Shared {
@@ -52,6 +60,9 @@ impl Shared {
             ep_enabled: AtomicU32::new(0),
             setup_pending: AtomicBool::new(false),
             bus_events: AtomicU32::new(0),
+            enables: AtomicU32::new(0),
+            resets: AtomicU32::new(0),
+            setups: AtomicU32::new(0),
         }
     }
 

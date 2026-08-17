@@ -573,6 +573,8 @@ impl<const N: u8> embassy_usb_driver::Bus for Bus<N> {
 
         // Run: attach the pull-up and start answering the host.
         usb.USBCMD.write(usb.USBCMD.read() | usbcmd::RS);
+
+        self.shared().enables.fetch_add(1, Ordering::Relaxed);
     }
 
     async fn disable(&mut self) {
@@ -727,6 +729,7 @@ pub fn on_interrupt<const N: u8>() {
     let mut events = 0;
     if status & usbsts::URI != 0 {
         events |= event::RESET;
+        shared.resets.fetch_add(1, Ordering::Relaxed);
     }
     if status & usbsts::SLI != 0 {
         events |= event::SUSPEND;
@@ -743,6 +746,7 @@ pub fn on_interrupt<const N: u8>() {
         // A SETUP packet is latched in the queue head. Leave ENDPTSETUPSTAT
         // set: the control pipe clears it as part of the tripwire protocol.
         if usb.ENDPTSETUPSTAT.read() & 1 != 0 {
+            shared.setups.fetch_add(1, Ordering::Relaxed);
             shared.setup_pending.store(true, Ordering::Release);
             shared.ep_waker[slot(0, false)].wake();
         }
@@ -753,5 +757,40 @@ pub fn on_interrupt<const N: u8>() {
             shared.ep_complete.fetch_or(complete, Ordering::AcqRel);
             wake_endpoints(shared, complete);
         }
+    }
+}
+
+/// A snapshot of controller state, for bring-up without a debug probe.
+#[derive(Clone, Copy, Debug)]
+pub struct Diagnostics {
+    /// Times `Bus::enable` ran. Zero means embassy-usb never asked us to
+    /// attach, so the pull-up was never engaged.
+    pub enables: u32,
+    /// Bus resets seen. Non-zero means the host is talking to us.
+    pub resets: u32,
+    /// SETUP packets latched. Non-zero means enumeration is under way.
+    pub setups: u32,
+    /// `USBCMD.RS`: the run/stop bit that drives the D+ pull-up.
+    pub run_stop: bool,
+    /// `PORTSC1.CCS`: the controller's view of the cable.
+    pub connected: bool,
+    /// `PORTSC1.PSPD`: 0 full, 1 low, 2 high speed.
+    pub speed: u8,
+}
+
+/// Reads a snapshot of USB core `N`'s state.
+pub fn diagnostics<const N: u8>() -> Diagnostics {
+    // SAFETY: plain reads of this core's status registers.
+    let usb = unsafe { &*regs::usb(N) };
+    let shared = &SHARED[core_index(N)];
+    let portsc = usb.PORTSC1.read();
+
+    Diagnostics {
+        enables: shared.enables.load(Ordering::Relaxed),
+        resets: shared.resets.load(Ordering::Relaxed),
+        setups: shared.setups.load(Ordering::Relaxed),
+        run_stop: usb.USBCMD.read() & usbcmd::RS != 0,
+        connected: portsc & portsc::CCS != 0,
+        speed: ((portsc & portsc::PSPD_MASK) >> portsc::PSPD_SHIFT) as u8,
     }
 }

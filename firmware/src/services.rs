@@ -34,6 +34,9 @@ pub const SERIAL_PORT: u16 = 2000;
 
 const DHCP_SERVER_PORT: u16 = 67;
 
+/// The IPv4 mDNS multicast group.
+const MDNS_GROUP: core::net::Ipv4Addr = core::net::Ipv4Addr::new(224, 0, 0, 251);
+
 /// Runs the DHCP server for the attached host.
 ///
 /// The host is pinned to a single address, and the offer deliberately carries
@@ -94,6 +97,15 @@ pub async fn dhcp_server(stack: Stack<'static>) -> ! {
 /// advertising the bridge's services over DNS-SD.
 #[embassy_executor::task]
 pub async fn mdns_responder(stack: Stack<'static>, seed: u64) -> ! {
+    // Binding a socket to the mDNS address is not enough: the interface has to
+    // join the group, or multicast queries are filtered out before smoltcp
+    // ever sees them and the responder sits silent.
+    stack.wait_link_up().await;
+    match stack.join_multicast_group(MDNS_GROUP) {
+        Ok(()) => defmt::info!("joined mDNS multicast group"),
+        Err(e) => defmt::warn!("could not join mDNS group: {}", defmt::Debug2Format(&e)),
+    }
+
     let buffers = UdpBuffers::<1, 1500, 1500, 2>::new();
     let udp = Udp::new(stack, &buffers);
 

@@ -35,7 +35,17 @@ embassy-sync = "0.8"
 embassy-futures = "0.1.2"
 embassy-usb = "0.6"
 embassy-usb-driver = "0.2.2"
-embassy-net = { version = "0.9", features = ["proto-ipv4", "medium-ethernet", "tcp", "udp"] }
+# multicast: required to join 224.0.0.251, without which the board never
+# receives mDNS queries at all.
+# auto-icmp-echo-reply: smoltcp does not answer pings unless asked to.
+embassy-net = { version = "0.9", features = [
+    "proto-ipv4",
+    "medium-ethernet",
+    "tcp",
+    "udp",
+    "multicast",
+    "auto-icmp-echo-reply",
+] }
 embassy-net-driver-channel = "0.4"
 
 # --- Networking services ---
