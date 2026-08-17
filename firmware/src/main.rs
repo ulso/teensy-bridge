@@ -11,18 +11,23 @@
 #![no_std]
 #![no_main]
 
-use defmt_rtt as _;
-
-/// Blinks rather than halting silently, so a panic is visible without a probe.
+/// Logs the panic over the UART, then blinks, so the cause is visible whether
+/// or not the FTDI dongle is connected.
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    defmt::error!("PANIC: {}", defmt::Display2Format(info));
     diag::panic_blink()
 }
 
 /// Same idea for faults: the default handler spins silently, which looks
-/// exactly like a hang.
+/// exactly like a hang. The stacked PC is the single most useful number here.
 #[cortex_m_rt::exception]
-unsafe fn HardFault(_frame: &cortex_m_rt::ExceptionFrame) -> ! {
+unsafe fn HardFault(frame: &cortex_m_rt::ExceptionFrame) -> ! {
+    defmt::error!(
+        "HARD FAULT: pc={=u32:#010x} lr={=u32:#010x} sp-ish",
+        frame.pc(),
+        frame.lr()
+    );
     diag::hardfault_blink()
 }
 
@@ -37,11 +42,22 @@ mod services;
 mod usb_host;
 mod usb_net;
 
+/// Baud for the defmt log UART. 115200 is universally supported by FTDI
+/// dongles; raise it if logging ever becomes the bottleneck.
+const LOG_BAUD: u32 = 115_200;
+
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
 
 #[cortex_m_rt::entry]
 fn main() -> ! {
     let mut board = bsp::board::t41(bsp::board::instances());
+
+    // Logging first, so anything that fails below actually says so. LPUART6 is
+    // the Teensy's Serial1: pin 1 is TX, pin 0 is RX. Wire pin 1 and GND to an
+    // FTDI dongle set to 3.3 V logic.
+    static UART: StaticCell<bsp::hal::lpuart::Lpuart> = StaticCell::new();
+    let uart = bsp::board::lpuart(board.lpuart6, board.pins.p1, board.pins.p0, LOG_BAUD);
+    defmt_serial::defmt_serial(UART.init(uart));
 
     // Configures the pad and direction; diag drives the pin raw from here on,
     // so blink codes work even where nothing else does.

@@ -135,11 +135,36 @@ rustup target add thumbv7em-none-eabihf
 brew install teensy_loader_cli arm-none-eabi-gcc
 ```
 
-Logging is defmt over RTT. With a debug probe attached to the SWD pads:
+## Logging
+
+**A Teensy 4.x has no usable SWD.** An OTP fuse configures the i.MXRT1062 for
+JTAG only — five signals rather than SWD's two — and PJRC does not break them
+out; reaching them needs a [board modification](https://forum.pjrc.com/threads/66180-Teensy-4-1-Debug-Mod-Project).
+An SWD-only probe (a Raspberry Pi Debug Probe, for instance) cannot drive it at
+all. So RTT is not an option and logs go out over a UART.
+
+defmt is sent over LPUART6, which is the Teensy's `Serial1`:
+
+| Teensy pin | Signal | Wire to |
+|---|---|---|
+| 1 | TX | FTDI RX |
+| 0 | RX | FTDI TX (optional; unused today) |
+| GND | — | FTDI GND |
+
+**The Teensy is 3.3 V.** Set the dongle to 3.3 V logic — a 5 V dongle can
+damage the board. Only TX and GND are needed to read logs.
+
+Decode on the host at 115200 baud:
 
 ```bash
-probe-rs attach --chip MIMXRT1062 target/thumbv7em-none-eabihf/release/teensy-bridge
+defmt-print -e target/thumbv7em-none-eabihf/release/teensy-bridge --serial /dev/cu.usbserial-XXXX
 ```
+
+This matters more than it sounds. Both bugs that cost real time in this project
+— a hard fault before USB started, and a busy loop starving the executor —
+happen where a network-based log cannot reach: too early, or with the stack
+already starved. A blocking UART still gets the message out, and the panic and
+hard-fault handlers log through it before falling back to blink codes.
 
 ## Tests
 

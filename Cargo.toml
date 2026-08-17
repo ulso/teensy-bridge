@@ -58,7 +58,9 @@ edge-nal-embassy = "0.9"
 
 # --- Logging / utility ---
 defmt = "1"
-defmt-rtt = "1"
+# RTT needs a debug probe, and a Teensy 4.x has no accessible SWD/JTAG.
+# Logs go out over LPUART6 (pins 1/0) to an FTDI dongle instead.
+defmt-serial = "0.14"
 panic-probe = { version = "1", features = ["print-defmt"] }
 static_cell = "2"
 heapless = "0.9"

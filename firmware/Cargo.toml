@@ -31,7 +31,7 @@ embassy-usb-imxrt.workspace = true
 imxrt-usbh.workspace = true
 
 defmt.workspace = true
-defmt-rtt.workspace = true
+defmt-serial.workspace = true
 static_cell.workspace = true
 heapless.workspace = true
 embedded-io-async.workspace = true
