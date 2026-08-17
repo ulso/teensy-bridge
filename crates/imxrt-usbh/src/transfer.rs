@@ -316,8 +316,11 @@ impl<const N: u8> ControlPipe<N> {
             if Instant::now() > deadline {
                 return Err(Error::TransferTimeout);
             }
-            // Yields, so nothing else is starved while we wait.
-            Timer::after(Duration::from_micros(200)).await;
+            // Yields, so nothing else is starved while we wait. A full speed
+            // control transfer takes on the order of a millisecond, so polling
+            // faster than this only burns executor time competing with the
+            // device-side USB stack.
+            Timer::after(Duration::from_millis(1)).await;
         }
 
         if qtd.error_bits() != 0 {

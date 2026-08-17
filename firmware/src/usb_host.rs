@@ -79,7 +79,28 @@ pub fn enumeration_failures() -> u32 {
 /// Takes `ccm_analog` because PLL7 has to be started here: `teensy4-bsp` only
 /// restarts PLL3 for USB1, so without this the USB2 PHY has no clock.
 #[embassy_executor::task]
-pub async fn run(mut ccm_analog: ral::ccm_analog::CCM_ANALOG) -> ! {
+pub async fn run(
+    mut ccm_analog: ral::ccm_analog::CCM_ANALOG,
+    stack: embassy_net::Stack<'static>,
+) -> ! {
+    // Give the bridge link a chance to come up first. Host enumeration polls,
+    // and doing that while macOS is still configuring our CDC-NCM interface
+    // competes for the executor at exactly the wrong moment -- the observed
+    // symptom was the network interface being created but never brought up.
+    //
+    // Bounded rather than unconditional: if the link never comes up, the host
+    // side must still run, or a network problem would hide the USB host
+    // entirely and make it impossible to debug either.
+    match embassy_time::with_timeout(
+        embassy_time::Duration::from_secs(10),
+        stack.wait_config_up(),
+    )
+    .await
+    {
+        Ok(()) => defmt::info!("bridge link ready, starting USB host"),
+        Err(_) => defmt::warn!("bridge link not up after 10s, starting USB host anyway"),
+    }
+
     // SAFETY: nothing else in this firmware touches USB2 or USBPHY2. The BSP
     // drops those instances during board setup rather than handing them out,
     // so there is no token to take.

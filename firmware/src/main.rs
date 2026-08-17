@@ -101,7 +101,7 @@ fn main() -> ! {
         spawner.spawn(link_watch(stack).unwrap());
         spawner.spawn(services::dhcp_server(stack).unwrap());
         spawner.spawn(services::mdns_responder(stack, seed).unwrap());
-        spawner.spawn(usb_host::run(ccm_analog).unwrap());
+        spawner.spawn(usb_host::run(ccm_analog, stack).unwrap());
         spawner.spawn(debug_server::run(stack).unwrap());
     })
 }
@@ -136,13 +136,46 @@ fn random_seed(trng: &mut bsp::hal::trng::Trng) -> u64 {
     ((word() as u64) << 32) | word() as u64
 }
 
-/// Reports when the host brings the bridge link up.
+/// Tracks the bridge link and the device controller's own counters.
+///
+/// The link going down is the symptom we are chasing; the controller counters
+/// say whether the device side is still being driven at all when it happens.
 #[embassy_executor::task]
 async fn link_watch(stack: embassy_net::Stack<'static>) {
     stack.wait_link_up().await;
     defmt::info!("bridge link up, board at {}", defmt::Debug2Format(&usb_net::BOARD_IP));
     stack.wait_config_up().await;
     defmt::info!("bridge network configured");
+
+    // Report continuously, not only on transitions: the interesting window is
+    // around host enumeration, and a transition-only log tells us nothing if
+    // the capture starts afterwards.
+    let mut was_up = true;
+    let mut tick = 0u32;
+    loop {
+        Timer::after(Duration::from_millis(500)).await;
+        tick += 1;
+
+        let up = stack.is_link_up();
+        let changed = up != was_up;
+
+        // Every transition, plus a periodic sample every 5 s.
+        if changed || tick % 10 == 0 {
+            let dev = embassy_usb_imxrt::diagnostics::<1>();
+            let msg = if changed { "CHANGED" } else { "sample" };
+            defmt::info!(
+                "link {} {} | resets={=u32} setups={=u32} run_stop={=bool} conn={=bool} cfg={=bool}",
+                msg,
+                if up { "UP" } else { "DOWN" },
+                dev.resets,
+                dev.setups,
+                dev.run_stop,
+                dev.connected,
+                stack.is_config_up()
+            );
+            was_up = up;
+        }
+    }
 }
 
 /// Liveness heartbeat, and a genuine check on the GPT2 time driver.
