@@ -27,10 +27,9 @@ pub const HOSTNAME: &str = "teensy-bridge";
 
 /// TCP port for the `rtl_tcp` service.
 pub const RTL_TCP_PORT: u16 = 1234;
-/// TCP port for the bridged CDC-ACM serial device. Used once the host side
-/// lands; advertised here so the port map lives in one place.
-#[allow(dead_code)]
-pub const SERIAL_PORT: u16 = 2000;
+/// TCP port for the bridged CDC-ACM serial device. Matches the sibling
+/// pico-io boards, so one discovery tool sees both the same way.
+pub const SERIAL_PORT: u16 = crate::serial_bridge::SERIAL_PORT;
 
 const DHCP_SERVER_PORT: u16 = 67;
 
@@ -129,6 +128,19 @@ pub async fn mdns_responder(stack: Stack<'static>, seed: u64) -> ! {
         txt_kvs: &[("device", "rtl-sdr-v4")],
     };
 
+    // Advertised only while a CDC-ACM device is actually attached, so the
+    // service list never contains an endpoint that cannot be connected to.
+    let usbserial = Service {
+        name: HOSTNAME,
+        priority: 0,
+        weight: 0,
+        service: "_usbserial",
+        protocol: "_tcp",
+        port: SERIAL_PORT,
+        service_subtypes: &[],
+        txt_kvs: &[("txtvers", "1"), ("protocol", "raw")],
+    };
+
     let signal = Signal::<NoopRawMutex, ()>::new();
 
     loop {
@@ -152,7 +164,10 @@ pub async fn mdns_responder(stack: Stack<'static>, seed: u64) -> ! {
 
                 defmt::info!("mDNS responding for {}.local", HOSTNAME);
 
-                let answers = ServiceAnswers::new(&host, &rtl_tcp);
+                let answers = BridgeAnswers {
+                    rtl_tcp: ServiceAnswers::new(&host, &rtl_tcp),
+                    usbserial: ServiceAnswers::new(&host, &usbserial),
+                };
                 if let Err(e) = mdns.run(HostAnswersMdnsHandler::new(&answers)).await {
                     defmt::warn!("mDNS responder stopped: {}", defmt::Debug2Format(&e));
                 }
@@ -163,5 +178,33 @@ pub async fn mdns_responder(stack: Stack<'static>, seed: u64) -> ! {
         }
 
         Timer::after(Duration::from_secs(1)).await;
+    }
+}
+
+/// Answers for the services this bridge currently offers.
+///
+/// `_rtl_tcp._tcp` is always advertised; `_usbserial._tcp` only while a
+/// CDC-ACM device is attached, which is checked on every query rather than
+/// captured once. Withdrawing a service this way means the list never offers
+/// an endpoint with nothing behind it.
+///
+/// Note each `ServiceAnswers` re-emits the host's own A record, so answering
+/// for two services repeats it. Responders tolerate that.
+struct BridgeAnswers<'a> {
+    rtl_tcp: ServiceAnswers<'a>,
+    usbserial: ServiceAnswers<'a>,
+}
+
+impl edge_mdns::HostAnswers for BridgeAnswers<'_> {
+    fn visit<F, E>(&self, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(edge_mdns::HostAnswer) -> Result<(), E>,
+        E: From<edge_mdns::MdnsError>,
+    {
+        self.rtl_tcp.visit(&mut f)?;
+        if crate::usb_host::serial_available() {
+            self.usbserial.visit(&mut f)?;
+        }
+        Ok(())
     }
 }

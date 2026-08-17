@@ -1,0 +1,112 @@
+//! Bridges the host-side CDC-ACM device to a TCP port.
+//!
+//! Anything a client writes to TCP 7000 goes out the device's bulk OUT
+//! endpoint, and anything the device sends on bulk IN comes back over TCP.
+//!
+//! # Why this is not a `select` over two reads
+//!
+//! The obvious shape is `select(tcp.read(), bulk.read())`, but dropping a
+//! half-finished bulk read leaves the transfer descriptor Active and the
+//! controller still writing into its buffer. The next read would then
+//! re-prepare a descriptor that is still in use.
+//!
+//! Instead this selects over `wait_read_ready`, which buffers nothing and is
+//! therefore safe to drop, and polls the USB side with a bounded read that
+//! cancels itself properly on timeout.
+
+use embassy_net::tcp::TcpSocket;
+use embassy_net::Stack;
+use embassy_time::{Duration, Timer};
+use embassy_futures::select::{select, Either};
+use imxrt_usbh::BulkPipe;
+
+/// TCP port for the bridged serial device. Matches the sibling pico-io boards.
+pub const SERIAL_PORT: u16 = 7000;
+
+/// How long to wait for USB data before checking the TCP side again.
+///
+/// Short enough that typing feels immediate, long enough that an idle device
+/// does not spend all its time cancelling transfers.
+const USB_POLL: Duration = Duration::from_millis(20);
+
+/// Runs the bridge until the device is unplugged.
+///
+/// `is_attached` lets the caller stop the bridge when the device disappears;
+/// without it a disconnect would leave this looping on a dead endpoint.
+pub async fn run(
+    stack: Stack<'static>,
+    bulk: &mut BulkPipe<2>,
+    is_attached: impl Fn() -> bool,
+) {
+    let mut rx = [0u8; 1024];
+    let mut tx = [0u8; 1024];
+
+    while is_attached() {
+        let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
+        // No timeout: a serial session may legitimately sit idle for hours.
+        socket.set_timeout(None);
+
+        if socket.accept(SERIAL_PORT).await.is_err() {
+            // Must await something here, or a failing accept spins and starves
+            // every other task on this executor.
+            Timer::after(Duration::from_millis(100)).await;
+            continue;
+        }
+
+        defmt::info!("serial bridge: client connected");
+        pump(&mut socket, bulk, &is_attached).await;
+        defmt::info!("serial bridge: client disconnected");
+
+        socket.abort();
+        Timer::after(Duration::from_millis(50)).await;
+    }
+}
+
+/// Moves bytes in both directions until either end goes away.
+async fn pump(
+    socket: &mut TcpSocket<'_>,
+    bulk: &mut BulkPipe<2>,
+    is_attached: &impl Fn() -> bool,
+) {
+    let mut from_usb = [0u8; 64];
+    let mut from_tcp = [0u8; 64];
+
+    loop {
+        if !is_attached() {
+            return;
+        }
+
+        // Wait for either TCP data or the poll interval. `wait_read_ready`
+        // consumes nothing, so dropping it loses no data.
+        let ready = select(socket.wait_read_ready(), Timer::after(USB_POLL)).await;
+
+        if let Either::First(()) = ready {
+            match socket.read(&mut from_tcp).await {
+                // Zero means the peer closed its side.
+                Ok(0) => return,
+                Ok(n) => {
+                    if let Err(e) = bulk.write(&from_tcp[..n]).await {
+                        defmt::warn!("serial bridge: USB write failed: {}", e);
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+
+        // Always drain the USB side, whichever arm woke us.
+        match bulk.poll_read(&mut from_usb, USB_POLL).await {
+            Ok(0) => {}
+            Ok(n) => {
+                use embedded_io_async::Write;
+                if socket.write_all(&from_usb[..n]).await.is_err() {
+                    return;
+                }
+            }
+            Err(e) => {
+                defmt::warn!("serial bridge: USB read failed: {}", e);
+                return;
+            }
+        }
+    }
+}

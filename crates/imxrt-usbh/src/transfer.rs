@@ -602,11 +602,51 @@ impl<const N: u8> BulkPipe<N> {
         self.configured = true;
     }
 
+    /// Polls the bulk IN endpoint, returning 0 if nothing arrived in time.
+    ///
+    /// Intended for bridging, where an idle device is the normal case and a
+    /// timeout is not an error. Cancels cleanly so the descriptor is safe to
+    /// reuse immediately.
+    pub async fn poll_read(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, Error> {
+        match self.read_inner(buf, timeout).await {
+            Ok(n) => Ok(n),
+            Err(Error::TransferTimeout) => {
+                self.cancel_in().await;
+                Ok(0)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Abandons an in-flight bulk IN transfer.
+    ///
+    /// Clearing Active stops further transactions, detaching the chain stops
+    /// the queue head picking it up again, and the async advance doorbell is
+    /// how the controller tells us it is no longer looking at the descriptor.
+    /// Without that handshake the next transfer could re-prepare a descriptor
+    /// the controller is still reading.
+    async fn cancel_in(&mut self) {
+        let mem = self.mem;
+        let qtd = mem.bulk_qtd(0);
+        let qh = mem.qh_at(qh_index::BULK_IN);
+
+        qtd.deactivate();
+        qtd.clean_invalidate();
+        qh.detach();
+        qh.clean_invalidate();
+
+        ring_doorbell::<N>().await;
+    }
+
     /// Reads up to `buf.len()` bytes from the bulk IN endpoint.
     ///
     /// Returns the number of bytes actually received; a short read is normal
     /// and simply means the device had less to say.
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        self.read_inner(buf, Duration::from_millis(1000)).await
+    }
+
+    async fn read_inner(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, Error> {
         if !self.configured {
             return Err(Error::NotConfigured);
         }
@@ -632,7 +672,7 @@ impl<const N: u8> BulkPipe<N> {
         qh.queue(qtd as *const Qtd);
         qh.clean_invalidate();
 
-        wait_for_qtd::<N>(qtd, qh).await?;
+        wait_for_qtd_timeout::<N>(qtd, qh, timeout).await?;
 
         let received = len - qtd.bytes_remaining();
         if received > 0 {
@@ -688,8 +728,39 @@ impl<const N: u8> BulkPipe<N> {
 /// clears it, so a single failure would otherwise poison every later transfer
 /// on that endpoint.
 async fn wait_for_qtd<const N: u8>(qtd: &Qtd, qh: &Qh) -> Result<(), Error> {
-    const TIMEOUT: Duration = Duration::from_millis(1000);
-    let deadline = Instant::now() + TIMEOUT;
+    wait_for_qtd_timeout::<N>(qtd, qh, Duration::from_millis(1000)).await
+}
+
+/// Rings the asynchronous advance doorbell and waits for the acknowledgement.
+///
+/// This is the controller's guarantee that it has finished with descriptors
+/// software has just unlinked. Bounded, because the doorbell never completes
+/// if the asynchronous schedule is not actually running.
+async fn ring_doorbell<const N: u8>() {
+    use crate::regs::usbsts;
+
+    let usb = crate::regs_usb::<N>();
+
+    // Acknowledge any stale completion before asking for a new one.
+    usb.USBSTS.write(usbsts::AAI);
+    usb.USBCMD.write(usb.USBCMD.read() | usbcmd::IAA);
+
+    let deadline = Instant::now() + Duration::from_millis(50);
+    while usb.USBSTS.read() & usbsts::AAI == 0 {
+        if Instant::now() > deadline {
+            return;
+        }
+        Timer::after(Duration::from_micros(500)).await;
+    }
+    usb.USBSTS.write(usbsts::AAI);
+}
+
+async fn wait_for_qtd_timeout<const N: u8>(
+    qtd: &Qtd,
+    qh: &Qh,
+    timeout: Duration,
+) -> Result<(), Error> {
+    let deadline = Instant::now() + timeout;
 
     loop {
         qtd.invalidate();

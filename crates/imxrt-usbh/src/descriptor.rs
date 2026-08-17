@@ -176,6 +176,12 @@ impl Qtd {
         ((self.token.read() & TOKEN_BYTES_MASK) >> TOKEN_BYTES_SHIFT) as usize
     }
 
+    /// Clears the Active bit so the controller stops issuing transactions for
+    /// this descriptor. Used to abandon a transfer that timed out.
+    pub fn deactivate(&mut self) {
+        self.token.write(self.token.read() & !status::ACTIVE);
+    }
+
     pub fn clean_invalidate(&self) {
         dcache::clean_invalidate(self as *const Qtd as usize, core::mem::size_of::<Qtd>());
     }
@@ -318,6 +324,15 @@ impl Qh {
         } else {
             link & !0b11111
         }
+    }
+
+    /// Detaches whatever chain is queued, so the controller finds nothing to
+    /// execute on the next pass.
+    pub fn detach(&mut self) {
+        self.overlay.next.write(TERMINATE);
+        self.overlay.alt_next.write(TERMINATE);
+        self.overlay.token.write(0);
+        self.current_qtd.write(0);
     }
 
     pub fn overlay_token(&self) -> u32 {

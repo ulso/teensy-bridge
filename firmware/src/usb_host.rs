@@ -68,6 +68,27 @@ static ATTACHED: Mutex<CriticalSectionRawMutex, Option<DeviceInfo>> = Mutex::new
 /// Count of enumeration attempts that failed, so a flaky device is visible.
 static ENUM_FAILURES: AtomicU32 = AtomicU32::new(0);
 
+/// Whether a CDC-ACM device is attached and bridged. Drives the conditional
+/// `_usbserial._tcp` advertisement.
+static SERIAL_READY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the bridged serial service should currently be advertised.
+pub fn serial_available() -> bool {
+    SERIAL_READY.load(Ordering::Acquire)
+}
+
+/// Whether the downstream device is still physically present.
+///
+/// Read straight from the port status rather than from cached state, so the
+/// bridge notices an unplug immediately.
+fn host_still_attached() -> bool {
+    matches!(
+        STATUS.load(Ordering::Relaxed),
+        status::LOW_SPEED | status::FULL_SPEED | status::HIGH_SPEED
+    )
+}
+
 /// Renders the attached device for the debug endpoint.
 pub async fn attached_device() -> Option<DeviceInfo> {
     *ATTACHED.lock().await
@@ -232,6 +253,17 @@ pub async fn run(
                                                 }
 
                                                 probe_bulk(&mut bulk).await;
+
+                                                // Serve the device over TCP
+                                                // until it is unplugged.
+                                                SERIAL_READY.store(true, Ordering::Release);
+                                                crate::serial_bridge::run(
+                                                    stack,
+                                                    &mut bulk,
+                                                    || host_still_attached(),
+                                                )
+                                                .await;
+                                                SERIAL_READY.store(false, Ordering::Release);
                                             }
                                         }
                                     }

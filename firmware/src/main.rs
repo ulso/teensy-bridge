@@ -38,6 +38,7 @@ use teensy4_bsp as bsp;
 
 mod debug_server;
 mod diag;
+mod serial_bridge;
 mod services;
 mod usb_host;
 mod usb_net;
