@@ -1,0 +1,67 @@
+[workspace]
+resolver = "2"
+members = [
+    "firmware",
+    "crates/embassy-time-imxrt",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ulso/teensy-bridge"
+
+[workspace.dependencies]
+# --- Chip / board ---
+teensy4-bsp = { version = "0.6", features = ["rt"] }
+# Chip features must match what teensy4-bsp selects, or the RAL/HAL will
+# disagree about which registers exist.
+imxrt-hal = { version = "0.6", features = ["imxrt1060"] }
+imxrt-ral = { version = "0.6", features = ["imxrt1062", "rt"] }
+imxrt-iomuxc = "0.3"
+
+# --- Cortex-M runtime ---
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7"
+critical-section = "1.2"
+
+# --- Embassy ---
+embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "executor-interrupt"] }
+embassy-time = "0.5.1"
+embassy-time-driver = "0.2.2"
+embassy-time-queue-utils = "0.3"
+embassy-sync = "0.8"
+embassy-futures = "0.1.2"
+embassy-usb = "0.6"
+embassy-usb-driver = "0.2.2"
+embassy-net = { version = "0.9", features = ["proto-ipv4", "medium-ethernet", "tcp", "udp"] }
+embassy-net-driver-channel = "0.4"
+
+# --- Networking services ---
+# edge-net: no_std DHCP *server* and mDNS/DNS-SD responder.
+edge-dhcp = "0.8"
+edge-mdns = "0.8"
+edge-nal = "0.7"
+edge-nal-embassy = "0.9"
+
+# --- Logging / utility ---
+defmt = "1"
+defmt-rtt = "1"
+panic-probe = { version = "1", features = ["print-defmt"] }
+static_cell = "2"
+heapless = "0.9"
+rand_core = "0.9"
+
+# --- Local crates ---
+embassy-time-imxrt = { path = "crates/embassy-time-imxrt" }
+
+[profile.dev]
+opt-level = 1
+debug = 2
+
+[profile.release]
+opt-level = "s"
+debug = 2
+lto = "fat"
+codegen-units = 1
+# Keep overflow checks on: this firmware does a lot of index math over DMA rings.
+overflow-checks = true

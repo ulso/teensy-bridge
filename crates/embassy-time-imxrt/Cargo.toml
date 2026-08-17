@@ -1,0 +1,18 @@
+[package]
+name = "embassy-time-imxrt"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "embassy-time driver for NXP i.MX RT10xx built on GPT"
+
+[dependencies]
+imxrt-hal.workspace = true
+imxrt-ral.workspace = true
+cortex-m.workspace = true
+cortex-m-rt.workspace = true
+critical-section.workspace = true
+# The GPT tick is exactly 1 MHz (PERCLK 1 MHz, prescaler 1), so pin the
+# global tick rate here rather than making users configure it.
+embassy-time-driver = { workspace = true, features = ["tick-hz-1_000_000"] }
+embassy-time-queue-utils.workspace = true
+defmt = { workspace = true, optional = true }
