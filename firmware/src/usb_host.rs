@@ -10,7 +10,10 @@ use core::sync::atomic::AtomicU32;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use imxrt_ral as ral;
-use imxrt_usbh::{ControlPipe, DeviceInfo, HostController, HostMemory, PortSpeed, PortState};
+use imxrt_usbh::{
+    class, parse_configuration, ControlPipe, DeviceInfo, Endpoint, HostController, HostMemory,
+    PortSpeed, PortState,
+};
 
 /// Host port state, published for the LED heartbeat to blink out.
 ///
@@ -161,6 +164,48 @@ pub async fn run(
                             info.num_configurations
                         );
                         *ATTACHED.lock().await = Some(info);
+
+                        // Now that the device is addressed, read its
+                        // configuration and select it. This is also the first
+                        // multi-packet control IN the driver performs.
+                        let endpoint = Endpoint {
+                            address: info.address,
+                            endpoint: 0,
+                            max_packet_size: info.max_packet_size,
+                            speed,
+                        };
+                        let mut cfg_buf = [0u8; 256];
+                        match host
+                            .read_configuration(&mut pipe, endpoint, 0, &mut cfg_buf)
+                            .await
+                        {
+                            Ok(raw) => {
+                                defmt::info!("configuration descriptor: {=usize} bytes", raw.len());
+                                // A CDC-ACM adapter puts its bulk endpoints on
+                                // a CDC Data interface; a vendor device like
+                                // the RTL-SDR does not, so fall back to any
+                                // interface with bulk endpoints.
+                                let parsed = parse_configuration(raw, Some(class::CDC_DATA))
+                                    .filter(|c| c.data_interface.is_some())
+                                    .or_else(|| parse_configuration(raw, None));
+
+                                match parsed {
+                                    Some(cfg) => {
+                                        report_configuration(&cfg);
+                                        if let Err(e) = host
+                                            .set_configuration(&mut pipe, endpoint, cfg.value)
+                                            .await
+                                        {
+                                            defmt::warn!("SET_CONFIGURATION failed: {}", e);
+                                        } else {
+                                            defmt::info!("configuration {=u8} selected", cfg.value);
+                                        }
+                                    }
+                                    None => defmt::warn!("could not parse configuration"),
+                                }
+                            }
+                            Err(e) => defmt::warn!("reading configuration failed: {}", e),
+                        }
                     }
                     Err(e) => {
                         ENUM_FAILURES.fetch_add(1, Ordering::Relaxed);
@@ -182,6 +227,33 @@ pub async fn run(
                 STATUS.store(status::IDLE, Ordering::Relaxed);
             }
         }
+    }
+}
+
+fn report_configuration(cfg: &imxrt_usbh::ConfigurationInfo) {
+    defmt::info!(
+        "config value={=u8} interfaces={=u8} total_len={=u16}",
+        cfg.value,
+        cfg.num_interfaces,
+        cfg.total_length
+    );
+    match cfg.data_interface {
+        Some(iface) => {
+            defmt::info!(
+                "  data interface {=u8}: class={=u8:#04x}/{=u8:#04x}/{=u8:#04x}",
+                iface.number,
+                iface.class,
+                iface.subclass,
+                iface.protocol
+            );
+            if let Some(ep) = iface.bulk_in {
+                defmt::info!("  bulk IN  ep={=u8:#04x} max_packet={=u16}", ep.address, ep.max_packet_size);
+            }
+            if let Some(ep) = iface.bulk_out {
+                defmt::info!("  bulk OUT ep={=u8:#04x} max_packet={=u16}", ep.address, ep.max_packet_size);
+            }
+        }
+        None => defmt::warn!("  no interface with bulk endpoints found"),
     }
 }
 

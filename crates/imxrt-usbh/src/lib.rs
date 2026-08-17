@@ -30,10 +30,15 @@ use imxrt_ral as ral;
 
 mod dcache;
 mod descriptor;
+mod descriptors;
 mod regs;
 mod transfer;
 
 pub use descriptor::status as qtd_status;
+pub use descriptors::{
+    class, parse_configuration, transfer_type, ConfigurationInfo, DescriptorIter,
+    EndpointDescriptor, InterfaceInfo,
+};
 pub use regs::PortSpeed;
 pub use transfer::{descriptor_type, request, ControlPipe, Endpoint, HostMemory, SetupPacket};
 
@@ -451,5 +456,92 @@ impl<const N: u8> HostController<N> {
             num_configurations: buf[17],
             address,
         })
+    }
+}
+
+/// Configuration handling: read the descriptor, then select it.
+impl<const N: u8> HostController<N> {
+    /// Reads the full configuration descriptor into `buf`.
+    ///
+    /// Two transfers: the 9-byte header gives `wTotalLength`, then the whole
+    /// thing. Asking for more than the device has is legal but some devices
+    /// dislike it, and the second read exercises a multi-packet control IN,
+    /// which is where data toggle handling is first put under real strain.
+    pub async fn read_configuration<'a>(
+        &mut self,
+        pipe: &mut ControlPipe<N>,
+        endpoint: Endpoint,
+        index: u8,
+        buf: &'a mut [u8],
+    ) -> Result<&'a [u8], Error> {
+        let mut header = [0u8; 9];
+        let got = pipe
+            .transfer(
+                endpoint,
+                SetupPacket {
+                    request_type: 0x80,
+                    request: request::GET_DESCRIPTOR,
+                    value: (descriptor_type::CONFIGURATION << 8) | index as u16,
+                    index: 0,
+                    length: 9,
+                },
+                &mut header,
+            )
+            .await?;
+        if got < 9 {
+            return Err(Error::BadDescriptor);
+        }
+
+        let total = u16::from_le_bytes([header[2], header[3]]) as usize;
+        if total < 9 {
+            return Err(Error::BadDescriptor);
+        }
+        // Clamp rather than fail: a partial configuration still tells us about
+        // the interfaces it does contain.
+        let want = total.min(buf.len()).min(HostMemory::BUFFER_LEN);
+
+        let got = pipe
+            .transfer(
+                endpoint,
+                SetupPacket {
+                    request_type: 0x80,
+                    request: request::GET_DESCRIPTOR,
+                    value: (descriptor_type::CONFIGURATION << 8) | index as u16,
+                    index: 0,
+                    length: want as u16,
+                },
+                &mut buf[..want],
+            )
+            .await?;
+
+        Ok(&buf[..got])
+    }
+
+    /// Selects a configuration by its `bConfigurationValue`.
+    ///
+    /// Note this is the descriptor's value field, not its index; they are
+    /// commonly both 1, which hides the difference until they are not.
+    pub async fn set_configuration(
+        &mut self,
+        pipe: &mut ControlPipe<N>,
+        endpoint: Endpoint,
+        value: u8,
+    ) -> Result<(), Error> {
+        pipe.transfer(
+            endpoint,
+            SetupPacket {
+                request_type: 0x00,
+                request: request::SET_CONFIGURATION,
+                value: value as u16,
+                index: 0,
+                length: 0,
+            },
+            &mut [],
+        )
+        .await?;
+
+        // The device reconfigures its endpoints; give it a moment before use.
+        Timer::after(Duration::from_millis(10)).await;
+        Ok(())
     }
 }
