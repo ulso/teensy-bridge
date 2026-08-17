@@ -154,11 +154,19 @@ defmt is sent over LPUART6, which is the Teensy's `Serial1`:
 **The Teensy is 3.3 V.** Set the dongle to 3.3 V logic — a 5 V dongle can
 damage the board. Only TX and GND are needed to read logs.
 
-Decode on the host at 115200 baud:
+Decode on the host (note the subcommand form, and match the baud to
+`LOG_BAUD` in `main.rs`):
 
 ```bash
-defmt-print -e target/thumbv7em-none-eabihf/release/teensy-bridge --serial /dev/cu.usbserial-XXXX
+defmt-print -e target/thumbv7em-none-eabihf/release/teensy-bridge serial --path /dev/cu.usbserial-XXXX --baud 1000000
 ```
+
+Only one decoder can hold the port; a second gets "Device or resource busy".
+
+**Log writes are blocking, so the baud rate is an executor cost.** Measured at
+115200, one defmt frame took about 1 ms, which showed up as 1 ms/s of apparent
+clock drift. 1 Mbaud brings that to roughly 0.12 ms. Keep this in mind before
+adding logging to the SDR streaming path.
 
 This matters more than it sounds. Both bugs that cost real time in this project
 — a hard fault before USB started, and a busy loop starving the executor —

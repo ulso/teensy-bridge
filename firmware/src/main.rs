@@ -42,9 +42,13 @@ mod services;
 mod usb_host;
 mod usb_net;
 
-/// Baud for the defmt log UART. 115200 is universally supported by FTDI
-/// dongles; raise it if logging ever becomes the bottleneck.
-const LOG_BAUD: u32 = 115_200;
+/// Baud for the defmt log UART.
+///
+/// Writes are blocking, so the baud rate is a direct executor cost: at 115200
+/// a single defmt frame measured ~1 ms, which showed up as 1 ms/s of drift in
+/// the liveness task. 1 Mbaud cuts that by roughly a factor of eight and is
+/// well within an FT232R's range. Match it with `defmt-print --baud`.
+const LOG_BAUD: u32 = 1_000_000;
 
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
 
@@ -141,21 +145,29 @@ async fn link_watch(stack: embassy_net::Stack<'static>) {
     defmt::info!("bridge network configured");
 }
 
-/// Sanity check for the GPT2 time driver: reports drift between the tick
-/// count and the number of one-second sleeps actually taken.
+/// Liveness heartbeat, and a genuine check on the GPT2 time driver.
+///
+/// Deadlines are absolute rather than `Timer::after` from "now". A relative
+/// sleep accumulates every iteration's wakeup latency and blocking log write,
+/// which previously read as ~1 ms/s of "drift" that had nothing to do with the
+/// clock. Against a fixed schedule, any remaining drift is real.
 #[embassy_executor::task]
 async fn clock_check(_spawner: Spawner) {
+    const PERIOD: Duration = Duration::from_secs(10);
+
     let start = Instant::now();
-    let mut seconds = 0u32;
+    let mut tick = 0u32;
     loop {
-        Timer::after(Duration::from_secs(1)).await;
-        seconds += 1;
+        tick += 1;
+        Timer::at(start + PERIOD * tick).await;
+
+        let expected_ms = (PERIOD * tick).as_millis();
         let elapsed_ms = start.elapsed().as_millis();
         defmt::info!(
-            "alive {=u32}s | monotonic {=u64}ms | drift {=i64}ms",
-            seconds,
+            "alive {=u64}s | monotonic {=u64}ms | drift {=i64}ms",
+            expected_ms / 1000,
             elapsed_ms,
-            elapsed_ms as i64 - (seconds as i64 * 1000),
+            elapsed_ms as i64 - expected_ms as i64,
         );
     }
 }
