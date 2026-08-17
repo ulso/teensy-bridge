@@ -5,8 +5,12 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
+use core::sync::atomic::AtomicU32;
+
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::Mutex;
 use imxrt_ral as ral;
-use imxrt_usbh::{HostController, PortSpeed, PortState};
+use imxrt_usbh::{ControlPipe, DeviceInfo, HostController, HostMemory, PortSpeed, PortState};
 
 /// Host port state, published for the LED heartbeat to blink out.
 ///
@@ -48,6 +52,28 @@ pub fn status_name() -> &'static str {
 /// header. USB1 is the device-side micro-USB socket.
 type Host = HostController<2>;
 
+/// Address assigned to the single supported downstream device.
+const DEVICE_ADDRESS: u8 = 1;
+
+/// Schedule memory for the host controller. Static because the controller
+/// holds pointers into it.
+static HOST_MEMORY: HostMemory = HostMemory::new();
+
+/// Identity of whatever is currently attached, for the debug endpoint.
+static ATTACHED: Mutex<CriticalSectionRawMutex, Option<DeviceInfo>> = Mutex::new(None);
+
+/// Count of enumeration attempts that failed, so a flaky device is visible.
+static ENUM_FAILURES: AtomicU32 = AtomicU32::new(0);
+
+/// Renders the attached device for the debug endpoint.
+pub async fn attached_device() -> Option<DeviceInfo> {
+    *ATTACHED.lock().await
+}
+
+pub fn enumeration_failures() -> u32 {
+    ENUM_FAILURES.load(Ordering::Relaxed)
+}
+
 /// Watches the host port and reports what is attached.
 ///
 /// Takes `ccm_analog` because PLL7 has to be started here: `teensy4-bsp` only
@@ -77,6 +103,9 @@ pub async fn run(mut ccm_analog: ral::ccm_analog::CCM_ANALOG) -> ! {
         core::future::pending::<()>().await;
     }
 
+    // Installs the asynchronous schedule and enables it.
+    let mut pipe = ControlPipe::<2>::new(&HOST_MEMORY);
+
     defmt::info!("USB host port powered, waiting for a device");
 
     loop {
@@ -94,7 +123,32 @@ pub async fn run(mut ccm_analog: ral::ccm_analog::CCM_ANALOG) -> ! {
                     },
                     Ordering::Relaxed,
                 );
+
+                // A device needs a moment after reset before it will answer.
+                embassy_time::Timer::after(embassy_time::Duration::from_millis(50)).await;
+
+                match host.enumerate(&mut pipe, speed, DEVICE_ADDRESS).await {
+                    Ok(info) => {
+                        defmt::info!(
+                            "enumerated: vid={=u16:#06x} pid={=u16:#06x} class={=u8:#04x}/{=u8:#04x}/{=u8:#04x} ep0={=u16} configs={=u8}",
+                            info.vendor_id,
+                            info.product_id,
+                            info.class,
+                            info.subclass,
+                            info.protocol,
+                            info.max_packet_size,
+                            info.num_configurations
+                        );
+                        *ATTACHED.lock().await = Some(info);
+                    }
+                    Err(e) => {
+                        ENUM_FAILURES.fetch_add(1, Ordering::Relaxed);
+                        defmt::warn!("enumeration failed: {}", e);
+                    }
+                }
+
                 wait_for_disconnect(&mut host).await;
+                *ATTACHED.lock().await = None;
                 STATUS.store(status::IDLE, Ordering::Relaxed);
                 defmt::info!("device disconnected");
             }

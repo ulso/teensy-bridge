@@ -44,7 +44,7 @@ pub async fn run(stack: Stack<'static>) -> ! {
         }
 
         let mut out = heapless::String::<896>::new();
-        write_status(&mut out);
+        write_status(&mut out).await;
 
         let _ = embedded_io_async::Write::write_all(&mut socket, out.as_bytes()).await;
         let _ = embedded_io_async::Write::flush(&mut socket).await;
@@ -58,7 +58,7 @@ pub async fn run(stack: Stack<'static>) -> ! {
 
 /// Builds the snapshot. Kept separate so it stays easy to extend as the host
 /// stack grows.
-fn write_status(out: &mut heapless::String<896>) {
+async fn write_status(out: &mut heapless::String<896>) {
     use core::fmt::Write;
 
     let _ = writeln!(out, "teensy-bridge status");
@@ -85,4 +85,22 @@ fn write_status(out: &mut heapless::String<896>) {
     // --- Host side (USB2) ---
     let _ = writeln!(out, "\n[usb host / USB2]");
     let _ = writeln!(out, "  port={}", usb_host::status_name());
+    let _ = writeln!(out, "  enum_failures={}", usb_host::enumeration_failures());
+
+    match usb_host::attached_device().await {
+        Some(info) => {
+            let _ = writeln!(out, "  vid={:04x} pid={:04x}", info.vendor_id, info.product_id);
+            let _ = writeln!(
+                out,
+                "  class={:02x}/{:02x}/{:02x}",
+                info.class, info.subclass, info.protocol
+            );
+            let _ = writeln!(out, "  ep0_max_packet={}", info.max_packet_size);
+            let _ = writeln!(out, "  configurations={}", info.num_configurations);
+            let _ = writeln!(out, "  address={}", info.address);
+        }
+        None => {
+            let _ = writeln!(out, "  device=(none enumerated)");
+        }
+    }
 }

@@ -5,8 +5,9 @@
 //! sequences and schedule handling here are ported from the EHCI specification
 //! and the i.MX RT1060 reference manual rather than wrapped.
 //!
-//! This module is currently the **bring-up layer**: clocks, PHY, port power,
-//! and connect/reset/speed detection. Transfers come next.
+//! Implemented so far: clocks, PHY, port power, connect/reset/speed detection,
+//! the asynchronous schedule, control transfers, and device enumeration.
+//! Bulk and interrupt transfers come next.
 //!
 //! # Board wiring on a Teensy 4.1
 //!
@@ -27,10 +28,22 @@
 use embassy_time::{Duration, Timer};
 use imxrt_ral as ral;
 
+mod dcache;
+mod descriptor;
 mod regs;
+mod transfer;
 
+pub use descriptor::status as qtd_status;
 pub use regs::PortSpeed;
+pub use transfer::{descriptor_type, request, ControlPipe, Endpoint, HostMemory, SetupPacket};
+
 use regs::{portsc, usbcmd, usbmode, usbphy_ctrl};
+
+/// Register block accessor shared with the transfer module.
+pub(crate) fn regs_usb<const N: u8>() -> &'static regs::Usb {
+    // SAFETY: the `HostController` for core N owns this block.
+    unsafe { &*regs::usb(N) }
+}
 
 /// Errors from host controller bring-up.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,6 +59,32 @@ pub enum Error {
     /// means the controller handed the port to a companion controller that
     /// does not exist here.
     PortNotEnabled,
+    /// A transfer did not complete in time.
+    TransferTimeout,
+    /// The device stalled, or the controller reported a transaction error.
+    TransferFailed,
+    /// The caller's buffer, or the driver's bounce buffer, is too small.
+    BufferTooSmall,
+    /// A descriptor came back malformed.
+    BadDescriptor,
+}
+
+/// What enumeration learned about the attached device.
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct DeviceInfo {
+    pub vendor_id: u16,
+    pub product_id: u16,
+    /// Class, subclass and protocol from the device descriptor. A value of 0
+    /// means "look at the interface descriptors instead", which is what
+    /// composite devices and most CDC-ACM adapters do.
+    pub class: u8,
+    pub subclass: u8,
+    pub protocol: u8,
+    pub max_packet_size: u16,
+    pub num_configurations: u8,
+    /// The address assigned during enumeration.
+    pub address: u8,
 }
 
 /// State of the downstream port.
@@ -315,5 +354,102 @@ impl<const N: u8> HostController<N> {
         // Write-1-to-clear, while preserving the bits that are not.
         usb.PORTSC1.write((portsc & !portsc::PE) | portsc::CSC);
         true
+    }
+}
+
+/// Enumeration: address the device and read its identity.
+impl<const N: u8> HostController<N> {
+    /// Runs standard enumeration on the freshly reset port.
+    ///
+    /// Follows the usual sequence: read the first 8 bytes of the device
+    /// descriptor to learn the real control endpoint size, assign an address,
+    /// then read the descriptor in full.
+    ///
+    /// `address` is what to assign; 1 is fine when only one device is
+    /// supported.
+    pub async fn enumerate(
+        &mut self,
+        pipe: &mut ControlPipe<N>,
+        speed: PortSpeed,
+        address: u8,
+    ) -> Result<DeviceInfo, Error> {
+        let mut buf = [0u8; 64];
+
+        // --- Learn the control endpoint's real packet size ---
+        //
+        // Only the first 8 bytes are requested, because until bMaxPacketSize0
+        // is known the host must assume the conservative minimum, and asking
+        // for more than one packet's worth would be undefined.
+        let mut endpoint = Endpoint::default_pipe(speed);
+        let got = pipe
+            .transfer(
+                endpoint,
+                SetupPacket {
+                    request_type: 0x80,
+                    request: request::GET_DESCRIPTOR,
+                    value: descriptor_type::DEVICE << 8,
+                    index: 0,
+                    length: 8,
+                },
+                &mut buf[..8],
+            )
+            .await?;
+
+        if got < 8 || buf[1] != descriptor_type::DEVICE as u8 {
+            return Err(Error::BadDescriptor);
+        }
+        // bMaxPacketSize0 is byte 7.
+        endpoint.max_packet_size = buf[7] as u16;
+        if endpoint.max_packet_size == 0 {
+            return Err(Error::BadDescriptor);
+        }
+
+        // --- Assign an address ---
+        pipe.transfer(
+            endpoint,
+            SetupPacket {
+                request_type: 0x00,
+                request: request::SET_ADDRESS,
+                value: address as u16,
+                index: 0,
+                length: 0,
+            },
+            &mut [],
+        )
+        .await?;
+
+        // USB 2.0 9.2.6.3: the device has 2 ms to take on the new address.
+        Timer::after(Duration::from_millis(10)).await;
+        endpoint.address = address;
+
+        // --- Read the whole descriptor, now correctly addressed ---
+        let got = pipe
+            .transfer(
+                endpoint,
+                SetupPacket {
+                    request_type: 0x80,
+                    request: request::GET_DESCRIPTOR,
+                    value: descriptor_type::DEVICE << 8,
+                    index: 0,
+                    length: 18,
+                },
+                &mut buf[..18],
+            )
+            .await?;
+
+        if got < 18 {
+            return Err(Error::BadDescriptor);
+        }
+
+        Ok(DeviceInfo {
+            vendor_id: u16::from_le_bytes([buf[8], buf[9]]),
+            product_id: u16::from_le_bytes([buf[10], buf[11]]),
+            class: buf[4],
+            subclass: buf[5],
+            protocol: buf[6],
+            max_packet_size: endpoint.max_packet_size,
+            num_configurations: buf[17],
+            address,
+        })
     }
 }
