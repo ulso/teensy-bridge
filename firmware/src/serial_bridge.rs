@@ -56,18 +56,20 @@ pub async fn run(
                 defmt::info!("serial bridge: client connected");
                 pump(&mut socket, bulk, &is_attached).await;
                 defmt::info!("serial bridge: client disconnected");
+
+                // Abort only a socket that actually held a connection.
+                // Aborting one still sitting in Listen leaves it unable to
+                // accept again, which spins this loop and, because every
+                // socket shares one set, takes the other services with it.
+                socket.abort();
+                // Let the peer see the reset before the socket is reused.
+                Timer::after(Duration::from_millis(50)).await;
             }
             Err(e) => {
                 defmt::warn!("serial bridge: accept failed: {}", defmt::Debug2Format(&e));
-                // Must await something here, or a failing accept spins and
-                // starves every other task on this executor.
-                Timer::after(Duration::from_millis(200)).await;
+                Timer::after(Duration::from_millis(500)).await;
             }
         }
-
-        socket.abort();
-        // Let the peer see the reset before the socket is reused.
-        Timer::after(Duration::from_millis(50)).await;
     }
 }
 

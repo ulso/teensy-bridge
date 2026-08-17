@@ -58,6 +58,13 @@ type Host = HostController<2>;
 /// Address assigned to the single supported downstream device.
 const DEVICE_ADDRESS: u8 = 1;
 
+/// Isolation switch for the TCP serial bridge.
+///
+/// Kept as a switch because it earned its keep: disabling it proved the bridge
+/// was NOT the cause of the network failures, which had been blamed on it
+/// twice.
+const BRIDGE_ENABLED: bool = true;
+
 /// Schedule memory for the host controller. Static because the controller
 /// holds pointers into it.
 static HOST_MEMORY: HostMemory = HostMemory::new();
@@ -256,14 +263,27 @@ pub async fn run(
 
                                                 // Serve the device over TCP
                                                 // until it is unplugged.
-                                                SERIAL_READY.store(true, Ordering::Release);
-                                                crate::serial_bridge::run(
-                                                    stack,
-                                                    &mut bulk,
-                                                    || host_still_attached(),
-                                                )
-                                                .await;
-                                                SERIAL_READY.store(false, Ordering::Release);
+                                                //
+                                                // Disabling this proved the
+                                                // bridge is not what breaks the
+                                                // network: with it off, the
+                                                // CDC-NCM link still failed to
+                                                // come up and every service
+                                                // died with it.
+                                                if BRIDGE_ENABLED {
+                                                    SERIAL_READY.store(true, Ordering::Release);
+                                                    crate::serial_bridge::run(
+                                                        stack,
+                                                        &mut bulk,
+                                                        || host_still_attached(),
+                                                    )
+                                                    .await;
+                                                    SERIAL_READY.store(false, Ordering::Release);
+                                                } else {
+                                                    defmt::info!(
+                                                        "serial bridge DISABLED for isolation test"
+                                                    );
+                                                }
                                             }
                                         }
                                     }
