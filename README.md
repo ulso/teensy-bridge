@@ -17,7 +17,8 @@ A Rust/embassy USB bridge for the Teensy 4.1 (i.MX RT1062).
 | embassy-usb driver for the i.MXRT device controller | **working on hardware** (high speed) |
 | CDC-NCM + embassy-net | **working on hardware** |
 | DHCP server + mDNS/DNS-SD | **working on hardware** |
-| EHCI USB host controller driver | not started |
+| EHCI host bring-up (clocks, PHY, VBUS, port reset) | **working on hardware** |
+| EHCI transfers (schedules, QH/qTD) | not started |
 | Host enumeration + CDC-ACM class | not started |
 | RTL2832U/R828D driver | not started |
 | `rtl_tcp` server | not started |
@@ -59,6 +60,19 @@ obviously distinct — an earlier version used 700 ms for the fault against a
 (enable count, bus resets, SETUP packets, run/stop, connect status, speed) for
 the same reason.
 
+The heartbeat blip count doubles as the host port state: 1 idle, 2 reset
+failed, 3/4/5 enabled at low/full/high speed, 6 controller init failed.
+
+Once the bridge link is up there is a better channel — a plain-text snapshot
+on TCP 9999:
+
+```bash
+nc 192.168.7.1 9999
+```
+
+It is not advertised over mDNS and is not HTTP: it is a development aid, not a
+product surface.
+
 ## What had to be written from scratch
 
 Two substantial pieces of this project do not exist in the Rust ecosystem and
@@ -82,6 +96,16 @@ A third, smaller gap — no `embassy-time` driver for this chip — is closed by
 
 - **Teensy 4.1 required** for the broken-out USB host header (USB2/OTG2). On a
   4.0 the host D+/D- are bottom-side pads only.
+- **`teensy4-bsp` never starts PLL7.** Board setup restarts PLL3 for USB1
+  only, so a host on USB2 must start PLL7 itself or the PHY has no 480 MHz
+  clock and the port is silently dead.
+- **VBUS on the host header is software-gated.** `GPIO_EMC_40` (GPIO3_IO26)
+  drives a TPD3S014 current-limit switch; until it is high there is no 5 V on
+  the connector and nothing can even signal a connect. This is what
+  `USBHost.begin()` does in the Arduino library. The pad is not a numbered
+  Teensy pin, so `teensy4-pins` does not hand it out.
+- Host mode needs the PHY UTMI level shifters (`ENUTMILEVEL2/3`) that device
+  mode can leave alone.
 - The RTL-SDR draws ~300 mA. Feed the host port from a supply that can carry
   it rather than from a laptop-powered Teensy alone.
 - The M7 has a D-cache. Every USB descriptor and data buffer must live in

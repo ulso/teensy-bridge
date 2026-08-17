@@ -31,6 +31,19 @@ pub fn blip_count() -> u8 {
     STATUS.load(Ordering::Relaxed)
 }
 
+/// Human-readable host port state, for the debug endpoint.
+pub fn status_name() -> &'static str {
+    match STATUS.load(Ordering::Relaxed) {
+        status::IDLE => "idle (powered, nothing attached)",
+        status::RESET_FAILED => "attached, reset failed",
+        status::LOW_SPEED => "enabled, low speed",
+        status::FULL_SPEED => "enabled, full speed",
+        status::HIGH_SPEED => "enabled, high speed",
+        status::CONTROLLER_ERROR => "controller init failed",
+        _ => "unknown",
+    }
+}
+
 /// USB2 is the host-capable port, broken out on the Teensy 4.1's five-pin
 /// header. USB1 is the device-side micro-USB socket.
 type Host = HostController<2>;

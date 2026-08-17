@@ -31,6 +31,7 @@ use embassy_time::{Duration, Instant, Timer};
 use static_cell::StaticCell;
 use teensy4_bsp as bsp;
 
+mod debug_server;
 mod diag;
 mod services;
 mod usb_host;
@@ -81,6 +82,7 @@ fn main() -> ! {
         spawner.spawn(services::dhcp_server(stack).unwrap());
         spawner.spawn(services::mdns_responder(stack, seed).unwrap());
         spawner.spawn(usb_host::run(ccm_analog).unwrap());
+        spawner.spawn(debug_server::run(stack).unwrap());
     })
 }
 

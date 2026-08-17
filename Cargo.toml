@@ -62,6 +62,7 @@ defmt-rtt = "1"
 panic-probe = { version = "1", features = ["print-defmt"] }
 static_cell = "2"
 heapless = "0.9"
+embedded-io-async = "0.7"
 rand_core = { version = "0.10", default-features = false }
 
 # --- Local crates ---
