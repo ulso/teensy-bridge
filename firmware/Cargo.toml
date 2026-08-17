@@ -28,6 +28,7 @@ edge-nal-embassy.workspace = true
 bridge-core.workspace = true
 embassy-time-imxrt.workspace = true
 embassy-usb-imxrt.workspace = true
+imxrt-usbh.workspace = true
 
 defmt.workspace = true
 defmt-rtt.workspace = true

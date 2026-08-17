@@ -5,6 +5,7 @@ members = [
     "crates/bridge-core",
     "crates/embassy-time-imxrt",
     "crates/embassy-usb-imxrt",
+    "crates/imxrt-usbh",
 ]
 
 [workspace.package]
@@ -66,7 +67,8 @@ rand_core = { version = "0.10", default-features = false }
 # --- Local crates ---
 bridge-core = { path = "crates/bridge-core" }
 embassy-time-imxrt = { path = "crates/embassy-time-imxrt" }
-embassy-usb-imxrt = { path = "crates/embassy-usb-imxrt" }
+embassy-usb-imxrt = { path = "crates/embassy-usb-imxrt", features = ["defmt"] }
+imxrt-usbh = { path = "crates/imxrt-usbh", features = ["defmt"] }
 
 [profile.dev]
 opt-level = 1

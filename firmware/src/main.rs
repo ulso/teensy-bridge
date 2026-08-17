@@ -33,6 +33,7 @@ use teensy4_bsp as bsp;
 
 mod diag;
 mod services;
+mod usb_host;
 mod usb_net;
 
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
@@ -62,6 +63,9 @@ fn main() -> ! {
     let seed = random_seed(&mut board.trng);
     diag::stage(3);
 
+    // The host side needs this to start PLL7; teensy4-bsp only restarts PLL3.
+    let ccm_analog = board.ccm_analog;
+
     // Built before the executor starts: none of this needs a spawner, and
     // keeping it out of the run() closure makes the boot sequence linear and
     // so the blink codes unambiguous.
@@ -76,18 +80,23 @@ fn main() -> ! {
         spawner.spawn(link_watch(stack).unwrap());
         spawner.spawn(services::dhcp_server(stack).unwrap());
         spawner.spawn(services::mdns_responder(stack, seed).unwrap());
+        spawner.spawn(usb_host::run(ccm_analog).unwrap());
     })
 }
 
 #[embassy_executor::task]
 async fn heartbeat(led: bsp::board::Led) {
-    // A brief blip rather than a 50% duty cycle, so a healthy board cannot be
-    // confused with the hard-fault pattern.
+    // Brief blips rather than a 50% duty cycle, so a healthy board cannot be
+    // confused with the hard-fault pattern. The count reports host port state
+    // -- see usb_host::status -- because defmt is invisible without a probe.
     loop {
-        led.set();
-        Timer::after(Duration::from_millis(50)).await;
-        led.clear();
-        Timer::after(Duration::from_millis(1950)).await;
+        for _ in 0..usb_host::blip_count() {
+            led.set();
+            Timer::after(Duration::from_millis(60)).await;
+            led.clear();
+            Timer::after(Duration::from_millis(240)).await;
+        }
+        Timer::after(Duration::from_millis(1700)).await;
     }
 }
 

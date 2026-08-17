@@ -766,6 +766,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "imxrt-usbh"
+version = "0.1.0"
+dependencies = [
+ "cortex-m",
+ "defmt",
+ "embassy-sync",
+ "embassy-time",
+ "imxrt-hal",
+ "imxrt-ral",
+]
+
+[[package]]
 name = "jiff"
 version = "0.2.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1160,6 +1172,7 @@ dependencies = [
  "heapless 0.9.3",
  "imxrt-hal",
  "imxrt-ral",
+ "imxrt-usbh",
  "static_cell",
  "teensy4-bsp",
 ]
