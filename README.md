@@ -139,7 +139,22 @@ nowhere.
 | Board | `192.168.7.1/24`, `teensy-bridge.local` |
 | Host | `192.168.7.2/24`, via DHCP |
 | `rtl_tcp` | TCP 1234, advertised as `_rtl_tcp._tcp.local` |
-| Bridged serial | TCP 2000 |
+| Bridged serial | TCP 7000, advertised as `_usbserial._tcp.local` |
+
+### Service advertisement conventions
+
+Port 7000 and the TXT keys `txtvers=1` / `protocol=raw` match the sibling
+`pico-io-fruit-jam` board, so one discovery tool sees both the same way.
+
+One deliberate difference: the Fruit Jam registers `_usbserial._tcp` behind a
+compile-time feature and reports actual attachment separately in its HTTP
+status API. This board instead advertises the service **only while a CDC-ACM
+device is really attached**, and withdraws it on unplug, so the service list
+never contains an endpoint that cannot be connected to.
+
+The hostname stays plain `teensy-bridge.local` with no UID suffix. If a second
+board ever appears on the same network, mDNS will rename it and the suffix
+question comes back.
 
 ## Layout
 
