@@ -308,10 +308,21 @@ impl Qh {
 
     /// Queues a transfer chain by pointing the overlay at its first qTD.
     pub fn queue(&mut self, first: *const Qtd) {
+        // Preserve the data toggle.
+        //
+        // With DTC clear -- which is how bulk and interrupt endpoints are
+        // configured -- the queue head owns DATA0/DATA1 across transfers and
+        // keeps it in bit 31 of the overlay token. Zeroing the whole token
+        // resets the toggle to DATA0 on every transfer, so the first transfer
+        // works, the second desynchronises, the controller retries until CERR
+        // is exhausted, and the queue head halts. The symptom is a bulk
+        // endpoint that carries exactly one exchange and then fails forever.
+        let toggle = self.overlay.token.read() & TOKEN_TOGGLE;
+
         self.overlay.next.write(first as u32);
         self.overlay.alt_next.write(TERMINATE);
-        // Clearing status hands ownership to the controller cleanly.
-        self.overlay.token.write(0);
+        // Status cleared, toggle kept.
+        self.overlay.token.write(toggle);
         self.current_qtd.write(0);
     }
 
@@ -329,9 +340,13 @@ impl Qh {
     /// Detaches whatever chain is queued, so the controller finds nothing to
     /// execute on the next pass.
     pub fn detach(&mut self) {
+        // Same reasoning as `queue`: abandoning a transfer must not lose the
+        // endpoint's data toggle, or the next one starts out of sync.
+        let toggle = self.overlay.token.read() & TOKEN_TOGGLE;
+
         self.overlay.next.write(TERMINATE);
         self.overlay.alt_next.write(TERMINATE);
-        self.overlay.token.write(0);
+        self.overlay.token.write(toggle);
         self.current_qtd.write(0);
     }
 
@@ -521,17 +536,50 @@ mod tests {
     }
 
     #[test]
-    fn queueing_clears_the_overlay_status() {
+    fn queueing_clears_status_but_keeps_the_data_toggle() {
+        // An earlier version of this test asserted the whole token was zeroed,
+        // which is precisely the bug: it encoded the wrong invariant and so
+        // passed while bulk endpoints failed after one transfer.
         let mut qh = Qh::new();
-        qh.configure(0, 0, ep_speed::HIGH, 64, true, true, true);
-        // Leave a stale halted status behind.
-        qh.overlay.token.write(status::HALTED | status::ACTIVE);
+        qh.configure(1, 1, ep_speed::HIGH, 512, false, false, false);
+
+        // Controller has advanced the toggle to DATA1 and then halted.
+        qh.overlay.token.write(TOKEN_TOGGLE | status::HALTED | status::ACTIVE);
 
         let qtd = Qtd::new();
         qh.queue(&qtd);
 
-        assert_eq!(qh.overlay_token(), 0, "stale status would re-run a transfer");
+        assert_eq!(
+            qh.overlay_token() & TOKEN_TOGGLE,
+            TOKEN_TOGGLE,
+            "the queue head owns the toggle when DTC is clear; losing it \
+             desynchronises the very next transfer"
+        );
+        assert_eq!(qh.overlay_token() & 0xff, 0, "status must be cleared");
         assert_eq!(qh.overlay.next.read(), &qtd as *const Qtd as u32);
+    }
+
+    #[test]
+    fn detaching_also_keeps_the_data_toggle() {
+        let mut qh = Qh::new();
+        qh.configure(1, 1, ep_speed::HIGH, 512, false, false, false);
+        qh.overlay.token.write(TOKEN_TOGGLE | status::ACTIVE);
+
+        qh.detach();
+
+        assert_eq!(qh.overlay_token() & TOKEN_TOGGLE, TOKEN_TOGGLE);
+        assert_eq!(qh.overlay.next.read(), TERMINATE);
+    }
+
+    #[test]
+    fn a_fresh_queue_head_starts_at_data0() {
+        // Endpoints begin at DATA0 after configuration; only the controller
+        // advances it from there.
+        let mut qh = Qh::new();
+        qh.configure(1, 1, ep_speed::HIGH, 512, false, false, false);
+        let qtd = Qtd::new();
+        qh.queue(&qtd);
+        assert_eq!(qh.overlay_token() & TOKEN_TOGGLE, 0);
     }
 }
 
