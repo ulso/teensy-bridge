@@ -114,6 +114,17 @@ pub mod portsc {
 pub mod usbphy_ctrl {
     pub const SFTRST: u32 = 1 << 31;
     pub const CLKGATE: u32 = 1 << 30;
+    /// Enables the high-speed disconnect detector.
+    ///
+    /// The EHCI core does not detect the removal of a high-speed device by
+    /// itself: it depends on the PHY comparing signal amplitude at the end of
+    /// each frame, and that comparator is off out of reset. Without this bit
+    /// the port reports a device as connected forever after it is unplugged.
+    ///
+    /// It must be off across a port reset -- it would otherwise interfere with
+    /// the chirp handshake -- and only turned on once the port has come up in
+    /// high speed.
+    pub const ENHOSTDISCONDETECT: u32 = 1 << 1;
     /// Enables the UTMI level shifters. Host mode needs these for full and
     /// low speed signalling.
     pub const ENUTMILEVEL2: u32 = 1 << 14;

@@ -131,6 +131,18 @@ pub fn port_connected<const N: u8>() -> bool {
     usb.PORTSC1.read() & regs::portsc::CCS != 0
 }
 
+/// Raw port and command registers, for diagnosing what the port reports.
+///
+/// Returns `(PORTSC1, USBCMD, USBSTS)`. Presence, enable state, suspend and
+/// the PHY low-power bit all live in PORTSC1, and whether the controller is
+/// running -- and so whether it is transmitting the traffic that disconnect
+/// detection depends on -- lives in USBCMD.
+pub fn port_diagnostics<const N: u8>() -> (u32, u32, u32) {
+    // SAFETY: reads of three status registers.
+    let usb = unsafe { &*regs::usb(N) };
+    (usb.PORTSC1.read(), usb.USBCMD.read(), usb.USBSTS.read())
+}
+
 pub struct HostController<const N: u8> {
     _private: (),
 }
@@ -327,6 +339,13 @@ impl<const N: u8> HostController<N> {
     pub async fn reset_port(&mut self) -> Result<PortSpeed, Error> {
         let usb = Self::usb();
 
+        // The disconnect detector must be off across reset: it samples the
+        // line during the chirp handshake and can corrupt speed negotiation.
+        // It goes back on below, once the port is up at high speed.
+        Self::phy()
+            .CTRL_CLR
+            .write(usbphy_ctrl::ENHOSTDISCONDETECT);
+
         // Clear the sticky change bits so we can tell a new event from an old
         // one. They are write-1-to-clear and sit alongside bits that are not,
         // so write them explicitly rather than writing back the whole word.
@@ -363,7 +382,24 @@ impl<const N: u8> HostController<N> {
             return Err(Error::PortNotEnabled);
         }
 
-        Ok(PortSpeed::from_portsc(portsc))
+        let speed = PortSpeed::from_portsc(portsc);
+
+        // Now that the port is up, arm the detector -- but only for high
+        // speed. Full and low speed disconnects show up as SE0 on the bus and
+        // the core sees those unaided; the amplitude comparator exists because
+        // a high-speed device idles at a level the core cannot distinguish
+        // from an empty port.
+        //
+        // Without this the port reports a device as present forever after it
+        // is unplugged, and every layer above -- disconnect waits, bridge
+        // teardown, re-enumeration -- waits on a bit that never changes.
+        if speed == PortSpeed::High {
+            Self::phy()
+                .CTRL_SET
+                .write(usbphy_ctrl::ENHOSTDISCONDETECT);
+        }
+
+        Ok(speed)
     }
 
     /// Whether the device is still attached.

@@ -209,15 +209,27 @@ async fn link_watch(stack: embassy_net::Stack<'static>) {
         if changed || tick % 10 == 0 {
             let dev = embassy_usb_imxrt::diagnostics::<1>();
             let msg = if changed { "CHANGED" } else { "sample" };
+            // The host port registers come along because a device swap
+            // produced no events at all, and the question is whether PORTSC1
+            // reflects the cable. CCS is bit 0, PE bit 2, SUSP bit 7, PHCD
+            // bit 23.
+            let (portsc, usbcmd, usbsts) = imxrt_usbh::port_diagnostics::<2>();
             defmt::info!(
-                "link {} {} | resets={=u32} setups={=u32} run_stop={=bool} conn={=bool} cfg={=bool}",
+                "link {} {} | resets={=u32} setups={=u32} run_stop={=bool} conn={=bool} cfg={=bool} | host portsc={=u32:#010x} ccs={=bool} pe={=bool} susp={=bool} phcd={=bool} usbcmd={=u32:#06x} usbsts={=u32:#06x}",
                 msg,
                 if up { "UP" } else { "DOWN" },
                 dev.resets,
                 dev.setups,
                 dev.run_stop,
                 dev.connected,
-                stack.is_config_up()
+                stack.is_config_up(),
+                portsc,
+                portsc & 1 != 0,
+                portsc & (1 << 2) != 0,
+                portsc & (1 << 7) != 0,
+                portsc & (1 << 23) != 0,
+                usbcmd,
+                usbsts,
             );
             was_up = up;
         }
