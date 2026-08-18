@@ -155,10 +155,34 @@ Two encoding errors the tests caught, both of which would have failed quietly:
   0x01, register 0x0a. The swapped version addresses a register that exists, so
   it would have looked like it worked.
 
+### Throughput: measured, not the bottleneck
+
+| Rate | Delivered | Needed | Overruns | Ring margin |
+|---|---|---|---|---|
+| 2.048 Msps | 4096 kB/s | 4096 | 0 | 10/10 |
+| 2.4 Msps | 4801 kB/s | 4800 | 0 | 10/10 |
+| 3.2 Msps | 6386 kB/s | 6400 | 0 | 10/10 |
+
+Zero overruns and a full ring at every rate: the transfer layer is not the
+limiting factor anywhere in the dongle's range. 6386 kB/s sustained is ~56%
+above what 2.048 Msps needs, which is the headroom `rtl_tcp` will spend.
+
+The 0.2% shortfall at 3.2 Msps is the dongle, not the host -- the ring never
+ran dry, so nothing was dropped on our side. 3.2 Msps is outside the RTL2832U's
+reliable range and is known to drop samples at the source; 2.4 Msps is the
+practical maximum.
+
+**A mismeasurement worth recording.** The first sweep reported 4 kB/s at
+2.4 Msps and read as a hard ceiling. It was not: changing the sample rate
+soft-resets the demodulator and flushes the endpoint FIFO, which also resets
+the device's data toggle, and a ring still holding the old toggle receives
+nothing at all. 4 kB/s with 100 empty polls is a stall, not a shortfall -- the
+empty-poll count is what distinguishes them, which is why the benchmark reports
+it.
+
 ### Next
 
-1. Plug the RTL-SDR V4 into the host port and read the benchmark line.
-2. Then the R828D tuner: I2C 0x74 via the repeater, low IF (`V4_LOW_IF`), and
+1. The R828D tuner the R828D tuner: I2C 0x74 via the repeater, low IF (`V4_LOW_IF`), and
    below 28.8 MHz the V4 upconverts by the crystal frequency with an inverted
    spectrum (negate Q).
 3. Then the `rtl_tcp` server on port 1234, which is already advertised.

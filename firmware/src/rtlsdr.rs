@@ -89,12 +89,27 @@ pub async fn start(
         .await?;
     }
 
+    let actual = set_sample_rate(pipe, ep, SAMPLE_RATE).await?;
+
+    stream.start(device, rtl::SAMPLE_ENDPOINT & 0x0f, max_packet_size);
+    defmt::info!("RTL2832U: streaming from endpoint 0x81");
+    Ok(actual)
+}
+
+/// Programs the resampler, returning the rate achieved.
+///
+/// The demodulator is soft-reset afterwards because the resampler latches its
+/// ratio on reset, and the endpoint FIFO is flushed so the first samples out
+/// are not ones captured under the previous rate.
+pub async fn set_sample_rate(
+    pipe: &mut ControlPipe<2>,
+    ep: Endpoint,
+    rate: u32,
+) -> Result<u32, Error> {
     let (high, low, actual) =
-        rtl::sample_rate_ratio(rtl::XTAL_HZ, SAMPLE_RATE).ok_or(Error::BufferTooSmall)?;
-    for (addr, value) in [
-        (rtl::RSAMP_RATIO_HIGH, high),
-        (rtl::RSAMP_RATIO_LOW, low),
-    ] {
+        rtl::sample_rate_ratio(rtl::XTAL_HZ, rate).ok_or(Error::BufferTooSmall)?;
+
+    for (addr, value) in [(rtl::RSAMP_RATIO_HIGH, high), (rtl::RSAMP_RATIO_LOW, low)] {
         apply(
             pipe,
             ep,
@@ -107,7 +122,6 @@ pub async fn start(
         )
         .await?;
     }
-    // Soft reset again: the resampler picks up its new ratio on reset.
     for value in [0x14u16, 0x10] {
         apply(
             pipe,
@@ -121,15 +135,11 @@ pub async fn start(
         )
         .await?;
     }
-    defmt::info!("RTL2832U: sample rate {=u32} Hz", actual);
-
-    // Discard whatever the chip buffered under the previous configuration.
     for op in rtl::RESET_BUFFER {
         apply(pipe, ep, *op).await?;
     }
 
-    stream.start(device, rtl::SAMPLE_ENDPOINT & 0x0f, max_packet_size);
-    defmt::info!("RTL2832U: streaming from endpoint 0x81");
+    defmt::info!("RTL2832U: sample rate {=u32} Hz", actual);
     Ok(actual)
 }
 
@@ -138,7 +148,7 @@ pub async fn start(
 /// This is the measurement the SDR work has been waiting on: whether the
 /// transfer layer can carry 2.048 Msps at all. It runs before any tuner code
 /// so that a shortfall cannot be blamed on, or hidden by, the tuner.
-pub async fn benchmark(stream: &mut StreamPipe<2>, window: Duration) {
+pub async fn benchmark(stream: &mut StreamPipe<2>, window: Duration, rate: u32) {
     let mut buf = [0u8; imxrt_usbh::SLOT_LEN];
     let mut bytes = 0u64;
     let mut empty = 0u32;
@@ -159,27 +169,27 @@ pub async fn benchmark(stream: &mut StreamPipe<2>, window: Duration) {
     // Kilobytes per second, computed in integer arithmetic: bytes/ms is
     // already kB/s.
     let kb_per_s = bytes / elapsed_ms;
-    // 2.048 Msps of 8-bit I/Q is 4096 kB/s.
-    const TARGET_KB_S: u64 = 4096;
+    // Two bytes per sample, I and Q.
+    let target_kb_s = (rate as u64 * 2) / 1000;
 
     defmt::info!(
-        "RTL2832U throughput: {=u64} kB/s over {=u64} ms ({=u64} bytes, {=u32} empty polls, {=u32} overruns, margin {=u32}/10)",
+        "RTL2832U @ {=u32} Hz: {=u64} kB/s (need {=u64}) over {=u64} ms, {=u64} bytes, {=u32} empty polls, {=u32} overruns, margin {=u32}/10",
+        rate,
         kb_per_s,
+        target_kb_s,
         elapsed_ms,
         bytes,
         empty,
         stream.overruns(),
         stream.margin_tenths()
     );
-    if kb_per_s >= TARGET_KB_S {
-        defmt::info!(
-            "RTL2832U: meets the {=u64} kB/s needed for 2.048 Msps",
-            TARGET_KB_S
-        );
+    if kb_per_s >= target_kb_s {
+        defmt::info!("RTL2832U @ {=u32} Hz: KEEPS UP", rate);
     } else {
         defmt::warn!(
-            "RTL2832U: BELOW the {=u64} kB/s needed for 2.048 Msps",
-            TARGET_KB_S
+            "RTL2832U @ {=u32} Hz: SHORT by {=u64} kB/s",
+            rate,
+            target_kb_s - kb_per_s
         );
     }
 }

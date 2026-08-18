@@ -65,6 +65,13 @@ const DEVICE_ADDRESS: u8 = 1;
 /// twice.
 const BRIDGE_ENABLED: bool = true;
 
+/// Run the throughput sweep when an RTL-SDR attaches.
+///
+/// A measurement harness, not a feature: it costs 15 s at every attach and
+/// belongs off once `rtl_tcp` sets the rate on request. Kept on while the
+/// transfer layer is still being characterised.
+const BENCHMARK_ON_ATTACH: bool = true;
+
 /// Schedule memory for the host controller. Static because the controller
 /// holds pointers into it.
 static HOST_MEMORY: HostMemory = HostMemory::new();
@@ -413,12 +420,38 @@ async fn run_rtlsdr(
     stream: &mut imxrt_usbh::StreamPipe<2>,
     max_packet_size: u16,
 ) {
-    match crate::rtlsdr::start(pipe, endpoint, stream, endpoint, max_packet_size).await {
-        Ok(rate) => {
-            defmt::info!("RTL2832U ready at {=u32} Hz, benchmarking", rate);
-            crate::rtlsdr::benchmark(stream, embassy_time::Duration::from_secs(5)).await;
+    if let Err(e) = crate::rtlsdr::start(pipe, endpoint, stream, endpoint, max_packet_size).await {
+        defmt::error!("RTL2832U init failed: {}", e);
+        return;
+    }
+
+    if !BENCHMARK_ON_ATTACH {
+        return;
+    }
+
+    // Swept rather than measured at one rate. At 2.048 Msps the dongle is the
+    // pacer, so "keeps up" says nothing about headroom -- and rtl_tcp will add
+    // TCP on top of this. Pushing to the chip's maximum finds the actual
+    // ceiling.
+    for rate in [2_048_000u32, 2_400_000, 3_200_000] {
+        match crate::rtlsdr::set_sample_rate(pipe, endpoint, rate).await {
+            Ok(actual) => {
+                // Restart the ring after every rate change. Setting the rate
+                // soft-resets the demodulator and flushes the endpoint FIFO,
+                // which also resets the device's data toggle; a ring still
+                // holding the old toggle then receives nothing at all. That
+                // reads as 4 kB/s and looks like a throughput ceiling, which
+                // is how the first version of this sweep mismeasured 2.4 Msps.
+                stream.start(endpoint, 1, max_packet_size);
+                crate::rtlsdr::benchmark(
+                    stream,
+                    embassy_time::Duration::from_secs(5),
+                    actual,
+                )
+                .await
+            }
+            Err(e) => defmt::error!("RTL2832U: cannot set {=u32} Hz: {}", rate, e),
         }
-        Err(e) => defmt::error!("RTL2832U init failed: {}", e),
     }
 }
 
