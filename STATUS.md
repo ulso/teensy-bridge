@@ -415,13 +415,21 @@ reaches the socket. Drops happen when the client cannot drain TCP fast enough
 and the 32 KB transmit buffer fills -- about 7 ms of slack at 2.4 Msps, which a
 client doing FFT and waterfall rendering can exceed.
 
-### The fix, and what blocks it
+### The fix
 
-More transmit buffering. That needs the buffers moved to OCRAM first: **DTCM
-has 2.9 KB free** (`.bss` ends at 0x2001C7F4 against a 0x20020000 limit), so
-the buffer cannot simply grow. That headroom is worth removing as a hazard in
-its own right -- this project already had one boot-time stack overflow from
-exactly that pressure, and `.uninit` maps to OCRAM for this purpose.
+More transmit buffering, placed in OCRAM via `.uninit`.
+
+**Correction to an earlier claim in this file: DTCM is not nearly full.** The
+region is 0x50000 (320 KB) per `t4link.x`, and with `__ebss` at 0x2001f28c
+there is roughly 195 KB free. An earlier note here said 2.9 KB and called it a
+hazard; that came from assuming a 128 KB region without reading the linker
+script, and it was wrong. There is no headroom problem.
+
+OCRAM remains the right home for a 256 KB buffer -- it would not fit in the
+DTCM headroom anyway, and that region holds the stack, `.data` and all of
+`.bss`. `.uninit` is NOLOAD, so it must be zeroed in place rather than through
+`MaybeUninit::write`, which would materialise the whole array on the stack
+first.
 
 Unmeasured: how long a demanding client actually pauses. Worth instrumenting
 the gap between successful writes before sizing a new buffer, since that

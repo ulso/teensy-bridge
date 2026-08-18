@@ -26,6 +26,70 @@ use crate::rtlsdr::{self, Tuner};
 /// Port advertised over DNS-SD since the first day of this project.
 pub const PORT: u16 = 1234;
 
+/// Transmit buffer, in OCRAM.
+///
+/// This is the only thing standing between a client that pauses and a gap in
+/// the stream, so it wants to be large -- 256 KB is about 53 ms at 2.4 Msps.
+///
+/// It lives in OCRAM because DTCM is 320 KB shared with the stack, `.data` and
+/// all of `.bss`, and a quarter of a megabyte of streaming buffer does not
+/// belong in the region holding everything latency-sensitive. OCRAM is a
+/// little slower per access and entirely adequate for a buffer smoltcp
+/// memcpys through.
+const TX_LEN: usize = 256 * 1024;
+/// Receive buffer. Commands are five bytes; this only needs to absorb a burst.
+const RX_LEN: usize = 2048;
+
+/// A buffer placed in OCRAM rather than DTCM.
+///
+/// `.uninit` is NOLOAD, so nothing is copied at boot and the contents are
+/// whatever was in RAM. The claim below zeroes it in place -- writing an array
+/// through `MaybeUninit::write` would materialise 256 KB on the stack first,
+/// which is exactly the mistake that overflowed the stack earlier in this
+/// project.
+#[repr(C, align(32))]
+struct Ocram<const N: usize>(core::cell::UnsafeCell<core::mem::MaybeUninit<[u8; N]>>);
+
+// SAFETY: access is serialised by the claim flag below.
+unsafe impl<const N: usize> Sync for Ocram<N> {}
+
+#[unsafe(link_section = ".uninit")]
+static TX: Ocram<TX_LEN> = Ocram(core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()));
+#[unsafe(link_section = ".uninit")]
+static RX: Ocram<RX_LEN> = Ocram(core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()));
+
+/// Whether the buffers are currently lent out.
+static CLAIMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Hands out the socket buffers.
+///
+/// `run` is called again each time a dongle is attached, so this must be
+/// reusable -- but only sequentially. The flag turns an accidental second
+/// concurrent caller into a panic rather than two aliasing `&mut` slices.
+fn claim_buffers() -> (&'static mut [u8], &'static mut [u8]) {
+    use core::sync::atomic::Ordering;
+    assert!(
+        !CLAIMED.swap(true, Ordering::AcqRel),
+        "rtl_tcp socket buffers claimed twice"
+    );
+    // SAFETY: exclusive by the flag above; zeroed in place without a
+    // stack-sized temporary.
+    unsafe {
+        let tx = TX.0.get() as *mut u8;
+        let rx = RX.0.get() as *mut u8;
+        core::ptr::write_bytes(tx, 0, TX_LEN);
+        core::ptr::write_bytes(rx, 0, RX_LEN);
+        (
+            core::slice::from_raw_parts_mut(tx, TX_LEN),
+            core::slice::from_raw_parts_mut(rx, RX_LEN),
+        )
+    }
+}
+
+fn release_buffers() {
+    CLAIMED.store(false, core::sync::atomic::Ordering::Release);
+}
+
 /// How long to wait for samples before checking the client again.
 const SAMPLE_TIMEOUT: Duration = Duration::from_millis(20);
 
@@ -87,18 +151,12 @@ pub async fn run(
     max_packet_size: u16,
     is_attached: impl Fn() -> bool,
 ) {
-    let mut rx = [0u8; 512];
-    // A generous transmit buffer: this is the only thing absorbing a stall on
-    // the client's side, and the ring behind it holds just a few milliseconds.
-    // A slow client -- an older iPad, say -- can pause for longer than the
-    // ring covers, and every millisecond of buffer here is a millisecond the
-    // radio does not have to be stopped for.
-    let mut tx = [0u8; 32768];
+    let (tx, rx) = claim_buffers();
 
     // One socket, reused. Building a fresh one per connection takes another
     // handle from the stack's pool each time and eventually starves every
     // other service on the board.
-    let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
+    let mut socket = TcpSocket::new(stack, rx, tx);
     socket.set_timeout(None);
 
     defmt::info!("rtl_tcp: listening on port {=u16}", PORT);
@@ -111,6 +169,7 @@ pub async fn run(
             Either::First(result) => result,
             Either::Second(()) => {
                 defmt::info!("rtl_tcp: dongle removed, stopping");
+                release_buffers();
                 return;
             }
         };
@@ -131,6 +190,8 @@ pub async fn run(
             }
         }
     }
+
+    release_buffers();
 }
 
 async fn wait_detached(is_attached: &impl Fn() -> bool) {
@@ -181,6 +242,12 @@ async fn serve(
     let mut stalls = 0u32;
     // Buffers discarded because the client could not take them in time.
     let mut dropped_buffers = 0u32;
+    // How long the client has been unable to take data, and the worst such
+    // episode. This is what sizes the buffer: a pause the buffer can cover
+    // costs nothing, and one it cannot costs a gap in the signal.
+    let mut backpressure_since: Option<Instant> = None;
+    let mut worst_pause_ms = 0u64;
+    let mut peak_queue = 0usize;
 
     loop {
         if !is_attached() || !socket.may_send() {
@@ -244,9 +311,14 @@ async fn serve(
                 // a millisecond. For a live radio the choice is easy, and it
                 // is the difference between a client that glitches and a
                 // client that goes silent.
+                peak_queue = peak_queue.max(socket.send_queue());
                 if socket.send_capacity() - socket.send_queue() < n {
                     dropped_buffers += 1;
+                    backpressure_since.get_or_insert_with(Instant::now);
                     continue;
+                }
+                if let Some(since) = backpressure_since.take() {
+                    worst_pause_ms = worst_pause_ms.max(since.elapsed().as_millis());
                 }
                 if socket.write_all(&samples[..n]).await.is_err() {
                     break;
@@ -267,13 +339,14 @@ async fn serve(
         if reported.elapsed() >= Duration::from_secs(5) {
             let window_ms = reported.elapsed().as_millis().max(1);
             defmt::info!(
-                "rtl_tcp: {=u64} kB/s now, {=u64} bytes, {=u32} ring overruns, {=u32} stalls, {=u32} dropped to client, margin {=u32}/10",
+                "rtl_tcp: {=u64} kB/s, {=u32} overruns, {=u32} stalls, {=u32} dropped, worst client pause {=u64} ms, peak queue {=usize}/{=usize}",
                 (sent - sent_at_report) / window_ms,
-                sent,
                 stream.overruns() - overruns_at_start,
                 stalls,
                 dropped_buffers,
-                stream.margin_tenths()
+                worst_pause_ms,
+                peak_queue,
+                socket.send_capacity()
             );
             reported = Instant::now();
             sent_at_report = sent;
@@ -283,13 +356,14 @@ async fn serve(
     let ms = start.elapsed().as_millis().max(1);
     let dropped = stream.overruns() - overruns_at_start;
     defmt::info!(
-        "rtl_tcp: session ended, {=u64} bytes in {=u64} ms ({=u64} kB/s), {=u32} overruns, {=u32} stalls, {=u32} dropped to client",
+        "rtl_tcp: session ended, {=u64} bytes in {=u64} ms ({=u64} kB/s), {=u32} overruns, {=u32} stalls, {=u32} dropped, worst pause {=u64} ms",
         sent,
         ms,
         sent / ms,
         dropped,
         stalls,
-        dropped_buffers
+        dropped_buffers,
+        worst_pause_ms
     );
     if dropped > 0 {
         defmt::warn!(
