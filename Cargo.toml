@@ -9,6 +9,7 @@ members = [
     "crates/rtl2832",
     "crates/spectrum",
     "crates/demod",
+    "crates/adsb",
 ]
 
 [workspace.package]
