@@ -30,6 +30,18 @@
   button:active { transform:translateY(1px); }
   .preset { color:#8b949e; }
   canvas { cursor:crosshair; }
+  /* The overlay is HTML, not drawn into the canvas: the waterfall scrolls by
+     copying its own image, so anything drawn into it would smear down through
+     the history instead of following the pointer. */
+  #plots { position:relative; }
+  #cursor { position:absolute; top:0; bottom:0; width:1px;
+            background:rgba(230,237,243,.55); pointer-events:none; display:none; }
+  #tip { position:absolute; pointer-events:none; display:none; z-index:2;
+         background:rgba(13,17,23,.92); border:1px solid #30363d; border-radius:6px;
+         padding:.25rem .45rem; font-variant-numeric:tabular-nums; font-size:12px;
+         white-space:nowrap; transform:translate(-50%,0); }
+  #tip b { color:#e6edf3; }
+  #tip span { color:#8b949e; }
   #hint { color:#6e7681; }
 </style>
 
@@ -72,8 +84,12 @@
 </div>
 
 <main>
-  <canvas id="trace"></canvas>
-  <canvas id="fall"></canvas>
+  <div id="plots">
+    <canvas id="trace"></canvas>
+    <canvas id="fall"></canvas>
+    <div id="cursor"></div>
+    <div id="tip"></div>
+  </div>
 </main>
 
 <footer id="note">connecting…</footer>
@@ -134,6 +150,51 @@ function hz(v) {
   if (v >= 1e3) return (v / 1e3).toFixed(1) + ' kHz';
   return v + ' Hz';
 }
+
+let lastBins = null;
+
+// Frequency readout under the pointer.
+(function hoverReadout() {
+  const plots = document.getElementById('plots');
+  const cursor = el('cursor'), tip = el('tip');
+
+  function show(clientX, clientY) {
+    if (!lastRate) return;
+    const box = plots.getBoundingClientRect();
+    const x = Math.max(0, Math.min(box.width, clientX - box.left));
+    const fraction = x / box.width;
+    const freq = lastCentre + (fraction - 0.5) * lastRate;
+
+    cursor.style.display = 'block';
+    cursor.style.left = x + 'px';
+
+    let level = '';
+    if (lastBins) {
+      const bin = Math.min(lastBins.length - 1, Math.floor(fraction * lastBins.length));
+      const db = DB_FLOOR + (lastBins[bin] / 255) * (DB_CEIL - DB_FLOOR);
+      level = ` <span>·</span> <b>${db.toFixed(0)} dB</b>`;
+    }
+    tip.innerHTML = `<b>${hz(freq)}</b>${level}`;
+    tip.style.display = 'block';
+    // Kept inside the plot area, so the readout does not fall off the edge
+    // exactly when you are inspecting a signal at the band edge.
+    const half = tip.offsetWidth / 2;
+    tip.style.left = Math.max(half + 2, Math.min(box.width - half - 2, x)) + 'px';
+    tip.style.top = Math.max(0, Math.min(box.height - 26, clientY - box.top - 30)) + 'px';
+  }
+
+  function hide() { cursor.style.display = 'none'; tip.style.display = 'none'; }
+
+  plots.addEventListener('mousemove', e => show(e.clientX, e.clientY));
+  plots.addEventListener('mouseleave', hide);
+  // Touch devices have no hover, but dragging a finger along the waterfall is
+  // the same gesture and works on the iPad and phone.
+  plots.addEventListener('touchmove', e => {
+    const t = e.touches[0];
+    if (t) { show(t.clientX, t.clientY); e.preventDefault(); }
+  }, { passive: false });
+  plots.addEventListener('touchend', hide);
+})();
 
 let frames = 0;
 setInterval(() => { el('fps').textContent = frames; frames = 0; }, 1000);
@@ -264,11 +325,11 @@ function connect() {
     const inverted = view.getUint32(8, true) !== 0;
     const bins = new Uint8Array(ev.data, 12);
 
+    lastCentre = centre; lastRate = rate; lastBins = bins;
     drawTrace(bins);
     drawFall(bins);
     frames++;
 
-    lastCentre = centre; lastRate = rate;
     el('centre').textContent = hz(centre);
     el('span').textContent = hz(rate);
     if (document.activeElement !== el('freq')) {

@@ -578,3 +578,53 @@ executor's idle path that embassy does not expose.
 
 The empirical answer above is the useful one, and the system reports its own
 limit through the overrun, stall and dropped-buffer counters already in place.
+
+## Audio demodulation and display polish (done)
+
+NFM, WFM and AM, demodulated on the board and played in the browser through
+Web Audio. Verified on hardware: real-time sample production at the declared
+rate, audible broadcast FM.
+
+`crates/demod` holds the signal processing with twelve host tests: an NCO for
+shifting a signal off centre down to zero, two-stage decimation, a fast
+arctangent, and AM and FM detectors.
+
+### Wide FM needs its own intermediate rate
+
+The first version demodulated everything at the audio rate. That is correct for
+narrow FM, whose 5 kHz deviation fits, and wrong for broadcast FM, whose 75 kHz
+deviation is clipped by the channel filter *before* the discriminator sees it --
+which distorts rather than merely band-limiting. Wide FM now runs the
+discriminator at 240 kHz and decimates the audio afterwards.
+
+### Two interface problems that presented as radio faults
+
+**Wrong mode sounds like distortion.** Listening to a broadcast station with
+NFM selected produces heavy distortion and gives no clue that the mode, rather
+than the radio, is at fault. The demodulator passband is now drawn over the
+spectrum, so a filter narrower than the signal is visible; tuning also suggests
+the mode the band normally uses. This was an interface failure, not a user
+error -- the board knew both the filter width and the signal width and showed
+neither.
+
+**A hover readout for frequency.** Drawn as an HTML overlay rather than into
+the canvas: the waterfall scrolls by copying its own image, so anything drawn
+into it smears down through the history instead of following the pointer.
+Touch-dragging works too, for the iPad and phone.
+
+### Cost
+
+Audio is the most expensive thing on the board: 23% of one core, 232 us per
+buffer, and unlike the spectrum it cannot be rate-limited -- every sample must
+be processed or there is an audible gap. It therefore runs only while a client
+is listening.
+
+### A networking mistake worth recording
+
+Audio first arrived at 43% of real time, and the obvious reading was that the
+processor could not keep up. It could: the board was producing every sample.
+Each block was being written as three small segments, which met the peer's
+delayed acknowledgement and throttled the stream, so most blocks were dropped
+for want of queue space. Assembling each block and writing it once fixed it.
+The board's own counters -- buffers processed, microseconds each -- are what
+showed the DSP was innocent.
