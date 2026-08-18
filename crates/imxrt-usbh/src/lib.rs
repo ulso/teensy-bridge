@@ -33,12 +33,14 @@ mod descriptor;
 mod descriptors;
 pub mod interrupt;
 mod ring;
+mod stream;
 mod regs;
 mod transfer;
 
 pub use descriptor::status as qtd_status;
 pub use interrupt::{on_interrupt, Shared as InterruptShared};
 pub use ring::RingState;
+pub use stream::{StreamMemory, StreamPipe, RING_SLOTS, SLOT_LEN};
 pub use descriptors::{
     class, parse_configuration, transfer_type, ConfigurationInfo, DescriptorIter,
     EndpointDescriptor, InterfaceInfo,

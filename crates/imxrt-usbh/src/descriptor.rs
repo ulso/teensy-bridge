@@ -150,6 +150,19 @@ impl Qtd {
     }
 
     /// Chains this descriptor to the next stage.
+    /// Sets the pointer the controller follows when a transfer ends early.
+    ///
+    /// A device that sends less than was asked for retires the descriptor
+    /// immediately, and the controller then follows this pointer rather than
+    /// `next`. Leaving it as TERMINATE -- which `prepare` does, because a
+    /// short packet legitimately ends a control transfer -- makes the queue
+    /// head go idle instead. In a ring, where each descriptor is its own
+    /// transfer and short packets are routine, that would stop the stream on
+    /// the first one.
+    pub fn set_alt_next(&mut self, next: *const Qtd) {
+        self.alt_next.write(next as u32);
+    }
+
     pub fn set_next(&mut self, next: *const Qtd) {
         self.next.write(next as u32);
     }

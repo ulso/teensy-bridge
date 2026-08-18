@@ -1,0 +1,317 @@
+//! Sustained bulk IN streaming.
+//!
+//! [`BulkPipe`](crate::BulkPipe) keeps one transfer outstanding, which is the
+//! right shape for a serial console: request, wait, answer. It is the wrong
+//! shape for a radio. Between one transfer completing and software queueing
+//! the next, the host NAKs, and a device that samples continuously has nowhere
+//! to put what arrives in the meantime. An RTL-SDR at 2.048 Msps produces
+//! ~4 MB/s and drops samples the moment the host stops asking.
+//!
+//! This keeps several transfers in flight at once. See [`crate::ring`] for the
+//! bookkeeping; this module is the hardware half.
+//!
+//! # Layout
+//!
+//! Each slot is a whole 4 KiB page. That is not just tidiness: a qTD describes
+//! its buffer as a list of page pointers, and a page-aligned buffer of exactly
+//! one page needs no second pointer and can never straddle a boundary. It also
+//! guarantees each slot owns its cache lines, so invalidating one slot cannot
+//! discard a neighbour's data.
+
+use core::cell::UnsafeCell;
+
+use embassy_time::{Duration, Instant, Timer};
+
+use crate::dcache;
+use crate::descriptor::{pid, status, Qh, Qtd};
+use crate::ring::RingState;
+use crate::transfer::Endpoint;
+use crate::Error;
+
+/// Transfers kept in flight.
+///
+/// Four is enough to cover a scheduling gap without making a stall expensive
+/// to recover from: at 4 MB/s each slot is about 1 ms of signal, so the ring
+/// tolerates roughly 4 ms of software latency.
+pub const RING_SLOTS: usize = 4;
+
+/// Bytes per slot. One page -- see the layout note above.
+pub const SLOT_LEN: usize = 4096;
+
+#[repr(C, align(32))]
+struct AlignedQtd(UnsafeCell<Qtd>);
+
+#[repr(C, align(4096))]
+struct AlignedSlot(UnsafeCell<[u8; SLOT_LEN]>);
+
+/// Descriptors and buffers for one streaming endpoint.
+///
+/// Must be `static`: the controller holds pointers into it.
+#[repr(C)]
+pub struct StreamMemory {
+    qtds: [AlignedQtd; RING_SLOTS],
+    slots: [AlignedSlot; RING_SLOTS],
+}
+
+// SAFETY: a `StreamPipe` owns its `StreamMemory` exclusively; the cells exist
+// because the controller writes into it behind our back.
+unsafe impl Sync for StreamMemory {}
+
+impl Default for StreamMemory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamMemory {
+    pub const fn new() -> Self {
+        Self {
+            qtds: [const { AlignedQtd(UnsafeCell::new(Qtd::new())) }; RING_SLOTS],
+            slots: [const { AlignedSlot(UnsafeCell::new([0; SLOT_LEN])) }; RING_SLOTS],
+        }
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    fn qtd(&self, index: usize) -> &mut Qtd {
+        // SAFETY: exclusive by ownership -- see the Sync note above.
+        unsafe { &mut *self.qtds[index].0.get() }
+    }
+
+    fn slot_ptr(&self, index: usize) -> *mut u8 {
+        self.slots[index].0.get() as *mut u8
+    }
+}
+
+/// A bulk IN endpoint driven as a continuous stream.
+pub struct StreamPipe<const N: u8> {
+    mem: &'static StreamMemory,
+    qh: &'static UnsafeCell<Qh>,
+    state: RingState<RING_SLOTS>,
+    running: bool,
+    /// Bytes handed to the caller since `start`.
+    delivered: u64,
+}
+
+impl<const N: u8> StreamPipe<N> {
+    /// Binds a stream to a queue head that is already linked into the
+    /// asynchronous schedule.
+    ///
+    /// # Safety
+    ///
+    /// `qh` must be in the schedule and used by nothing else, and `mem` must
+    /// live for the controller's lifetime.
+    pub unsafe fn new(mem: &'static StreamMemory, qh: &'static UnsafeCell<Qh>) -> Self {
+        Self {
+            mem,
+            qh,
+            state: RingState::new(),
+            running: false,
+            delivered: 0,
+        }
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    fn qh(&self) -> &mut Qh {
+        // SAFETY: exclusive by ownership.
+        unsafe { &mut *self.qh.get() }
+    }
+
+    /// Points the queue head at an endpoint and fills the ring.
+    ///
+    /// Call once per device. Calling it again resets the data toggle, which is
+    /// correct only if the endpoint has itself been reset.
+    pub fn start(&mut self, device: Endpoint, endpoint: u8, max_packet_size: u16) {
+        let qh = self.qh();
+        qh.configure(
+            device.address,
+            endpoint,
+            device.qh_speed(),
+            max_packet_size,
+            false,
+            false,
+            // The queue head owns the data toggle across the whole stream.
+            // Letting each descriptor carry it would restart at DATA0 every
+            // slot and desynchronise after the first.
+            false,
+        );
+        qh.clean_invalidate();
+
+        self.arm_ring();
+        self.running = true;
+        self.delivered = 0;
+    }
+
+    /// Arms every descriptor and hands the chain to the controller.
+    fn arm_ring(&mut self) {
+        for index in 0..RING_SLOTS {
+            self.arm_slot(index);
+        }
+        // Chain circularly, so the controller walks slot to slot without
+        // returning to the queue head between transfers.
+        for index in 0..RING_SLOTS {
+            self.chain(index);
+        }
+
+        self.state.arm_all();
+
+        let qh = self.qh();
+        qh.queue(self.mem.qtd(0) as *const Qtd);
+        qh.clean_invalidate();
+    }
+
+    /// Prepares one descriptor to receive a full slot.
+    fn arm_slot(&self, index: usize) {
+        let ptr = self.mem.slot_ptr(index);
+        // Clean before the controller writes: a dirty line evicted later would
+        // land on top of received data.
+        dcache::clean_invalidate(ptr as usize, SLOT_LEN);
+
+        let qtd = self.mem.qtd(index);
+        // Interrupt on every slot. Interrupting less often would be cheaper,
+        // but a partially filled ring must still wake software or a device
+        // that goes quiet mid-ring would stall until the backstop timer.
+        qtd.prepare(pid::IN, ptr, SLOT_LEN, false, true);
+    }
+
+    /// Points a descriptor at its successor, for both the normal and the
+    /// short-packet path.
+    ///
+    /// Both pointers go to the same place. A device sending less than a full
+    /// slot is the common case here, not an exception, so ending early must
+    /// carry on to the next slot rather than stopping the queue head.
+    fn chain(&self, index: usize) {
+        let next = self.mem.qtd((index + 1) % RING_SLOTS) as *const Qtd;
+        let qtd = self.mem.qtd(index);
+        qtd.set_next(next);
+        qtd.set_alt_next(next);
+        qtd.clean_invalidate();
+    }
+
+    /// Waits for the next filled slot and copies it out.
+    ///
+    /// Returns 0 if nothing arrived within `timeout`, which for a streaming
+    /// endpoint means the device has gone quiet rather than that anything
+    /// failed.
+    pub async fn read(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, Error> {
+        if !self.running {
+            return Err(Error::NotConfigured);
+        }
+
+        let deadline = Instant::now() + timeout;
+        let index = self.state.head();
+        let qtd = self.mem.qtd(index);
+
+        loop {
+            // Sampled before the descriptor is read, so a completion arriving
+            // in the gap is still observed. Same reasoning as the control
+            // path -- see `interrupt.rs`.
+            let seen = crate::interrupt::generation::<N>();
+
+            qtd.invalidate();
+            if !qtd.is_active() {
+                break;
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(0);
+            }
+
+            let nap = Duration::from_millis(1).min(deadline - now);
+            let _ = embassy_futures::select::select(
+                crate::interrupt::wait_for_completion::<N>(seen),
+                Timer::after(nap),
+            )
+            .await;
+        }
+
+        if qtd.error_bits() != 0 {
+            self.running = false;
+            return Err(Error::TransferFailed);
+        }
+
+        let received = SLOT_LEN - qtd.bytes_remaining();
+        let copied = received.min(buf.len());
+        if copied > 0 {
+            dcache::invalidate(self.mem.slot_ptr(index) as usize, SLOT_LEN);
+            // SAFETY: bounded by both the slot length and the caller's buffer.
+            unsafe {
+                core::ptr::copy_nonoverlapping(self.mem.slot_ptr(index), buf.as_mut_ptr(), copied);
+            }
+        }
+
+        self.state.consume();
+        self.delivered += copied as u64;
+
+        // Whether the ring ran dry. This is the only reliable stall signal:
+        // an idle queue head on its own means nothing, because the controller
+        // is briefly idle between every pair of descriptors, and treating that
+        // as a stall counted an overrun on the very first transfer.
+        let drained = self.state.is_stalled();
+
+        // Re-arm behind the controller. Safe precisely because this slot is
+        // the one just consumed: the controller has finished with it and has
+        // moved on to the next.
+        self.arm_slot(index);
+        self.chain(index);
+        self.state.rearm();
+
+        // The controller stops at the first descriptor it finds unarmed and
+        // does not resume by itself, so a ring that ran dry needs a kick.
+        if drained {
+            self.state.note_overrun();
+            self.restart();
+        }
+        self.check_halted();
+
+        Ok(copied)
+    }
+
+    /// Points the queue head back at the ring after it ran dry.
+    ///
+    /// `Qh::queue` preserves the data toggle, so the stream resumes where it
+    /// left off rather than restarting at DATA0 and desynchronising against
+    /// the device.
+    fn restart(&mut self) {
+        let head = self.mem.qtd(self.state.head()) as *const Qtd;
+        let qh = self.qh();
+        qh.queue(head);
+        qh.clean_invalidate();
+    }
+
+    /// Stops the stream if the controller gave up on the endpoint.
+    ///
+    /// A halted queue head is an error rather than a stall: the controller
+    /// exhausted its retry count. Requeueing would only halt again, so this
+    /// surfaces it as a dead stream instead of an infinite retry loop.
+    fn check_halted(&mut self) {
+        let qh = self.qh();
+        qh.invalidate();
+        if qh.overlay_token() & status::HALTED != 0 {
+            self.running = false;
+        }
+    }
+
+    /// Buffers lost because software did not keep up.
+    ///
+    /// The count is the health signal that matters while streaming: nonzero
+    /// means samples were dropped, which for a radio is a gap in the signal
+    /// rather than an error anyone will see.
+    pub fn overruns(&self) -> u32 {
+        self.state.overruns()
+    }
+
+    /// How full the ring is, in tenths. Trending towards zero means an
+    /// overrun is coming.
+    pub fn margin_tenths(&self) -> u32 {
+        self.state.margin_tenths()
+    }
+
+    pub fn delivered(&self) -> u64 {
+        self.delivered
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+}

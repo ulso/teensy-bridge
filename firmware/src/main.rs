@@ -106,6 +106,7 @@ fn main() -> ! {
     let instances = embassy_usb_imxrt::Instances { usb, usbnc, usbphy };
 
     // smoltcp wants a random seed for TCP sequence numbers and port choice.
+    defmt::info!("boot: drawing TRNG seed");
     let seed = random_seed(&mut board.trng);
     diag::stage(3);
 
@@ -115,7 +116,9 @@ fn main() -> ! {
     // Built before the executor starts: none of this needs a spawner, and
     // keeping it out of the run() closure makes the boot sequence linear and
     // so the blink codes unambiguous.
+    defmt::info!("boot: building USB device and network stack");
     let net = usb_net::build(instances, seed);
+    defmt::info!("boot: starting executor");
     diag::stage(8);
 
     let executor = EXECUTOR.init(Executor::new());

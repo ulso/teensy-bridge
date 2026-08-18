@@ -69,6 +69,12 @@ const BRIDGE_ENABLED: bool = true;
 /// holds pointers into it.
 static HOST_MEMORY: HostMemory = HostMemory::new();
 
+/// Descriptors and buffers for the streaming ring.
+///
+/// Separate from `HOST_MEMORY` only because of size: the ring's slots are
+/// pages, and keeping them apart makes the cost obvious at the definition.
+static STREAM_MEMORY: imxrt_usbh::StreamMemory = imxrt_usbh::StreamMemory::new();
+
 /// Identity of whatever is currently attached, for the debug endpoint.
 static ATTACHED: Mutex<CriticalSectionRawMutex, Option<DeviceInfo>> = Mutex::new(None);
 
@@ -176,6 +182,16 @@ pub async fn run(
     // would land in the default handler and hang.
     unsafe { imxrt_usbh::interrupt::enable::<2>() };
 
+    // Bulk IN goes through the streaming ring rather than `BulkPipe`, which
+    // keeps a single transfer outstanding. A serial console does not need the
+    // depth, but routing it here means the ring is exercised by ordinary use
+    // instead of only when the SDR arrives -- and the endpoint has exactly one
+    // queue head driving it, so nothing else can disturb its data toggle.
+    //
+    // SAFETY: `init_schedule` linked this queue head into the schedule and
+    // nothing else uses it; both statics live for the program.
+    let mut stream = unsafe { imxrt_usbh::StreamPipe::<2>::new(&STREAM_MEMORY, HOST_MEMORY.stream_qh()) };
+
     defmt::info!("USB host port powered, waiting for a device");
 
     loop {
@@ -255,6 +271,13 @@ pub async fn run(
                                                     iface.bulk_in,
                                                     iface.bulk_out,
                                                 );
+                                                if let Some(ep) = iface.bulk_in {
+                                                    stream.start(
+                                                        endpoint,
+                                                        ep.number(),
+                                                        ep.max_packet_size,
+                                                    );
+                                                }
 
                                                 // A CDC-ACM device stays mute
                                                 // until DTR is asserted, so
@@ -269,7 +292,7 @@ pub async fn run(
                                                     .await;
                                                 }
 
-                                                probe_bulk(&mut bulk).await;
+                                                probe_bulk(&mut bulk, &mut stream).await;
 
                                                 // Serve the device over TCP
                                                 // until it is unplugged.
@@ -285,6 +308,7 @@ pub async fn run(
                                                     crate::serial_bridge::run(
                                                         stack,
                                                         &mut bulk,
+                                                        &mut stream,
                                                         || host_still_attached(),
                                                     )
                                                     .await;
@@ -357,7 +381,7 @@ async fn open_cdc_acm(host: &mut Host, pipe: &mut ControlPipe<2>, endpoint: Endp
 /// leaves the descriptor active while the controller retries, which is
 /// indistinguishable from a schedule that never ran. Only a reply that comes
 /// back distinguishes the two, which is why this writes first.
-async fn probe_bulk(bulk: &mut BulkPipe<2>) {
+async fn probe_bulk(bulk: &mut BulkPipe<2>, stream: &mut imxrt_usbh::StreamPipe<2>) {
     // "AT" is the BleuIO's identify command; a CDC device that does not speak
     // AT simply will not answer, which is a legitimate outcome.
     const COMMAND: &[u8] = b"AT\r\n";
@@ -370,16 +394,24 @@ async fn probe_bulk(bulk: &mut BulkPipe<2>) {
         }
     }
 
-    let mut buf = [0u8; 64];
-    match bulk.read(&mut buf).await {
-        Ok(0) => defmt::info!("bulk IN: zero-length packet"),
+    // Read through the ring, not `BulkPipe::read`. Two queue heads pointed at
+    // one endpoint would each track their own data toggle, and the device only
+    // has one -- the second reader to run would desynchronise it.
+    let mut buf = [0u8; 512];
+    match stream
+        .read(&mut buf, embassy_time::Duration::from_millis(1000))
+        .await
+    {
+        Ok(0) => defmt::info!("bulk IN: nothing within the timeout"),
         Ok(n) => {
-            defmt::info!("bulk IN: {=usize} bytes -- BULK WORKS BOTH WAYS", n);
+            defmt::info!(
+                "bulk IN: {=usize} bytes via the ring (margin {=u32}/10, overruns {=u32})",
+                n,
+                stream.margin_tenths(),
+                stream.overruns()
+            );
             defmt::info!("  bytes: {=[u8]:02x}", buf[..n.min(32)]);
         }
-        Err(imxrt_usbh::Error::TransferTimeout) => defmt::warn!(
-            "bulk IN: timed out. Inconclusive: a NAK and a dead schedule look identical here"
-        ),
         Err(e) => defmt::warn!("bulk IN failed: {}", e),
     }
 }

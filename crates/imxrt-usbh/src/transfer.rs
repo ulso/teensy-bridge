@@ -87,7 +87,7 @@ impl Endpoint {
         }
     }
 
-    fn qh_speed(self) -> u32 {
+    pub(crate) fn qh_speed(self) -> u32 {
         match self.speed {
             PortSpeed::Full => ep_speed::FULL,
             PortSpeed::Low => ep_speed::LOW,
@@ -117,10 +117,15 @@ struct AlignedBuffer(UnsafeCell<[u8; 512]>);
 #[repr(C)]
 pub struct HostMemory {
     /// Queue heads forming the asynchronous schedule ring: control, bulk IN,
-    /// bulk OUT. All three are always linked; a queue head with no active
-    /// descriptor is simply skipped by the controller, which avoids having to
-    /// add and remove entries from a running schedule.
-    qh: [AlignedQh; 3],
+    /// bulk OUT, stream. All four are always linked; a queue head with no
+    /// active descriptor is simply skipped by the controller, which avoids
+    /// having to add and remove entries from a running schedule.
+    ///
+    /// The stream head is built here rather than alongside the streaming
+    /// buffers so that schedule construction stays in one place -- a queue
+    /// head that is not in the ring is invisible to the controller, and that
+    /// is a quiet failure rather than a loud one.
+    qh: [AlignedQh; 4],
     /// SETUP, DATA and STATUS stages of one control transfer.
     qtds: [AlignedQtd; 3],
     /// One descriptor each for bulk IN and bulk OUT.
@@ -136,6 +141,7 @@ mod qh_index {
     pub const CONTROL: usize = 0;
     pub const BULK_IN: usize = 1;
     pub const BULK_OUT: usize = 2;
+    pub const STREAM: usize = 3;
 }
 
 // SAFETY: a `HostController` owns its `HostMemory` exclusively; the cells exist
@@ -151,11 +157,7 @@ impl Default for HostMemory {
 impl HostMemory {
     pub const fn new() -> Self {
         Self {
-            qh: [
-                AlignedQh(UnsafeCell::new(Qh::new())),
-                AlignedQh(UnsafeCell::new(Qh::new())),
-                AlignedQh(UnsafeCell::new(Qh::new())),
-            ],
+            qh: [const { AlignedQh(UnsafeCell::new(Qh::new())) }; 4],
             qtds: [
                 AlignedQtd(UnsafeCell::new(Qtd::new())),
                 AlignedQtd(UnsafeCell::new(Qtd::new())),
@@ -213,6 +215,11 @@ impl HostMemory {
         unsafe { &mut *self.qtds[index].0.get() }
     }
 
+    /// The queue head reserved for streaming, for [`crate::StreamPipe`].
+    pub fn stream_qh(&'static self) -> &'static UnsafeCell<Qh> {
+        &self.qh[qh_index::STREAM].0
+    }
+
     fn buffer_ptr(&self) -> *mut u8 {
         self.buffer.0.get() as *mut u8
     }
@@ -238,7 +245,7 @@ pub fn init_schedule<const N: u8>(
 
     // The bulk queue heads start unconfigured but linked. A queue head with no
     // active descriptor costs the controller one pointer chase per pass.
-    for index in [qh_index::BULK_IN, qh_index::BULK_OUT] {
+    for index in [qh_index::BULK_IN, qh_index::BULK_OUT, qh_index::STREAM] {
         mem.qh_at(index).configure(0, 0, ep_speed::HIGH, 64, false, false, false);
     }
 
@@ -247,9 +254,11 @@ pub fn init_schedule<const N: u8>(
     mem.qh_at(qh_index::BULK_IN)
         .set_next_qh(mem.qh_at(qh_index::BULK_OUT) as *const Qh);
     mem.qh_at(qh_index::BULK_OUT)
+        .set_next_qh(mem.qh_at(qh_index::STREAM) as *const Qh);
+    mem.qh_at(qh_index::STREAM)
         .set_next_qh(mem.qh_at(qh_index::CONTROL) as *const Qh);
 
-    for index in 0..3 {
+    for index in 0..4 {
         mem.qh_at(index).clean_invalidate();
     }
 

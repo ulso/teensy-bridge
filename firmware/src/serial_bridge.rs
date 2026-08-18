@@ -18,7 +18,7 @@ use embassy_net::tcp::TcpSocket;
 use embassy_net::Stack;
 use embassy_time::{Duration, Timer};
 use embassy_futures::select::{select, Either};
-use imxrt_usbh::BulkPipe;
+use imxrt_usbh::{BulkPipe, StreamPipe};
 
 /// TCP port for the bridged serial device. Matches the sibling pico-io boards.
 pub const SERIAL_PORT: u16 = 7000;
@@ -42,6 +42,7 @@ const HALF_CLOSE_DRAIN_POLLS: u32 = 100; // ~2 s
 pub async fn run(
     stack: Stack<'static>,
     bulk: &mut BulkPipe<2>,
+    stream: &mut StreamPipe<2>,
     is_attached: impl Fn() -> bool,
 ) {
     let mut rx = [0u8; 1024];
@@ -60,7 +61,7 @@ pub async fn run(
         match socket.accept(SERIAL_PORT).await {
             Ok(()) => {
                 defmt::info!("serial bridge: client connected");
-                pump(&mut socket, bulk, &is_attached).await;
+                pump(&mut socket, bulk, stream, &is_attached).await;
                 defmt::info!("serial bridge: client disconnected");
 
                 // Only force a reset if the connection is still open. When
@@ -92,9 +93,10 @@ pub async fn run(
 async fn pump(
     socket: &mut TcpSocket<'_>,
     bulk: &mut BulkPipe<2>,
+    stream: &mut StreamPipe<2>,
     is_attached: &impl Fn() -> bool,
 ) {
-    let mut from_usb = [0u8; 64];
+    let mut from_usb = [0u8; 512];
     let mut from_tcp = [0u8; 64];
     // Polls spent draining after the peer stopped sending; reset whenever the
     // device actually produces something.
@@ -152,7 +154,7 @@ async fn pump(
         }
 
         // Always drain the USB side, whichever arm woke us.
-        match bulk.poll_read(&mut from_usb, USB_POLL).await {
+        match stream.read(&mut from_usb, USB_POLL).await {
             Ok(0) => {}
             Ok(n) => {
                 use embedded_io_async::Write;
