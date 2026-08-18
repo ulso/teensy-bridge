@@ -357,6 +357,109 @@ pub fn sample_rate_ratio(xtal_hz: u32, rate_hz: u32) -> Option<(u16, u16, u32)> 
 pub const RSAMP_RATIO_HIGH: u16 = 0x9f;
 pub const RSAMP_RATIO_LOW: u16 = 0xa1;
 
+/// The tuner sits behind an I2C repeater in the demodulator.
+///
+/// Enabling it makes the RTL2832U forward I2C block transfers onto the bus the
+/// tuner is on. It must be turned off again afterwards: left on, it interferes
+/// with the demodulator's own use of those registers.
+pub fn i2c_repeater(on: bool) -> Op {
+    Op::Demod {
+        page: 1,
+        addr: 0x01,
+        value: if on { 0x18 } else { 0x10 },
+        len: 1,
+    }
+}
+
+/// I2C address of the R828D, as fitted to the RTL-SDR Blog V4.
+///
+/// Not 0x34: that is the R820T's address on a stock dongle, and probing the
+/// wrong one simply reads nothing back.
+pub const R828D_I2C_ADDR: u8 = 0x74;
+
+/// Register holding the tuner's identity.
+pub const TUNER_ID_REG: u8 = 0x00;
+
+/// The identity byte as it appears **on the wire**, before un-reversing.
+///
+/// The R82xx returns register contents bit-reversed, so the true content of
+/// register 0 is 0x96 and what arrives is 0x69. Detection compares the wire
+/// value; anything interpreting register *contents* must apply [`bitrev`]
+/// first. Mixing the two conventions reads a valid tuner as absent.
+pub const R82XX_ID_WIRE: u8 = 0x69;
+
+/// The same identity after un-reversing, i.e. the true register content.
+pub const R82XX_ID: u8 = 0x96;
+
+/// The R828D's own reference crystal, which is *not* the RTL2832U's 28.8 MHz.
+pub const R828D_XTAL_HZ: u32 = 16_000_000;
+
+/// Intermediate frequency the R82xx tuners present to the demodulator.
+///
+/// These tuners are not zero-IF: they were designed for DVB-T, where 3.57 MHz
+/// is the 6 MHz-channel IF. The demodulator has to be told to expect it.
+pub const R82XX_IF_HZ: u32 = 3_570_000;
+
+/// Writes `len` bytes to a device on the tuner I2C bus.
+pub fn i2c_write(addr: u8, len: u16) -> Request {
+    write(Block::I2c, addr as u16, len)
+}
+
+/// Reads `len` bytes from a device on the tuner I2C bus.
+pub fn i2c_read(addr: u8, len: u16) -> Request {
+    read(Block::I2c, addr as u16, len)
+}
+
+/// Undoes the bit order of a byte read back from an R82xx.
+///
+/// The tuner returns its registers bit-reversed. It also has no random-access
+/// read: a read always starts at register 0 and walks forward, so reading
+/// register `n` means reading `n + 1` bytes and taking the last.
+pub fn bitrev(byte: u8) -> u8 {
+    byte.reverse_bits()
+}
+
+/// Demodulator registers that configure it for an R82xx tuner.
+///
+/// Zero-IF is switched off and only the in-phase ADC input is enabled, because
+/// the tuner delivers a real low-IF signal rather than a complex baseband one.
+/// Spectrum inversion is then enabled to undo the flip that mixing down from
+/// the IF introduces.
+///
+/// This is not specific to the V4 -- it applies to any R820T or R828D.
+pub fn r82xx_demod_setup(rtl_xtal_hz: u32) -> [Op; 6] {
+    let [r19, r1a, r1b] = if_freq_registers(rtl_xtal_hz, R82XX_IF_HZ);
+    [
+        // Disable zero-IF mode.
+        Op::Demod { page: 1, addr: 0xb1, value: 0x1a, len: 1 },
+        // Only the in-phase ADC input.
+        Op::Demod { page: 0, addr: 0x08, value: 0x4d, len: 1 },
+        r19,
+        r1a,
+        r1b,
+        // Enable spectrum inversion.
+        Op::Demod { page: 1, addr: 0x15, value: 0x01, len: 1 },
+    ]
+}
+
+/// The three demodulator registers holding the IF frequency.
+///
+/// The value is negated and stored as a 22-bit two's complement quantity: the
+/// demodulator mixes *down* by this amount, so tuning to a positive IF means
+/// programming a negative shift.
+pub fn if_freq_registers(rtl_xtal_hz: u32, if_hz: u32) -> [Op; 3] {
+    // Computed in 64 bits: `if_hz << 22` overflows 32 bits for any realistic
+    // IF, which is why the C original does this in floating point.
+    let magnitude = (((if_hz as u64) << 22) / rtl_xtal_hz as u64) as u32;
+    let value = (magnitude.wrapping_neg()) & 0x003f_ffff;
+
+    [
+        Op::Demod { page: 1, addr: 0x19, value: ((value >> 16) & 0x3f) as u16, len: 1 },
+        Op::Demod { page: 1, addr: 0x1a, value: ((value >> 8) & 0xff) as u16, len: 1 },
+        Op::Demod { page: 1, addr: 0x1b, value: (value & 0xff) as u16, len: 1 },
+    ]
+}
+
 /// Resets the endpoint's FIFO, discarding whatever the chip buffered.
 ///
 /// Needed before streaming: without it the first transfers deliver samples
@@ -546,6 +649,90 @@ mod tests {
         assert_eq!(stock, 0x1b);
         assert_eq!(V4_LOW_IF[0], Op::Demod { page: 1, addr: 0xb1, value: 0x1a, len: 1 });
         assert_ne!(stock, V4_LOW_IF[0].value());
+    }
+
+    #[test]
+    fn the_repeater_is_a_demod_write_not_an_i2c_one() {
+        // Turning the repeater on is itself a demodulator register write; only
+        // traffic afterwards goes to the I2C block.
+        let on = i2c_repeater(true);
+        assert_eq!(on, Op::Demod { page: 1, addr: 0x01, value: 0x18, len: 1 });
+        assert_eq!(
+            i2c_repeater(false),
+            Op::Demod { page: 1, addr: 0x01, value: 0x10, len: 1 }
+        );
+        // Off is the same value the baseband init leaves there.
+        assert_eq!(i2c_repeater(false).value(), 0x10);
+    }
+
+    #[test]
+    fn i2c_requests_address_the_i2c_block() {
+        assert_eq!(i2c_write(R828D_I2C_ADDR, 2).index, 0x0610);
+        assert_eq!(i2c_write(R828D_I2C_ADDR, 2).value, 0x74);
+        assert_eq!(i2c_read(R828D_I2C_ADDR, 1).index, 0x0600);
+    }
+
+    #[test]
+    fn the_two_identity_constants_are_the_same_byte_seen_differently() {
+        // These are not two values to choose between: one is what arrives on
+        // the wire, the other the register's true content. Comparing the wrong
+        // one against a read reports a working tuner as missing.
+        assert_eq!(bitrev(R82XX_ID_WIRE), R82XX_ID);
+        assert_eq!(bitrev(R82XX_ID), R82XX_ID_WIRE);
+    }
+
+    #[test]
+    fn bitrev_is_its_own_inverse() {
+        // Tuner reads come back bit-reversed; applying it twice must be a
+        // no-op or reads and writes disagree.
+        for b in [0x00u8, 0x69, 0x96, 0xff, 0x01, 0x80] {
+            assert_eq!(bitrev(bitrev(b)), b);
+        }
+        assert_eq!(bitrev(R82XX_ID_WIRE), R82XX_ID);
+    }
+
+    #[test]
+    fn if_frequency_is_programmed_as_a_negative_shift() {
+        // 3.57 MHz against a 28.8 MHz crystal. The demodulator mixes down, so
+        // a positive IF is programmed as a negative number: 519918 negated,
+        // kept to 22 bits.
+        let [r19, r1a, r1b] = if_freq_registers(XTAL_HZ, R82XX_IF_HZ);
+        assert_eq!(r19.value(), 0x38);
+        assert_eq!(r1a.value(), 0x11);
+        assert_eq!(r1b.value(), 0x12);
+        assert_eq!(r19, Op::Demod { page: 1, addr: 0x19, value: 0x38, len: 1 });
+    }
+
+    #[test]
+    fn if_frequency_math_does_not_overflow_32_bits() {
+        // if_hz << 22 exceeds 32 bits for any realistic IF; a 32-bit
+        // intermediate silently wraps and programs a wrong frequency.
+        assert!((R82XX_IF_HZ as u64) << 22 > u32::MAX as u64);
+        let [r19, _, _] = if_freq_registers(XTAL_HZ, R82XX_IF_HZ);
+        assert!(r19.value() <= 0x3f, "top register is six bits");
+    }
+
+    #[test]
+    fn zero_if_programs_a_zero_shift() {
+        let [r19, r1a, r1b] = if_freq_registers(XTAL_HZ, 0);
+        assert_eq!((r19.value(), r1a.value(), r1b.value()), (0, 0, 0));
+    }
+
+    #[test]
+    fn r82xx_setup_disables_zero_if_that_baseband_init_enabled() {
+        // BASEBAND_INIT leaves 0xb1 at 0x1b (zero-IF). An R82xx is low-IF, so
+        // this must override it -- applying only the baseband sequence gives a
+        // signal that looks plausible and is wrong.
+        let setup = r82xx_demod_setup(XTAL_HZ);
+        let b1 = setup
+            .iter()
+            .find_map(|op| match op {
+                Op::Demod { page: 1, addr: 0xb1, value, .. } => Some(*value),
+                _ => None,
+            })
+            .expect("setup sets 0xb1");
+        assert_eq!(b1, 0x1a);
+        assert_ne!(b1, 0x1b, "must differ from the baseband default");
     }
 
     #[test]

@@ -58,6 +58,71 @@ async fn apply(pipe: &mut ControlPipe<2>, ep: Endpoint, op: rtl::Op) -> Result<(
     Ok(())
 }
 
+/// Reads one register from a device on the tuner I2C bus.
+///
+/// The repeater is switched on around the transfer and off again afterwards;
+/// left on it interferes with the demodulator's own use of those registers.
+///
+/// The R82xx has no random-access read -- a read always begins at register 0
+/// and walks forward -- so this reads `reg + 1` bytes and takes the last.
+///
+/// Returns the byte **as it arrived**. The R82xx sends register contents
+/// bit-reversed, and un-reversing here would be wrong for identity checks,
+/// which compare against the wire value. Callers that want the register's true
+/// content apply `bitrev` themselves.
+async fn read_tuner_reg(
+    pipe: &mut ControlPipe<2>,
+    ep: Endpoint,
+    addr: u8,
+    reg: u8,
+) -> Result<u8, Error> {
+    apply(pipe, ep, rtl::i2c_repeater(true)).await?;
+
+    let mut out = [reg];
+    let write = control(pipe, ep, rtl::i2c_write(addr, 1), &mut out).await;
+
+    let count = reg as usize + 1;
+    let mut buf = [0u8; 32];
+    let read = if write.is_ok() {
+        control(pipe, ep, rtl::i2c_read(addr, count as u16), &mut buf[..count]).await
+    } else {
+        Err(Error::TransferFailed)
+    };
+
+    // Turned off even if the transfer failed: leaving the repeater on would
+    // break every demodulator write that follows.
+    apply(pipe, ep, rtl::i2c_repeater(false)).await?;
+
+    read?;
+    Ok(buf[count - 1])
+}
+
+/// Identifies the tuner behind the demodulator.
+///
+/// A `None` here is not an error at this stage: the sample stream works
+/// without a tuner, it just carries noise.
+async fn detect_tuner(pipe: &mut ControlPipe<2>, ep: Endpoint) -> Option<u8> {
+    match read_tuner_reg(pipe, ep, rtl::R828D_I2C_ADDR, rtl::TUNER_ID_REG).await {
+        Ok(id) if id == rtl::R82XX_ID_WIRE => {
+            defmt::info!("tuner: Rafael Micro R828D at I2C {=u8:#04x}", rtl::R828D_I2C_ADDR);
+            Some(id)
+        }
+        Ok(id) => {
+            defmt::warn!(
+                "tuner: unexpected id {=u8:#04x} at I2C {=u8:#04x} (expected {=u8:#04x})",
+                id,
+                rtl::R828D_I2C_ADDR,
+                rtl::R82XX_ID_WIRE
+            );
+            None
+        }
+        Err(e) => {
+            defmt::warn!("tuner: probe failed: {}", e);
+            None
+        }
+    }
+}
+
 /// Brings the demodulator up and starts the sample stream.
 ///
 /// The tuner is deliberately not configured -- see the module note.
@@ -87,6 +152,21 @@ pub async fn start(
             },
         )
         .await?;
+    }
+
+    // Probe before the rate is set: the probe uses the I2C repeater, which
+    // shares the demodulator register the rate path also touches.
+    if detect_tuner(pipe, ep).await.is_some() {
+        // An R82xx delivers a real signal at a low IF, not complex baseband,
+        // so the demodulator has to be reconfigured away from what
+        // BASEBAND_INIT left it at.
+        for op in rtl::r82xx_demod_setup(rtl::XTAL_HZ) {
+            apply(pipe, ep, op).await?;
+        }
+        defmt::info!(
+            "tuner: demodulator set for low IF at {=u32} Hz with spectrum inversion",
+            rtl::R82XX_IF_HZ
+        );
     }
 
     let actual = set_sample_rate(pipe, ep, SAMPLE_RATE).await?;
