@@ -297,9 +297,24 @@ async fn stream_spectrum(
         bins: [0; spectrum::FFT_LEN],
     };
     let mut seen = u32::MAX;
+    let mut inbox = [0u8; 128];
 
     loop {
-        spectrum_feed::next_after(seen, &mut frame).await;
+        // Either a new frame to send, or a command from the client. Racing the
+        // two means a retune is acted on immediately rather than waiting for
+        // the next frame boundary.
+        let event = embassy_futures::select::select(
+            spectrum_feed::next_after(seen, &mut frame),
+            socket.wait_read_ready(),
+        )
+        .await;
+
+        if let embassy_futures::select::Either::Second(()) = event {
+            match read_client_frame(socket, &mut inbox).await {
+                Ok(true) => continue,
+                Ok(false) | Err(_) => break,
+            }
+        }
         seen = frame.sequence;
 
         // Header: centre frequency, sample rate and a flag, so the page can
@@ -324,4 +339,106 @@ async fn stream_spectrum(
 
     defmt::info!("http: spectrum client disconnected");
     Ok(())
+}
+
+/// Reads and acts on one frame from the client.
+///
+/// Returns `false` when the client has gone away.
+///
+/// Client frames are always masked -- the protocol requires it, to stop a
+/// hostile page from steering intermediaries into misreading the stream as
+/// HTTP. Skipping the unmask makes every command arrive as noise.
+async fn read_client_frame(
+    socket: &mut TcpSocket<'_>,
+    buf: &mut [u8; 128],
+) -> Result<bool, embassy_net::tcp::Error> {
+    let mut header = [0u8; 2];
+    if !read_exact(socket, &mut header).await? {
+        return Ok(false);
+    }
+
+    let opcode = header[0] & 0x0f;
+    let masked = header[1] & 0x80 != 0;
+    let mut len = (header[1] & 0x7f) as usize;
+
+    if len == 126 {
+        let mut extended = [0u8; 2];
+        if !read_exact(socket, &mut extended).await? {
+            return Ok(false);
+        }
+        len = u16::from_be_bytes(extended) as usize;
+    } else if len == 127 {
+        // A command this large is not something this server sends or expects,
+        // and reading it would need a buffer it does not have.
+        return Ok(false);
+    }
+
+    let mut mask = [0u8; 4];
+    if masked && !read_exact(socket, &mut mask).await? {
+        return Ok(false);
+    }
+
+    if len > buf.len() {
+        return Ok(false);
+    }
+    if !read_exact(socket, &mut buf[..len]).await? {
+        return Ok(false);
+    }
+    if masked {
+        for (i, byte) in buf[..len].iter_mut().enumerate() {
+            *byte ^= mask[i % 4];
+        }
+    }
+
+    match opcode {
+        // Close.
+        0x8 => return Ok(false),
+        // Ping: answer with a pong carrying the same payload, or browsers
+        // eventually decide the connection is dead.
+        0x9 => {
+            let pong = [0x8Au8, len as u8];
+            socket.write_all(&pong).await?;
+            socket.write_all(&buf[..len]).await?;
+        }
+        // Text: a command.
+        0x1 => handle_command(&buf[..len]),
+        _ => {}
+    }
+    Ok(true)
+}
+
+/// Parses one command.
+///
+/// Deliberately a tiny text format rather than JSON: the only thing a browser
+/// needs to send is a frequency, and a JSON parser would be more code than the
+/// feature.
+fn handle_command(payload: &[u8]) {
+    let Ok(text) = core::str::from_utf8(payload) else {
+        return;
+    };
+    let text = text.trim();
+    if let Some(value) = text.strip_prefix('f') {
+        if let Ok(hz) = value.trim().parse::<u32>() {
+            // Range-checked here so a stray click cannot ask the tuner for
+            // something it will refuse, which would look like the display
+            // freezing.
+            if (24_000_000..=1_800_000_000).contains(&hz) {
+                spectrum_feed::request_tune(hz);
+            }
+        }
+    }
+}
+
+async fn read_exact(
+    socket: &mut TcpSocket<'_>,
+    mut out: &mut [u8],
+) -> Result<bool, embassy_net::tcp::Error> {
+    while !out.is_empty() {
+        let n = socket.read(out).await?;
+        if n == 0 {
+            return Ok(false);
+        }
+        out = &mut out[n..];
+    }
+    Ok(true)
 }

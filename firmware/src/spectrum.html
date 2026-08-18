@@ -19,6 +19,18 @@
   #trace { height:190px; }
   #fall { height:340px; margin-top:6px; }
   footer { padding:.4rem .9rem .9rem; color:#8b949e; font-size:12px; }
+  #tuner { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap;
+           padding:.55rem .9rem; border-bottom:1px solid #21262d; }
+  input[type=number] { width:11ch; background:#0d1117; color:#e6edf3;
+    border:1px solid #30363d; border-radius:6px; padding:.35rem .5rem;
+    font:inherit; font-variant-numeric:tabular-nums; }
+  button { background:#21262d; color:#e6edf3; border:1px solid #30363d;
+    border-radius:6px; padding:.35rem .6rem; font:inherit; cursor:pointer; }
+  button:hover { background:#30363d; }
+  button:active { transform:translateY(1px); }
+  .preset { color:#8b949e; }
+  canvas { cursor:crosshair; }
+  #hint { color:#6e7681; }
 </style>
 
 <header>
@@ -28,6 +40,23 @@
   <span class="tag">peak <b id="peak">—</b></span>
   <span class="tag"><b id="fps">0</b> fps</span>
 </header>
+
+<div id="tuner">
+  <label for="freq">MHz</label>
+  <input id="freq" type="number" step="0.1" min="24" max="1800" value="100">
+  <button id="go">Tune</button>
+  <button data-step="-1">−1 MHz</button>
+  <button data-step="-0.1">−0.1</button>
+  <button data-step="0.1">+0.1</button>
+  <button data-step="1">+1 MHz</button>
+  <span class="preset">
+    <button data-f="103.3">103.3</button>
+    <button data-f="99.3">99.3</button>
+    <button data-f="1090">ADS-B</button>
+    <button data-f="433.92">433.92</button>
+  </span>
+  <span id="hint">or click the spectrum to tune there</span>
+</div>
 
 <main>
   <canvas id="trace"></canvas>
@@ -120,9 +149,44 @@ function drawFall(bins) {
   fctx.putImageData(fallImage, 0, 0);
 }
 
+let socket = null, lastCentre = 0, lastRate = 0;
+
+function tune(target) {
+  const value = Math.round(target);
+  if (!socket || socket.readyState !== 1) return;
+  if (value < 24e6 || value > 1800e6) { el('note').textContent = 'out of range (24 MHz – 1.8 GHz)'; return; }
+  socket.send('f' + value);
+  el('freq').value = (value / 1e6).toFixed(3).replace(/0+$/,'').replace(/\.$/,'');
+  el('note').textContent = 'tuning to ' + hz(value);
+}
+
+// Wire the controls once; they stay valid across reconnects.
+el('go').onclick = () => tune(parseFloat(el('freq').value) * 1e6);
+el('freq').addEventListener('keydown', e => { if (e.key === 'Enter') el('go').click(); });
+document.querySelectorAll('button[data-step]').forEach(b => {
+  b.onclick = () => tune((parseFloat(el('freq').value) + parseFloat(b.dataset.step)) * 1e6);
+});
+document.querySelectorAll('button[data-f]').forEach(b => {
+  b.onclick = () => tune(parseFloat(b.dataset.f) * 1e6);
+});
+
+// Clicking either display tunes to the frequency under the pointer, which is
+// the whole point of having a waterfall: see a signal, go to it.
+function clickToTune(canvas) {
+  canvas.addEventListener('click', ev => {
+    if (!lastRate) return;
+    const r = canvas.getBoundingClientRect();
+    const fraction = (ev.clientX - r.left) / r.width;
+    tune(lastCentre + (fraction - 0.5) * lastRate);
+  });
+}
+clickToTune(trace);
+clickToTune(fall);
+
 function connect() {
   const ws = new WebSocket(`ws://${location.host}/spectrum`);
   ws.binaryType = 'arraybuffer';
+  socket = ws;
 
   ws.onopen = () => {
     el('dot').classList.add('on');
@@ -140,8 +204,12 @@ function connect() {
     drawFall(bins);
     frames++;
 
+    lastCentre = centre; lastRate = rate;
     el('centre').textContent = hz(centre);
     el('span').textContent = hz(rate);
+    if (document.activeElement !== el('freq')) {
+      el('freq').value = (centre / 1e6).toFixed(3).replace(/0+$/,'').replace(/\.$/,'');
+    }
 
     // Peak bin, converted back to dB and to an absolute frequency.
     let best = 0;

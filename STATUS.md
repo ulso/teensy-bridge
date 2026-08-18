@@ -510,3 +510,33 @@ per-session buffer reset. The display and the fix are the same code.
 Not done: averaging. Each frame is a single transform, so the noise floor is
 visibly grainy. A few frames of exponential averaging would settle it at the
 cost of some responsiveness.
+
+## Tuning from the browser (done)
+
+The spectrum page can now retune: click anywhere on the trace or waterfall to
+tune there, type a frequency, step by 0.1/1 MHz, or use a preset. Verified on
+hardware -- 103.3, 433.92, 99.3 and 1090 MHz all land exactly with the PLL
+locking each time, and the clicked preset retunes the live display.
+
+### How a request reaches the tuner
+
+The tuner belongs to the sample loop, which owns the control pipe and is the
+only thing permitted to talk to the dongle. The web task therefore does not
+tune; it leaves a request in a `Signal` and the sample loop picks it up
+*between buffers*, so tuner registers only change when no transfer is in
+flight.
+
+Only the newest request survives, which is what dragging across a waterfall
+should do: follow the pointer rather than replay every position it passed
+through.
+
+### Protocol note
+
+Client-to-server WebSocket frames are always masked -- the protocol requires
+it, so a hostile page cannot steer an intermediary into misreading the stream
+as HTTP. Skipping the unmask makes every command arrive as noise. Pings are
+answered, or browsers eventually decide the connection is dead.
+
+Commands are a minimal text format (`f103300000`) rather than JSON: the only
+thing a browser needs to send is a frequency, and a JSON parser would be more
+code than the feature.

@@ -41,6 +41,28 @@ impl Frame {
 
 static LATEST: Mutex<CriticalSectionRawMutex, Frame> = Mutex::new(Frame::new());
 
+/// A retune asked for by a browser client.
+///
+/// The tuner belongs to the sample loop, which owns the control pipe and is
+/// the only thing allowed to talk to the dongle. Rather than share that, a
+/// request is left here and the sample loop picks it up between buffers --
+/// so tuning happens at a point where no transfer is in flight.
+///
+/// Only the most recent request survives, which is what dragging across a
+/// waterfall should do: follow the finger, not replay every position it
+/// passed through.
+pub static TUNE_REQUEST: Signal<CriticalSectionRawMutex, u32> = Signal::new();
+
+/// Asks the sample loop to retune.
+pub fn request_tune(hz: u32) {
+    TUNE_REQUEST.signal(hz);
+}
+
+/// Takes a pending retune request, if any.
+pub fn take_tune_request() -> Option<u32> {
+    TUNE_REQUEST.try_take()
+}
+
 /// Raised whenever a new frame is published, so a browser client can wait
 /// rather than poll.
 static READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();

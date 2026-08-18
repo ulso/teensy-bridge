@@ -174,7 +174,10 @@ pub async fn run(
         // stops -- which is the same fault that needed a per-session reset.
         let accepted = select(
             socket.accept(PORT),
-            select(idle_pump(stream, tuner, &is_attached), wait_detached(&is_attached)),
+            select(
+                idle_pump(stream, pipe, ep, tuner, &is_attached),
+                wait_detached(&is_attached),
+            ),
         )
         .await;
         let accepted = match accepted {
@@ -217,13 +220,17 @@ async fn wait_detached(is_attached: &impl Fn() -> bool) {
 /// Never returns on its own; the caller races it against `accept`.
 async fn idle_pump(
     stream: &mut StreamPipe<2>,
-    tuner: &Option<Tuner>,
+    pipe: &mut ControlPipe<2>,
+    ep: Endpoint,
+    tuner: &mut Option<Tuner>,
     is_attached: &impl Fn() -> bool,
 ) {
     let mut buf = [0u8; imxrt_usbh::SLOT_LEN];
     let mut last = Instant::now();
 
     while is_attached() {
+        apply_tune_request(pipe, ep, tuner).await;
+
         let inverted = tuner.as_ref().is_some_and(|t| t.spectrum_inverted());
         match rtlsdr::read_samples(stream, &mut buf, SAMPLE_TIMEOUT, inverted).await {
             Ok(n) if n >= spectrum::IQ_BYTES => {
@@ -237,6 +244,27 @@ async fn idle_pump(
         }
     }
     core::future::pending::<()>().await
+}
+
+/// Applies a retune asked for by a browser client, if one is pending.
+///
+/// Called between buffers rather than from the web task, so the control pipe
+/// is only ever used by the loop that owns it and no transfer is in flight
+/// when the tuner registers change.
+async fn apply_tune_request(
+    pipe: &mut ControlPipe<2>,
+    ep: Endpoint,
+    tuner: &mut Option<Tuner>,
+) {
+    let Some(hz) = crate::spectrum_feed::take_tune_request() else {
+        return;
+    };
+    let Some(t) = tuner.as_mut() else { return };
+    match t.set_frequency(pipe, ep, hz).await {
+        Ok(true) => defmt::info!("web: tuned to {=u32} Hz", hz),
+        Ok(false) => defmt::warn!("web: PLL did not lock at {=u32} Hz", hz),
+        Err(e) => defmt::warn!("web: tuning failed: {}", e),
+    }
 }
 
 /// Hands one buffer to the spectrum display.
@@ -329,6 +357,7 @@ async fn serve(
         if !batch.is_empty() {
             apply(&batch, pipe, ep, tuner).await;
         }
+        apply_tune_request(pipe, ep, tuner).await;
 
         let inverted = tuner.as_ref().is_some_and(|t| t.spectrum_inverted());
         match rtlsdr::read_samples(stream, &mut samples, SAMPLE_TIMEOUT, inverted).await {
