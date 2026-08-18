@@ -94,3 +94,41 @@ the analyzer's own uplink), and a USB reset is reported repeatedly, so
 decoder state must not be cleared on each report.
 
 Logging is defmt over LPUART6 to an FTDI at 1 Mbaud; see README.
+
+## Streaming transfer layer (done)
+
+`crates/imxrt-usbh/src/interrupt.rs`, `ring.rs`, `stream.rs`.
+
+Completion is interrupt-driven with a 2 ms backstop timer. EHCI has no
+per-endpoint completion register -- unlike the device side's `ENDPTCOMPLETE`,
+`USBSTS.UI` means only "some IOC descriptor finished" -- so the handler bumps a
+generation counter and wakes all waiters, each re-checking its own descriptors.
+Waiters sample the generation *before* inspecting descriptors, so a completion
+landing in that gap is not lost.
+
+`StreamPipe` keeps `RING_SLOTS` (4) transfers in flight over a circular qTD
+chain, each slot one 4 KiB page. Bulk IN for the serial bridge already runs
+through it, so it is exercised by ordinary use.
+
+Verified on hardware: margin 10/10, zero overruns, five consecutive identical
+127-byte `ATI` responses.
+
+### Not yet measured
+
+**Throughput has not been benchmarked.** The only device attached is a
+full-speed (12 Mbit/s) CDC-ACM adapter, which cannot demonstrate the ~4 MB/s
+that 2.048 Msps needs. A real number requires a device that can source it, so
+the benchmark belongs at the first RTL-SDR milestone -- the RTL2832U will
+stream from its bulk endpoint before the R828D is tuned correctly, which makes
+"garbage samples at full rate" a usable throughput test that does not depend on
+the tuner driver being right.
+
+### Debugging note
+
+The boot log takes ~26 s to fully emit, because the CDC-NCM link with the host
+takes many seconds to establish. A capture window shorter than that shows the
+first few messages and then apparent silence, which looks exactly like a hang
+and is not one. Capture for 45 s or more before concluding anything about boot.
+
+`b` on the log UART enters the HalfKay bootloader via `bkpt #251`, so
+reflashing no longer needs the program button.
