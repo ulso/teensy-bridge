@@ -51,6 +51,20 @@ mod usb_net;
 /// well within an FT232R's range. Match it with `defmt-print --baud`.
 const LOG_BAUD: u32 = 1_000_000;
 
+/// Reboot if the bridge link never comes up.
+///
+/// A debugging harness, not a feature: the CDC-NCM link fails to establish
+/// intermittently, and rebooting on failure turns a rare, hand-triggered event
+/// into a repeating one that a protocol analyzer can capture unattended. It
+/// also yields successful and failed attempts from the same board in one
+/// trace, which is the comparison that matters.
+///
+/// The Teensy 4.x has no reset pin, so this is done in software via SCB_AIRCR.
+const AUTO_RESET_ON_LINK_FAILURE: bool = true;
+
+/// How long to wait for the link before rebooting.
+const LINK_DEADLINE: Duration = Duration::from_secs(12);
+
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
 
 #[cortex_m_rt::entry]
@@ -143,6 +157,22 @@ fn random_seed(trng: &mut bsp::hal::trng::Trng) -> u64 {
 /// say whether the device side is still being driven at all when it happens.
 #[embassy_executor::task]
 async fn link_watch(stack: embassy_net::Stack<'static>) {
+    if AUTO_RESET_ON_LINK_FAILURE {
+        match embassy_time::with_timeout(LINK_DEADLINE, stack.wait_link_up()).await {
+            Ok(()) => defmt::info!("link came up within deadline"),
+            Err(_) => {
+                defmt::error!(
+                    "LINK FAILED to come up in {=u64}s -- rebooting to retry",
+                    LINK_DEADLINE.as_secs()
+                );
+                // Let the UART drain before the core resets, or the message
+                // that explains the reboot is lost with it.
+                Timer::after(Duration::from_millis(50)).await;
+                cortex_m::peripheral::SCB::sys_reset();
+            }
+        }
+    }
+
     stack.wait_link_up().await;
     defmt::info!("bridge link up, board at {}", defmt::Debug2Format(&usb_net::BOARD_IP));
     stack.wait_config_up().await;
