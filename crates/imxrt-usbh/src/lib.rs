@@ -31,10 +31,14 @@ use imxrt_ral as ral;
 mod dcache;
 mod descriptor;
 mod descriptors;
+mod interrupt;
+mod ring;
 mod regs;
 mod transfer;
 
 pub use descriptor::status as qtd_status;
+pub use interrupt::{on_interrupt, Shared as InterruptShared};
+pub use ring::RingState;
 pub use descriptors::{
     class, parse_configuration, transfer_type, ConfigurationInfo, DescriptorIter,
     EndpointDescriptor, InterfaceInfo,
