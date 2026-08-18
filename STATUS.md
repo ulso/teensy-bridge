@@ -254,8 +254,57 @@ offset on Q.
 Throughput is unchanged with the correction in the path: 4096 kB/s, zero
 overruns.
 
-### Still to do
+## rtl_tcp (done -- the original brief is complete)
 
-- `rtl_tcp` on port 1234, which is still advertised with nothing listening.
+`crates/rtl2832/src/rtl_tcp.rs` holds the wire protocol with 9 tests;
+`firmware/src/rtl_tcp.rs` is the server. Port 1234, advertised over DNS-SD
+since day one, finally has something behind it.
+
+Measured with a real client over TCP, over CDC-NCM, over USB:
+
+```
+rtl_tcp: 4096 kB/s now, 61210624 bytes total, 0 ring overruns, margin 10/10
+rtl_tcp: session ended, 65363968 bytes in 16019 ms (4080 kB/s), 0 overruns
+```
+
+**Zero overruns across 65 MB at the full 2.048 Msps.** The transfer layer, the
+network stack and TCP together carry the radio without dropping a sample. The
+small client-side deficit is connection setup inside the measurement window,
+not lost data -- the board's own overrun count is the authoritative answer and
+it is zero.
+
+Greeting verified: magic `RTL0`, tuner type 6 (R828D), 29 gains. Frequency,
+gain mode, gain and gain-by-index commands are acted on; the rest are accepted
+and ignored, because dropping a connection over an unimplemented opcode is
+worse than carrying on at the current setting.
+
+### Two bugs this found
+
+**The FIFO must be reset per session, not per boot.** The first client worked
+and the second received a few seconds of samples and then silence. While no
+client is connected the dongle keeps sampling with nobody reading; its FIFO
+overflows and it stops sending. The host ring stayed full and reported no
+overruns throughout, correctly -- the fault was upstream of it. librtlsdr
+resets the FIFO before every capture and now so does this.
+
+**A rate averaged since the session start hides a stall.** The throughput line
+read 2551 then 1275 then 850 kB/s while the byte count sat frozen: a dead
+stream presented as a gently declining rate. It now measures over the reporting
+window, so a stall reads as zero.
 - The intermittent CDC-NCM link failure at boot, which the auto-reset harness
   papers over. Seen several times per session.
+
+  **It is probably not our driver.** The same symptom appears on the
+  pico-io-bridge (RP2040, Rust) and on RP2040 under Zephyr's new USB stack.
+  Three independent device stacks across two MCU families cannot share a bug in
+  this ChipIdea driver, so the common factor is the host: macOS's CDC-NCM
+  support.
+
+  Worth investigating when it comes up the list: macOS needs the interrupt
+  notification endpoint to report the link, and the plausible race is the
+  device sending NETWORK_CONNECTION before the host has selected data-interface
+  alt setting 1, so the notification lands nowhere and macOS never learns the
+  link is up. That would be timing-dependent and host-specific, matching all
+  three observations. `AUTO_RESET_ON_LINK_FAILURE` currently hides it -- and
+  note that harness was built for a different bug that turned out to be a
+  misdiagnosis, so it should not be taken as evidence of anything.

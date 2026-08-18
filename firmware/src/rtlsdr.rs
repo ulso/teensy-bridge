@@ -158,7 +158,7 @@ pub async fn start(
     stream: &mut StreamPipe<2>,
     device: Endpoint,
     max_packet_size: u16,
-) -> Result<SdrState, Error> {
+) -> Result<(SdrState, Option<Tuner>), Error> {
     defmt::info!("RTL2832U: initialising baseband");
     for op in rtl::BASEBAND_INIT {
         apply(pipe, ep, *op).await?;
@@ -216,11 +216,12 @@ pub async fn start(
 
     stream.start(device, rtl::SAMPLE_ENDPOINT & 0x0f, max_packet_size);
     defmt::info!("RTL2832U: streaming from endpoint 0x81");
-    Ok(SdrState {
+    let state = SdrState {
         sample_rate: actual,
         spectrum_inverted: tuner.as_ref().is_some_and(|t| t.spectrum_inverted()),
         tuned: tuner.is_some(),
-    })
+    };
+    Ok((state, tuner))
 }
 
 /// Programs the resampler, returning the rate achieved.
@@ -268,6 +269,20 @@ pub async fn set_sample_rate(
 
     defmt::info!("RTL2832U: sample rate {=u32} Hz", actual);
     Ok(actual)
+}
+
+/// Flushes the chip's endpoint FIFO.
+///
+/// Must be done before every capture, not just at init. Between sessions
+/// nothing drains the dongle: it keeps sampling, its FIFO overflows, and it
+/// stops sending until the FIFO is reset. The symptom is a second client that
+/// receives a few seconds of samples and then silence, with the host ring full
+/// and reporting no overruns -- because the fault is upstream of the ring.
+pub async fn reset_buffer(pipe: &mut ControlPipe<2>, ep: Endpoint) -> Result<(), Error> {
+    for op in rtl::RESET_BUFFER {
+        apply(pipe, ep, *op).await?;
+    }
+    Ok(())
 }
 
 /// Reads one buffer of samples, correcting the spectrum if necessary.

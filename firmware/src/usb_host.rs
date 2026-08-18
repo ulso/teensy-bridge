@@ -286,6 +286,7 @@ pub async fn run(
                                                         .and_then(|i| i.bulk_in)
                                                         .map(|e| e.max_packet_size)
                                                         .unwrap_or(512),
+                                                    stack,
                                                 )
                                                 .await;
                                             } else if let Some(iface) = cfg.data_interface {
@@ -418,44 +419,63 @@ async fn run_rtlsdr(
     endpoint: Endpoint,
     stream: &mut imxrt_usbh::StreamPipe<2>,
     max_packet_size: u16,
+    stack: embassy_net::Stack<'static>,
 ) {
-    let inverted = match crate::rtlsdr::start(pipe, endpoint, stream, endpoint, max_packet_size).await {
-        Ok(state) => state.spectrum_inverted,
-        Err(e) => {
-            defmt::error!("RTL2832U init failed: {}", e);
-            return;
-        }
-    };
+    let (state, mut tuner) =
+        match crate::rtlsdr::start(pipe, endpoint, stream, endpoint, max_packet_size).await {
+            Ok(result) => result,
+            Err(e) => {
+                defmt::error!("RTL2832U init failed: {}", e);
+                return;
+            }
+        };
+    let inverted = state.spectrum_inverted;
 
-    if !BENCHMARK_ON_ATTACH {
-        return;
-    }
+    if BENCHMARK_ON_ATTACH {
 
     // Swept rather than measured at one rate. At 2.048 Msps the dongle is the
     // pacer, so "keeps up" says nothing about headroom -- and rtl_tcp will add
     // TCP on top of this. Pushing to the chip's maximum finds the actual
     // ceiling.
-    for rate in [2_048_000u32, 2_400_000, 3_200_000] {
-        match crate::rtlsdr::set_sample_rate(pipe, endpoint, rate).await {
-            Ok(actual) => {
-                // Restart the ring after every rate change. Setting the rate
-                // soft-resets the demodulator and flushes the endpoint FIFO,
-                // which also resets the device's data toggle; a ring still
-                // holding the old toggle then receives nothing at all. That
-                // reads as 4 kB/s and looks like a throughput ceiling, which
-                // is how the first version of this sweep mismeasured 2.4 Msps.
-                stream.start(endpoint, 1, max_packet_size);
-                crate::rtlsdr::benchmark(
-                    stream,
-                    embassy_time::Duration::from_secs(5),
-                    actual,
-                    inverted,
-                )
-                .await
+        for rate in [2_048_000u32, 2_400_000, 3_200_000] {
+            match crate::rtlsdr::set_sample_rate(pipe, endpoint, rate).await {
+                Ok(actual) => {
+                    // Restart the ring after every rate change. Setting the
+                    // rate soft-resets the demodulator and flushes the endpoint
+                    // FIFO, which also resets the device's data toggle; a ring
+                    // still holding the old toggle receives nothing at all.
+                    // That reads as 4 kB/s and looks like a throughput ceiling,
+                    // which is how the first version of this sweep mismeasured
+                    // 2.4 Msps.
+                    stream.start(endpoint, 1, max_packet_size);
+                    crate::rtlsdr::benchmark(
+                        stream,
+                        embassy_time::Duration::from_secs(5),
+                        actual,
+                        inverted,
+                    )
+                    .await
             }
-            Err(e) => defmt::error!("RTL2832U: cannot set {=u32} Hz: {}", rate, e),
+                Err(e) => defmt::error!("RTL2832U: cannot set {=u32} Hz: {}", rate, e),
+            }
         }
+        // Leave it at the rate the server will actually stream at.
+        let _ = crate::rtlsdr::set_sample_rate(pipe, endpoint, crate::rtlsdr::SAMPLE_RATE).await;
+        stream.start(endpoint, 1, max_packet_size);
     }
+
+    // Serve the dongle until it is unplugged. Port 1234 has been advertised
+    // over DNS-SD since the first day of this project with nothing behind it.
+    crate::rtl_tcp::run(
+        stack,
+        pipe,
+        endpoint,
+        stream,
+        &mut tuner,
+        max_packet_size,
+        host_still_attached,
+    )
+    .await;
 }
 
 async fn probe_bulk(bulk: &mut BulkPipe<2>, stream: &mut imxrt_usbh::StreamPipe<2>) {

@@ -14,6 +14,7 @@
 #![no_std]
 
 pub mod r82xx;
+pub mod rtl_tcp;
 
 /// Register blocks, selected by the high byte of `wIndex`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
