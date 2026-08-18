@@ -29,6 +29,12 @@ pub const SERIAL_PORT: u16 = 7000;
 /// does not spend all its time cancelling transfers.
 const USB_POLL: Duration = Duration::from_millis(20);
 
+/// How long to keep draining the device after the peer half-closes, expressed
+/// in `USB_POLL` intervals. Long enough for a slow device to finish a reply,
+/// short enough that a client which never fully closes cannot hold the
+/// bridge's single session forever.
+const HALF_CLOSE_DRAIN_POLLS: u32 = 100; // ~2 s
+
 /// Runs the bridge until the device is unplugged.
 ///
 /// `is_attached` lets the caller stop the bridge when the device disappears;
@@ -57,13 +63,22 @@ pub async fn run(
                 pump(&mut socket, bulk, &is_attached).await;
                 defmt::info!("serial bridge: client disconnected");
 
-                // Abort only a socket that actually held a connection.
-                // Aborting one still sitting in Listen leaves it unable to
-                // accept again, which spins this loop and, because every
-                // socket shares one set, takes the other services with it.
-                socket.abort();
-                // Let the peer see the reset before the socket is reused.
-                Timer::after(Duration::from_millis(50)).await;
+                // Only force a reset if the connection is still open. When
+                // the peer closed first -- the common case -- the socket is
+                // already finished and aborting just adds latency before the
+                // next accept, during which an incoming SYN meets no listener
+                // and is dropped.
+                //
+                // A residual race remains: with a single socket there is
+                // always a brief window between one client leaving and accept
+                // being reached, so a client reconnecting within a few tens of
+                // milliseconds may be refused and have to retry. Closing that
+                // properly needs either alternating sockets or a real accept
+                // backlog, which is not worth it for a serial console.
+                if socket.may_send() || socket.may_recv() {
+                    socket.abort();
+                    Timer::after(Duration::from_millis(20)).await;
+                }
             }
             Err(e) => {
                 defmt::warn!("serial bridge: accept failed: {}", defmt::Debug2Format(&e));
@@ -81,38 +96,58 @@ async fn pump(
 ) {
     let mut from_usb = [0u8; 64];
     let mut from_tcp = [0u8; 64];
+    // Polls spent draining after the peer stopped sending; reset whenever the
+    // device actually produces something.
+    let mut idle_after_half_close = 0u32;
 
     loop {
         if !is_attached() {
             return;
         }
 
-        // Detect the peer closing.
+        // End the session only when we can no longer send to the peer.
         //
-        // `wait_read_ready` fires on data arriving, not on a close, so a peer
-        // that sends FIN without data never wakes that arm: the select always
-        // takes the timer, `read` is never called, and the session is held
-        // open forever. The symptom is one working client followed by a bridge
-        // that never accepts another.
-        if !socket.may_recv() {
+        // NOT on `!may_recv()`: that means the peer has finished sending, not
+        // that it has gone away. A client doing `printf 'AT' | nc host port`
+        // half-closes the moment the command is written, then waits for the
+        // reply -- which is exactly how a serial client behaves. Treating that
+        // as a disconnect tore the session down before the device answered,
+        // and the amount of data returned tracked how long the client happened
+        // to hold stdin open rather than anything about the device.
+        if !socket.may_send() {
             return;
         }
 
-        // Wait for either TCP data or the poll interval. `wait_read_ready`
-        // consumes nothing, so dropping it loses no data.
-        let ready = select(socket.wait_read_ready(), Timer::after(USB_POLL)).await;
+        let peer_still_sending = socket.may_recv();
 
-        if let Either::First(()) = ready {
-            match socket.read(&mut from_tcp).await {
-                // Zero means the peer closed its side.
-                Ok(0) => return,
-                Ok(n) => {
-                    if let Err(e) = bulk.write(&from_tcp[..n]).await {
-                        defmt::warn!("serial bridge: USB write failed: {}", e);
-                        return;
+        if peer_still_sending {
+            // `wait_read_ready` consumes nothing, so dropping it loses no data.
+            let ready = select(socket.wait_read_ready(), Timer::after(USB_POLL)).await;
+
+            if let Either::First(()) = ready {
+                match socket.read(&mut from_tcp).await {
+                    // The peer closed its sending half. Keep draining the
+                    // device to it; do not end the session here.
+                    Ok(0) => {}
+                    Ok(n) => {
+                        if let Err(e) = bulk.write(&from_tcp[..n]).await {
+                            defmt::warn!("serial bridge: USB write failed: {}", e);
+                            return;
+                        }
                     }
+                    Err(_) => return,
                 }
-                Err(_) => return,
+            }
+        } else {
+            // Half-closed: nothing more will arrive from the peer, so just
+            // pace the USB polling below.
+            Timer::after(USB_POLL).await;
+
+            // Bound the drain so a peer that half-closes and never finishes
+            // cannot hold the bridge's single session open indefinitely.
+            idle_after_half_close += 1;
+            if idle_after_half_close > HALF_CLOSE_DRAIN_POLLS {
+                return;
             }
         }
 
@@ -124,6 +159,8 @@ async fn pump(
                 if socket.write_all(&from_usb[..n]).await.is_err() {
                     return;
                 }
+                // The device is still answering, so keep draining.
+                idle_after_half_close = 0;
             }
             Err(e) => {
                 defmt::warn!("serial bridge: USB read failed: {}", e);

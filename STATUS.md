@@ -19,21 +19,45 @@ being open.
 
 ## Known issues
 
-1. **Second TCP session on 7000 receives nothing.** The bridge leaves a bulk
-   IN read posted when a client disconnects, so the next session waits on a
-   stale descriptor. Cannot be fixed by cancelling: rewriting a queue head
-   that is still linked into the running async schedule is what caused an
-   earlier TransferFailed cascade. Either implement the proper EHCI
-   unlink / async-advance-doorbell / relink sequence, or drain any completed
-   transfer at session start (simpler, probably sufficient).
-
-2. **`_rtl_tcp._tcp` is advertised with nothing listening.** Either implement
+1. **`_rtl_tcp._tcp` is advertised with nothing listening.** Either implement
    the server or stop advertising it.
 
-3. **`AUTO_RESET_ON_LINK_FAILURE` in `main.rs` is a debugging harness**, not a
+2. **`AUTO_RESET_ON_LINK_FAILURE` in `main.rs` is a debugging harness**, not a
    feature. It reboots if the link does not come up within 12s. It was built
    for a misdiagnosis (the link comes up fine and used to die later) and
    should be removed or reconsidered.
+
+3. **Bulk transfers are polled with a single 512-byte bounce buffer.** Fine
+   for a serial console, nowhere near enough for the SDR. See below.
+
+## Corrected diagnosis: the "second session" bug
+
+An earlier note here claimed a second TCP session on port 7000 received
+nothing because a stale bulk IN read was left posted across sessions. That was
+wrong, and the measurement that disproved it is worth keeping: the number of
+bytes returned tracked **how long the client held stdin open**, not which
+session it was.
+
+    sleep 2, nc -w 5  ->  126 bytes (complete)
+    sleep 1, nc -w 3  ->    7 bytes (truncated)
+    no sleep          ->    0 bytes
+
+The main cause was the bridge ending the session on `!may_recv()`.
+`may_recv` reports the peer's *sending* half, not its liveness. A client doing
+`printf 'AT' | nc host 7000` half-closes the instant the command is written
+and then waits for the reply -- the ordinary shape of a request/response
+client. The bridge now continues draining device to client after a half-close,
+bounded so a peer that never fully closes cannot hold the single session open.
+That fix took an immediate-half-close client from 0 bytes to a full response.
+
+A smaller, separate issue remains and is **not** a descriptor bug either: with
+one socket there is a brief window between a client disconnecting and `accept`
+being reached again, and a SYN arriving in it is dropped. Measured behaviour is
+racy rather than a clean threshold -- 0s failed, 0.05s worked, 0.1s failed,
+0.25s and beyond always worked. Teardown now skips the abort when the peer
+closed first, which shrinks the window. Closing it entirely needs alternating
+sockets or an accept backlog; not worth it for a serial console, but it would
+matter for a service expected to take rapid reconnections.
 
 ## Next feature: RTL-SDR
 
