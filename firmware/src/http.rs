@@ -1,0 +1,319 @@
+//! HTTP server and WebSocket, serving the spectrum display.
+//!
+//! Follows the shape of the sibling pico-io-bridge boards: plain HTTP/1.1 with
+//! `Connection: close`, pages compiled in with `include_str!`, an
+//! `/api/status` document describing what the board offers, and a WebSocket
+//! upgrade for live data.
+//!
+//! Deliberately minimal. This serves a handful of fixed routes to one client
+//! at a time; it is not a general web server and does not pretend to be.
+
+use embassy_net::tcp::TcpSocket;
+use embassy_net::Stack;
+use embassy_time::{Duration, Timer};
+use embedded_io_async::Write;
+
+use crate::spectrum_feed;
+
+pub const PORT: u16 = 80;
+
+const INDEX_HTML: &str = include_str!("spectrum.html");
+
+/// Describes the board's interfaces, in the shape the sibling boards use.
+const CAPABILITIES: &str = concat!(
+    r#""interfaces":["usb-host","usb-serial","rtl-sdr","spectrum"],"#,
+    r#""usbSerial":{"protocol":"RAW","port":7000,"service":"_usbserial._tcp"},"#,
+    r#""rtlTcp":{"protocol":"RTL-TCP","port":1234,"service":"_rtl_tcp._tcp"},"#,
+    r#""spectrum":{"websocket":"/spectrum","bins":1024,"format":"u8-db"},"#,
+    r#""pages":{"spectrum":"/"}"#
+);
+
+#[embassy_executor::task]
+pub async fn run(stack: Stack<'static>) -> ! {
+    let mut rx = [0u8; 1024];
+    let mut tx = [0u8; 2048];
+
+    stack.wait_config_up().await;
+
+    // One socket, reused: taking a fresh one per connection drains the stack's
+    // socket pool and takes every other service down with it.
+    let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
+    socket.set_timeout(Some(Duration::from_secs(20)));
+
+    defmt::info!("http: listening on port {=u16}", PORT);
+
+    loop {
+        if socket.accept(PORT).await.is_err() {
+            Timer::after(Duration::from_millis(200)).await;
+            socket.abort();
+            continue;
+        }
+
+        let _ = serve(&mut socket).await;
+
+        socket.close();
+        // Let the close handshake finish before reusing the socket, or the
+        // next client meets a socket still tearing the last one down.
+        Timer::after(Duration::from_millis(20)).await;
+        socket.abort();
+        Timer::after(Duration::from_millis(20)).await;
+    }
+}
+
+async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error> {
+    let mut buf = [0u8; 1024];
+    let mut len = 0;
+
+    // Read until the headers are complete. A request split across segments is
+    // normal, and parsing whatever arrived first would reject valid clients.
+    loop {
+        let n = socket.read(&mut buf[len..]).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        len += n;
+        if buf[..len].windows(4).any(|w| w == b"\r\n\r\n") || len == buf.len() {
+            break;
+        }
+    }
+
+    let request = core::str::from_utf8(&buf[..len]).unwrap_or("");
+    let target = request_target(request).unwrap_or("/");
+
+    if target == "/spectrum" {
+        if let Some(key) = header_value(request, "sec-websocket-accept-probe")
+            .or_else(|| header_value(request, "sec-websocket-key"))
+        {
+            let mut accept = [0u8; 28];
+            websocket_accept(key, &mut accept);
+            return stream_spectrum(socket, &accept).await;
+        }
+    }
+
+    match target {
+        "/" | "/index.html" => {
+            write_response(socket, "text/html; charset=utf-8", INDEX_HTML.as_bytes()).await
+        }
+        "/api/status" => write_status(socket).await,
+        _ => {
+            socket
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+        }
+    }
+}
+
+fn request_target(request: &str) -> Option<&str> {
+    let mut parts = request.split_whitespace();
+    let _method = parts.next()?;
+    parts.next()
+}
+
+/// Case-insensitive header lookup. Header names are not case-sensitive and
+/// browsers do not agree on capitalisation.
+fn header_value<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+    for line in request.split("\r\n").skip(1) {
+        let (key, value) = line.split_once(':')?;
+        if key.trim().len() == name.len() && key.trim().eq_ignore_ascii_case(name) {
+            return Some(value.trim());
+        }
+    }
+    None
+}
+
+async fn write_response(
+    socket: &mut TcpSocket<'_>,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(), embassy_net::tcp::Error> {
+    let mut header = heapless::String::<192>::new();
+    use core::fmt::Write as _;
+    let _ = write!(
+        header,
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        content_type,
+        body.len()
+    );
+    socket.write_all(header.as_bytes()).await?;
+    socket.write_all(body).await
+}
+
+async fn write_status(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error> {
+    use core::fmt::Write as _;
+    let mut body = heapless::String::<768>::new();
+    let mut frame = spectrum_feed::Frame {
+        sequence: 0,
+        center_hz: 0,
+        sample_rate_hz: 0,
+        inverted: false,
+        bins: [0; spectrum::FFT_LEN],
+    };
+    spectrum_feed::latest(&mut frame).await;
+
+    let _ = write!(
+        body,
+        r#"{{"product":"teensy-bridge","uptimeMs":{},"tunedHz":{},"sampleRateHz":{},"spectrumInverted":{},{}}}"#,
+        embassy_time::Instant::now().as_millis(),
+        frame.center_hz,
+        frame.sample_rate_hz,
+        frame.inverted,
+        CAPABILITIES
+    );
+    write_response(socket, "application/json", body.as_bytes()).await
+}
+
+// ── WebSocket ───────────────────────────────────────────────────────────────
+
+/// Computes the `Sec-WebSocket-Accept` value: SHA-1 of the client key plus the
+/// protocol's fixed GUID, base64 encoded.
+fn websocket_accept(key: &str, out: &mut [u8; 28]) {
+    const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let mut input = heapless::Vec::<u8, 96>::new();
+    let _ = input.extend_from_slice(key.as_bytes());
+    let _ = input.extend_from_slice(GUID);
+    let digest = sha1(&input);
+    base64_20(&digest, out);
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (data.len() as u64) * 8;
+
+    let mut block = [0u8; 64];
+    let mut offset = 0;
+
+    while offset + 64 <= data.len() {
+        block.copy_from_slice(&data[offset..offset + 64]);
+        sha1_block(&block, &mut h);
+        offset += 64;
+    }
+
+    let remainder = data.len() - offset;
+    block = [0u8; 64];
+    block[..remainder].copy_from_slice(&data[offset..]);
+    block[remainder] = 0x80;
+
+    // The length must land in the final block; if it does not fit, an extra
+    // block is needed.
+    if remainder + 1 > 56 {
+        sha1_block(&block, &mut h);
+        block = [0u8; 64];
+    }
+    block[56..].copy_from_slice(&bit_len.to_be_bytes());
+    sha1_block(&block, &mut h);
+
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn sha1_block(block: &[u8; 64], h: &mut [u32; 5]) {
+    let mut w = [0u32; 80];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+    }
+    for i in 16..80 {
+        w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+    }
+
+    let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+    for (i, word) in w.iter().enumerate() {
+        let (f, k) = match i {
+            0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
+            20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+            40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+            _ => (b ^ c ^ d, 0xCA62C1D6),
+        };
+        let temp = a
+            .rotate_left(5)
+            .wrapping_add(f)
+            .wrapping_add(e)
+            .wrapping_add(k)
+            .wrapping_add(*word);
+        e = d;
+        d = c;
+        c = b.rotate_left(30);
+        b = a;
+        a = temp;
+    }
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+}
+
+/// Base64 of exactly 20 bytes, which is 28 characters with one pad.
+fn base64_20(input: &[u8; 20], out: &mut [u8; 28]) {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut o = 0;
+    let mut i = 0;
+    while i + 3 <= 20 {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | input[i + 2] as u32;
+        out[o] = ALPHABET[(n >> 18) as usize & 63];
+        out[o + 1] = ALPHABET[(n >> 12) as usize & 63];
+        out[o + 2] = ALPHABET[(n >> 6) as usize & 63];
+        out[o + 3] = ALPHABET[n as usize & 63];
+        i += 3;
+        o += 4;
+    }
+    // 20 is not a multiple of 3: two bytes remain, giving three characters
+    // and one pad.
+    let n = ((input[18] as u32) << 16) | ((input[19] as u32) << 8);
+    out[o] = ALPHABET[(n >> 18) as usize & 63];
+    out[o + 1] = ALPHABET[(n >> 12) as usize & 63];
+    out[o + 2] = ALPHABET[(n >> 6) as usize & 63];
+    out[o + 3] = b'=';
+}
+
+/// Completes the upgrade and streams spectrum frames until the client leaves.
+async fn stream_spectrum(
+    socket: &mut TcpSocket<'_>,
+    accept: &[u8; 28],
+) -> Result<(), embassy_net::tcp::Error> {
+    socket
+        .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+        .await?;
+    socket.write_all(accept).await?;
+    socket.write_all(b"\r\n\r\n").await?;
+
+    defmt::info!("http: spectrum client connected");
+
+    let mut frame = spectrum_feed::Frame {
+        sequence: 0,
+        center_hz: 0,
+        sample_rate_hz: 0,
+        inverted: false,
+        bins: [0; spectrum::FFT_LEN],
+    };
+    let mut seen = u32::MAX;
+
+    loop {
+        spectrum_feed::next_after(seen, &mut frame).await;
+        seen = frame.sequence;
+
+        // Header: centre frequency, sample rate and a flag, so the page can
+        // label its axes without a second request and stays correct when the
+        // user retunes from an SDR client.
+        let mut header = [0u8; 12];
+        header[0..4].copy_from_slice(&frame.center_hz.to_le_bytes());
+        header[4..8].copy_from_slice(&frame.sample_rate_hz.to_le_bytes());
+        header[8..12].copy_from_slice(&(frame.inverted as u32).to_le_bytes());
+
+        let payload_len = header.len() + frame.bins.len();
+        // Binary frame, unmasked (servers never mask), with a 16-bit length.
+        let ws_header = [0x82u8, 126, (payload_len >> 8) as u8, payload_len as u8];
+
+        if socket.write_all(&ws_header).await.is_err()
+            || socket.write_all(&header).await.is_err()
+            || socket.write_all(&frame.bins).await.is_err()
+        {
+            break;
+        }
+    }
+
+    defmt::info!("http: spectrum client disconnected");
+    Ok(())
+}

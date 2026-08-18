@@ -47,8 +47,10 @@ use teensy4_bsp as bsp;
 
 mod debug_server;
 mod diag;
+mod http;
 mod rtl_tcp;
 mod rtlsdr;
+mod spectrum_feed;
 mod serial_bridge;
 mod serial_cmd;
 mod services;
@@ -133,6 +135,7 @@ fn main() -> ! {
         spawner.spawn(services::mdns_responder(stack, seed).unwrap());
         spawner.spawn(usb_host::run(ccm_analog, stack).unwrap());
         spawner.spawn(debug_server::run(stack).unwrap());
+        spawner.spawn(http::run(stack).unwrap());
         spawner.spawn(serial_cmd::run().unwrap());
     })
 }

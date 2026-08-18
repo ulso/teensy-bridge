@@ -1,0 +1,108 @@
+//! Handoff of finished spectrum frames from the sample reader to the browser.
+//!
+//! # Departure from the sibling board
+//!
+//! pico-io-bridge uses a lock-free triple-slot buffer for its audio path,
+//! because there the producer runs in a time-critical USB context that can
+//! preempt the consumer. Here both ends are cooperative async tasks on a
+//! single-threaded executor, so nothing can preempt anything mid-frame and a
+//! plain mutex is both correct and far easier to reason about. The lock-free
+//! machinery would be complexity without a corresponding hazard.
+
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::Mutex;
+use embassy_sync::signal::Signal;
+use microfft::Complex32;
+use spectrum::{Window, FFT_LEN, IQ_BYTES};
+
+/// One frame, plus what the display needs to label its axes.
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub sequence: u32,
+    pub center_hz: u32,
+    pub sample_rate_hz: u32,
+    /// Whether the spectrum was mirrored by the V4's upconverter and has
+    /// already been corrected.
+    pub inverted: bool,
+    pub bins: [u8; FFT_LEN],
+}
+
+impl Frame {
+    const fn new() -> Self {
+        Self {
+            sequence: 0,
+            center_hz: 0,
+            sample_rate_hz: 0,
+            inverted: false,
+            bins: [0; FFT_LEN],
+        }
+    }
+}
+
+static LATEST: Mutex<CriticalSectionRawMutex, Frame> = Mutex::new(Frame::new());
+
+/// Raised whenever a new frame is published, so a browser client can wait
+/// rather than poll.
+static READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Computes a frame from raw I/Q and publishes it.
+///
+/// Costs one 1024-point complex FFT. On a 600 MHz Cortex-M7 with an FPU that
+/// is tens of microseconds, which is why this can run inside the sample loop
+/// without disturbing a 4.8 MB/s stream -- but only because the caller invokes
+/// it a few dozen times a second rather than on every buffer.
+pub async fn publish(iq: &[u8], center_hz: u32, sample_rate_hz: u32, inverted: bool) {
+    if iq.len() < IQ_BYTES {
+        return;
+    }
+
+    // Built once and kept: recomputing 1024 cosines per frame would cost more
+    // than the transform itself.
+    static WINDOW: static_cell::StaticCell<Window> = static_cell::StaticCell::new();
+    static WINDOW_REF: Mutex<CriticalSectionRawMutex, Option<&'static Window>> = Mutex::new(None);
+
+    let window = {
+        let mut slot = WINDOW_REF.lock().await;
+        match *slot {
+            Some(w) => w,
+            None => {
+                let w: &'static Window = WINDOW.init(Window::new());
+                *slot = Some(w);
+                w
+            }
+        }
+    };
+
+    let mut samples = [Complex32::new(0.0, 0.0); FFT_LEN];
+    spectrum::to_complex(iq, window, &mut samples);
+
+    let mut frame = LATEST.lock().await;
+    let next = frame.sequence.wrapping_add(1);
+    spectrum::frame(&mut samples, &mut frame.bins);
+    frame.sequence = next;
+    frame.center_hz = center_hz;
+    frame.sample_rate_hz = sample_rate_hz;
+    frame.inverted = inverted;
+    drop(frame);
+
+    READY.signal(());
+}
+
+/// Copies the most recent frame.
+pub async fn latest(out: &mut Frame) {
+    *out = *LATEST.lock().await;
+}
+
+/// Waits until a frame newer than `seen` exists, then copies it.
+pub async fn next_after(seen: u32, out: &mut Frame) {
+    loop {
+        {
+            let frame = LATEST.lock().await;
+            if frame.sequence != seen {
+                *out = *frame;
+                return;
+            }
+        }
+        READY.wait().await;
+    }
+}

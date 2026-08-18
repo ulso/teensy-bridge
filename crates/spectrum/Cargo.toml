@@ -1,0 +1,10 @@
+[package]
+name = "spectrum"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Fixed-size FFT and dB conversion for on-board spectrum display"
+
+[dependencies]
+microfft = { version = "0.6", default-features = false, features = ["size-1024"] }
+libm = "0.2"

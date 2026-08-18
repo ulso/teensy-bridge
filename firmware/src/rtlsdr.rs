@@ -47,6 +47,11 @@ pub struct SdrState {
     pub tuned: bool,
 }
 
+/// The sample rate currently programmed, for anything that needs to label a
+/// span without holding the tuner.
+pub static CURRENT_RATE: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(SAMPLE_RATE);
+
 pub fn is_rtlsdr(vendor: u16, product: u16) -> bool {
     vendor == VENDOR_ID && PRODUCT_IDS.contains(&product)
 }
@@ -268,6 +273,7 @@ pub async fn set_sample_rate(
     }
 
     defmt::info!("RTL2832U: sample rate {=u32} Hz", actual);
+    CURRENT_RATE.store(actual, core::sync::atomic::Ordering::Relaxed);
     Ok(actual)
 }
 
@@ -376,6 +382,9 @@ pub struct Tuner {
     /// Whether the current frequency reaches the tuner via the upconverter,
     /// which flips the spectrum. Samples need [`rtl::negate_q`] applied.
     inverted: bool,
+    /// The frequency last asked for, which is what a display should label --
+    /// not the LO, which sits an IF above it.
+    frequency_hz: u32,
 }
 
 impl Default for Tuner {
@@ -390,6 +399,7 @@ impl Tuner {
             shadow: r82xx::REG_INIT,
             locked: false,
             inverted: false,
+            frequency_hz: 0,
         }
     }
 
@@ -400,6 +410,11 @@ impl Tuner {
     /// Whether samples need Q negation to undo the upconverter's flip.
     pub fn spectrum_inverted(&self) -> bool {
         self.inverted
+    }
+
+    /// The frequency currently tuned, for labelling a display.
+    pub fn frequency_hz(&self) -> u32 {
+        self.frequency_hz
     }
 
     /// Hands gain control to the tuner's own AGC.
@@ -570,6 +585,7 @@ impl Tuner {
     ) -> Result<bool, Error> {
         let (tuned_hz, inverted) = r82xx::upconverted(rf_hz, true);
         self.inverted = inverted;
+        self.frequency_hz = rf_hz;
         if inverted {
             defmt::info!(
                 "tuner: {=u32} Hz is below the crystal, upconverting to {=u32} Hz (spectrum inverted)",

@@ -93,6 +93,12 @@ fn release_buffers() {
 /// How long to wait for samples before checking the client again.
 const SAMPLE_TIMEOUT: Duration = Duration::from_millis(20);
 
+/// How often to compute a spectrum frame.
+///
+/// The display refreshes at this rate; the sample stream runs at over a
+/// thousand buffers a second and transforming every one would be pure waste.
+const SPECTRUM_PERIOD: Duration = Duration::from_millis(40);
+
 /// Silence from the dongle that means it has stopped rather than gone quiet.
 ///
 /// At any supported rate samples arrive every millisecond or so, and the radio
@@ -162,12 +168,18 @@ pub async fn run(
     defmt::info!("rtl_tcp: listening on port {=u16}", PORT);
 
     while is_attached() {
-        // Raced against removal: accept waits for a client and never returns
-        // by itself, which would hold an unplugged dongle indefinitely.
-        let accepted = select(socket.accept(PORT), wait_detached(&is_attached)).await;
+        // While waiting for a client, keep draining the dongle and feeding the
+        // spectrum display. Two reasons: the browser view should work with no
+        // SDR client at all, and an undrained dongle overflows its FIFO and
+        // stops -- which is the same fault that needed a per-session reset.
+        let accepted = select(
+            socket.accept(PORT),
+            select(idle_pump(stream, tuner, &is_attached), wait_detached(&is_attached)),
+        )
+        .await;
         let accepted = match accepted {
             Either::First(result) => result,
-            Either::Second(()) => {
+            Either::Second(_) => {
                 defmt::info!("rtl_tcp: dongle removed, stopping");
                 release_buffers();
                 return;
@@ -198,6 +210,40 @@ async fn wait_detached(is_attached: &impl Fn() -> bool) {
     while is_attached() {
         Timer::after(Duration::from_millis(100)).await;
     }
+}
+
+/// Keeps the dongle drained and the spectrum updating with no client attached.
+///
+/// Never returns on its own; the caller races it against `accept`.
+async fn idle_pump(
+    stream: &mut StreamPipe<2>,
+    tuner: &Option<Tuner>,
+    is_attached: &impl Fn() -> bool,
+) {
+    let mut buf = [0u8; imxrt_usbh::SLOT_LEN];
+    let mut last = Instant::now();
+
+    while is_attached() {
+        let inverted = tuner.as_ref().is_some_and(|t| t.spectrum_inverted());
+        match rtlsdr::read_samples(stream, &mut buf, SAMPLE_TIMEOUT, inverted).await {
+            Ok(n) if n >= spectrum::IQ_BYTES => {
+                if last.elapsed() >= SPECTRUM_PERIOD {
+                    publish_frame(&buf[..n], tuner, inverted).await;
+                    last = Instant::now();
+                }
+            }
+            Ok(_) => {}
+            Err(_) => Timer::after(Duration::from_millis(50)).await,
+        }
+    }
+    core::future::pending::<()>().await
+}
+
+/// Hands one buffer to the spectrum display.
+async fn publish_frame(iq: &[u8], tuner: &Option<Tuner>, inverted: bool) {
+    let center = tuner.as_ref().map(|t| t.frequency_hz()).unwrap_or(0);
+    let rate = rtlsdr::CURRENT_RATE.load(core::sync::atomic::Ordering::Relaxed);
+    crate::spectrum_feed::publish(iq, center, rate, inverted).await;
 }
 
 async fn serve(
@@ -239,6 +285,7 @@ async fn serve(
     let mut sent_at_report = 0u64;
     let overruns_at_start = stream.overruns();
     let mut quiet_since = Instant::now();
+    let mut last_spectrum = Instant::now();
     let mut stalls = 0u32;
     // Buffers discarded because the client could not take them in time.
     let mut dropped_buffers = 0u32;
@@ -303,6 +350,11 @@ async fn serve(
             }
             Ok(n) => {
                 quiet_since = Instant::now();
+
+                if last_spectrum.elapsed() >= SPECTRUM_PERIOD && n >= spectrum::IQ_BYTES {
+                    publish_frame(&samples[..n], tuner, inverted).await;
+                    last_spectrum = Instant::now();
+                }
 
                 // Never block the reader on the network. `write_all` waits for
                 // room, and while it waits nothing drains the ring, so the

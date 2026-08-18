@@ -128,6 +128,20 @@ pub async fn mdns_responder(stack: Stack<'static>, seed: u64) -> ! {
         txt_kvs: &[("device", "rtl-sdr-v4")],
     };
 
+    // The browser console, matching the sibling pico-io boards. Always
+    // advertised: unlike the device-dependent services it has nothing behind
+    // it that can be unplugged.
+    let http = Service {
+        name: HOSTNAME,
+        priority: 0,
+        weight: 0,
+        service: "_http",
+        protocol: "_tcp",
+        port: crate::http::PORT,
+        service_subtypes: &[],
+        txt_kvs: &[("path", "/")],
+    };
+
     // Advertised only while a CDC-ACM device is actually attached, so the
     // service list never contains an endpoint that cannot be connected to.
     let usbserial = Service {
@@ -166,6 +180,7 @@ pub async fn mdns_responder(stack: Stack<'static>, seed: u64) -> ! {
 
                 let answers = BridgeAnswers {
                     rtl_tcp: ServiceAnswers::new(&host, &rtl_tcp),
+                    http: ServiceAnswers::new(&host, &http),
                     usbserial: ServiceAnswers::new(&host, &usbserial),
                 };
                 if let Err(e) = mdns.run(HostAnswersMdnsHandler::new(&answers)).await {
@@ -192,6 +207,7 @@ pub async fn mdns_responder(stack: Stack<'static>, seed: u64) -> ! {
 /// for two services repeats it. Responders tolerate that.
 struct BridgeAnswers<'a> {
     rtl_tcp: ServiceAnswers<'a>,
+    http: ServiceAnswers<'a>,
     usbserial: ServiceAnswers<'a>,
 }
 
@@ -202,6 +218,7 @@ impl edge_mdns::HostAnswers for BridgeAnswers<'_> {
         E: From<edge_mdns::MdnsError>,
     {
         self.rtl_tcp.visit(&mut f)?;
+        self.http.visit(&mut f)?;
         if crate::usb_host::serial_available() {
             self.usbserial.visit(&mut f)?;
         }

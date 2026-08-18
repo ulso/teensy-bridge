@@ -462,3 +462,51 @@ pass.
 occurs, so a session that never drops never records one. Peak queue occupancy
 is the metric that carries the information in the healthy case, and the two
 together distinguish "comfortable" from "just barely coping".
+
+## Browser-based spectrum analyser (done)
+
+`http://teensy-bridge.local/` serves a live spectrum trace and waterfall,
+advertised as `_http._tcp` alongside the existing services. Verified in a
+browser: an FM station at 99.3 MHz visible in both displays at 24-29 fps, all
+computed on the Teensy.
+
+Design inherited from pico-io-bridge: plain HTTP/1.1 with `Connection: close`,
+pages compiled in with `include_str!`, an `/api/status` capabilities document,
+and a WebSocket for live data.
+
+### Two deliberate departures from the sibling board
+
+**The FFT runs on the board, not in the browser.** pico-io-bridge sends raw PCM
+over its `/audio` WebSocket and lets JavaScript transform it -- entirely
+reasonable at 48 kHz mono, which is 96 kB/s. An RTL-SDR at 2.4 Msps produces
+4.8 MB/s, which no browser will receive over this link. A 1024-point complex
+FFT on the Cortex-M7 turns that into ~1 kB per frame, so the wire carries about
+30 kB/s instead of 4.8 MB/s.
+
+**A mutex, not a lock-free triple slot.** The sibling board's audio handoff is
+lock-free because its producer runs in a time-critical USB context that can
+preempt the consumer. Here both ends are cooperative async tasks on a
+single-threaded executor, so nothing can preempt anything mid-frame and the
+lock-free machinery would be complexity without a matching hazard.
+
+### A side benefit
+
+The idle pump that feeds the display when no `rtl_tcp` client is connected also
+keeps the dongle drained. Previously nothing read the stream between sessions,
+so the chip overflowed its FIFO and stopped -- the fault that needed a
+per-session buffer reset. The display and the fix are the same code.
+
+### Signal-processing notes
+
+- Hann window before the transform. Without it a tone falling between bins
+  smears across the whole span and buries the noise floor.
+- The output halves are swapped so DC sits in the middle. Drawn without that,
+  the display appears split with the tuned frequency at both edges.
+- Samples are centred on 127.5, not 128. Offset binary has no exact zero, so a
+  constant input legitimately shows a small DC spike -- the one every SDR
+  display has. Centring on 128 instead would leave a permanent spike no input
+  could cancel, which a test pins down.
+
+Not done: averaging. Each frame is a single transform, so the noise floor is
+visibly grainy. A few frames of exponential averaging would settle it at the
+cost of some responsiveness.

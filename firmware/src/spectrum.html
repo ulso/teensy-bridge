@@ -1,0 +1,166 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>teensy-bridge spectrum</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; background:#0b0d10; color:#c9d1d9;
+         font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif; }
+  header { display:flex; align-items:baseline; gap:1rem; flex-wrap:wrap;
+           padding:.6rem .9rem; border-bottom:1px solid #21262d; }
+  h1 { font-size:15px; font-weight:600; margin:0; }
+  .tag { font-variant-numeric:tabular-nums; color:#8b949e; }
+  .tag b { color:#e6edf3; font-weight:600; }
+  #dot { display:inline-block; width:8px; height:8px; border-radius:50%;
+         background:#f85149; margin-right:.4rem; vertical-align:middle; }
+  #dot.on { background:#3fb950; }
+  main { padding:.6rem .9rem; }
+  canvas { width:100%; display:block; background:#000; border:1px solid #21262d; }
+  #trace { height:190px; }
+  #fall { height:340px; margin-top:6px; }
+  footer { padding:.4rem .9rem .9rem; color:#8b949e; font-size:12px; }
+</style>
+
+<header>
+  <h1><span id="dot"></span>teensy-bridge</h1>
+  <span class="tag">centre <b id="centre">—</b></span>
+  <span class="tag">span <b id="span">—</b></span>
+  <span class="tag">peak <b id="peak">—</b></span>
+  <span class="tag"><b id="fps">0</b> fps</span>
+</header>
+
+<main>
+  <canvas id="trace"></canvas>
+  <canvas id="fall"></canvas>
+</main>
+
+<footer id="note">connecting…</footer>
+
+<script>
+const DB_FLOOR = -100, DB_CEIL = 0;
+const trace = document.getElementById('trace'), tctx = trace.getContext('2d');
+const fall  = document.getElementById('fall'),  fctx = fall.getContext('2d');
+const el = id => document.getElementById(id);
+
+// A colour ramp for the waterfall: dark blue through cyan and yellow to red.
+// Precomputed because doing this per pixel per frame is the one thing that
+// would actually cost noticeable time in the browser.
+const RAMP = (() => {
+  const r = new Uint8ClampedArray(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255;
+    let cr, cg, cb;
+    if (t < 0.25)      { cr = 0;                cg = 0;                  cb = 40 + t * 4 * 160; }
+    else if (t < 0.5)  { cr = 0;                cg = (t - 0.25) * 4 * 220; cb = 200; }
+    else if (t < 0.75) { cr = (t - 0.5) * 4 * 255; cg = 220;              cb = 200 - (t - 0.5) * 4 * 200; }
+    else               { cr = 255;              cg = 220 - (t - 0.75) * 4 * 200; cb = 0; }
+    r[i*3] = cr; r[i*3+1] = cg; r[i*3+2] = cb;
+  }
+  return r;
+})();
+
+function fit(c) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.round(c.clientWidth * dpr), h = Math.round(c.clientHeight * dpr);
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; return true; }
+  return false;
+}
+
+function hz(v) {
+  if (!v) return '—';
+  if (v >= 1e6) return (v / 1e6).toFixed(3) + ' MHz';
+  if (v >= 1e3) return (v / 1e3).toFixed(1) + ' kHz';
+  return v + ' Hz';
+}
+
+let frames = 0;
+setInterval(() => { el('fps').textContent = frames; frames = 0; }, 1000);
+
+function drawTrace(bins) {
+  fit(trace);
+  const w = trace.width, h = trace.height, n = bins.length;
+  tctx.fillStyle = '#000'; tctx.fillRect(0, 0, w, h);
+
+  // Horizontal grid every 20 dB.
+  tctx.strokeStyle = '#1b2129'; tctx.lineWidth = 1;
+  for (let db = DB_CEIL; db >= DB_FLOOR; db -= 20) {
+    const y = (DB_CEIL - db) / (DB_CEIL - DB_FLOOR) * h;
+    tctx.beginPath(); tctx.moveTo(0, y); tctx.lineTo(w, y); tctx.stroke();
+  }
+  // Centre marker.
+  tctx.strokeStyle = '#30363d';
+  tctx.beginPath(); tctx.moveTo(w/2, 0); tctx.lineTo(w/2, h); tctx.stroke();
+
+  tctx.beginPath();
+  tctx.strokeStyle = '#3fb950'; tctx.lineWidth = Math.max(1, (window.devicePixelRatio||1));
+  for (let i = 0; i < n; i++) {
+    const x = i / (n - 1) * w;
+    const y = h - (bins[i] / 255) * h;
+    i ? tctx.lineTo(x, y) : tctx.moveTo(x, y);
+  }
+  tctx.stroke();
+}
+
+let fallImage = null;
+function drawFall(bins) {
+  fit(fall);
+  const w = fall.width, h = fall.height, n = bins.length;
+
+  // Scroll down by one row, then draw the newest row at the top.
+  fctx.drawImage(fall, 0, 1);
+  if (!fallImage || fallImage.width !== w) fallImage = fctx.createImageData(w, 1);
+  const d = fallImage.data;
+  for (let x = 0; x < w; x++) {
+    const v = bins[Math.min(n - 1, Math.floor(x / w * n))];
+    d[x*4]   = RAMP[v*3];
+    d[x*4+1] = RAMP[v*3+1];
+    d[x*4+2] = RAMP[v*3+2];
+    d[x*4+3] = 255;
+  }
+  fctx.putImageData(fallImage, 0, 0);
+}
+
+function connect() {
+  const ws = new WebSocket(`ws://${location.host}/spectrum`);
+  ws.binaryType = 'arraybuffer';
+
+  ws.onopen = () => {
+    el('dot').classList.add('on');
+    el('note').textContent = 'streaming';
+  };
+
+  ws.onmessage = ev => {
+    const view = new DataView(ev.data);
+    const centre = view.getUint32(0, true);
+    const rate   = view.getUint32(4, true);
+    const inverted = view.getUint32(8, true) !== 0;
+    const bins = new Uint8Array(ev.data, 12);
+
+    drawTrace(bins);
+    drawFall(bins);
+    frames++;
+
+    el('centre').textContent = hz(centre);
+    el('span').textContent = hz(rate);
+
+    // Peak bin, converted back to dB and to an absolute frequency.
+    let best = 0;
+    for (let i = 1; i < bins.length; i++) if (bins[i] > bins[best]) best = i;
+    const db = DB_FLOOR + (bins[best] / 255) * (DB_CEIL - DB_FLOOR);
+    const offset = (best - bins.length / 2) * rate / bins.length;
+    el('peak').textContent = `${hz(centre + offset)} @ ${db.toFixed(0)} dB`;
+    el('note').textContent = inverted
+      ? 'streaming — HF via upconverter, spectrum corrected'
+      : 'streaming';
+  };
+
+  const retry = () => {
+    el('dot').classList.remove('on');
+    el('note').textContent = 'disconnected — retrying';
+    setTimeout(connect, 1000);
+  };
+  ws.onclose = retry;
+  ws.onerror = () => ws.close();
+}
+connect();
+</script>
