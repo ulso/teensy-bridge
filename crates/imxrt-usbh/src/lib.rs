@@ -119,6 +119,18 @@ pub enum PortState {
 ///
 /// On a Teensy 4.1 this is `N = 2`: USB1 is the device-side micro-USB socket,
 /// USB2 is the five-pin host header.
+/// Whether a device is physically present on controller `N`'s port.
+///
+/// Reads the port status register directly, so it reflects the cable rather
+/// than anything cached at enumeration time. Free-standing because presence is
+/// a property of the port, not of an owned `HostController` -- callers that
+/// need it, like the bridge tasks, do not hold one.
+pub fn port_connected<const N: u8>() -> bool {
+    // SAFETY: a single-word read of one status register.
+    let usb = unsafe { &*regs::usb(N) };
+    usb.PORTSC1.read() & regs::portsc::CCS != 0
+}
+
 pub struct HostController<const N: u8> {
     _private: (),
 }

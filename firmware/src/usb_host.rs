@@ -100,13 +100,12 @@ pub fn serial_available() -> bool {
 
 /// Whether the downstream device is still physically present.
 ///
-/// Read straight from the port status rather than from cached state, so the
-/// bridge notices an unplug immediately.
+/// This reads the port status register. It used to read `STATUS`, whose
+/// comment claimed the same thing -- but `STATUS` is set at enumeration and
+/// never cleared on unplug, so it reported "attached" forever and the bridge
+/// served a device that was no longer there.
 fn host_still_attached() -> bool {
-    matches!(
-        STATUS.load(Ordering::Relaxed),
-        status::LOW_SPEED | status::FULL_SPEED | status::HIGH_SPEED
-    )
+    imxrt_usbh::port_connected::<2>()
 }
 
 /// Renders the attached device for the debug endpoint.

@@ -58,7 +58,23 @@ pub async fn run(
     defmt::info!("serial bridge: listening on port {=u16}", SERIAL_PORT);
 
     while is_attached() {
-        match socket.accept(SERIAL_PORT).await {
+        // Raced against the device going away. `accept` waits for a TCP client
+        // and does not return on its own, so without this the bridge sits here
+        // holding a device that has already been unplugged -- which is exactly
+        // what happened when the dongle was swapped with no client connected.
+        //
+        // Dropping a pending `accept` is safe: it carries no data, and the
+        // socket is simply left listening.
+        let accepted = select(socket.accept(SERIAL_PORT), wait_detached(&is_attached)).await;
+        let accepted = match accepted {
+            Either::First(result) => result,
+            Either::Second(()) => {
+                defmt::info!("serial bridge: device removed, stopping");
+                return;
+            }
+        };
+
+        match accepted {
             Ok(()) => {
                 defmt::info!("serial bridge: client connected");
                 pump(&mut socket, bulk, stream, &is_attached).await;
@@ -86,6 +102,17 @@ pub async fn run(
                 Timer::after(Duration::from_millis(500)).await;
             }
         }
+    }
+}
+
+/// Resolves once the downstream device is gone.
+///
+/// Polled rather than event-driven: the host controller reports port changes
+/// by interrupt, but routing that through to here would couple the bridge to
+/// the controller for a check that costs one register read every 100 ms.
+async fn wait_detached(is_attached: &impl Fn() -> bool) {
+    while is_attached() {
+        Timer::after(Duration::from_millis(100)).await;
     }
 }
 
