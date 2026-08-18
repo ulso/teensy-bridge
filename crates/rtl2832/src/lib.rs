@@ -13,6 +13,8 @@
 
 #![no_std]
 
+pub mod r82xx;
+
 /// Register blocks, selected by the high byte of `wIndex`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]

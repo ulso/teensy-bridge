@@ -21,6 +21,22 @@ pub const PRODUCT_IDS: [u16; 2] = [0x2832, 0x2838];
 /// is stated against: two bytes per sample, I and Q, so ~4 MB/s.
 pub const SAMPLE_RATE: u32 = 2_048_000;
 
+/// Frequencies exercised at bring-up, one per band the tracking filter
+/// selects, plus an HF one that only works via the V4's upconverter.
+///
+/// PLL lock is an objective answer from the hardware, so this is a real test
+/// of the divider arithmetic rather than a plausibility check.
+const TUNE_CHECKS: &[u32] = &[
+    7_100_000,     // 40 m, below the crystal -- upconverted
+    100_000_000,   // broadcast FM
+    433_920_000,   // ISM
+    868_000_000,   // ISM
+    1_090_000_000, // ADS-B
+];
+
+/// Where to leave the tuner after bring-up.
+pub const DEFAULT_FREQ: u32 = 100_000_000;
+
 pub fn is_rtlsdr(vendor: u16, product: u16) -> bool {
     vendor == VENDOR_ID && PRODUCT_IDS.contains(&product)
 }
@@ -156,6 +172,7 @@ pub async fn start(
 
     // Probe before the rate is set: the probe uses the I2C repeater, which
     // shares the demodulator register the rate path also touches.
+    let mut tuner = None;
     if detect_tuner(pipe, ep).await.is_some() {
         // An R82xx delivers a real signal at a low IF, not complex baseband,
         // so the demodulator has to be reconfigured away from what
@@ -167,9 +184,22 @@ pub async fn start(
             "tuner: demodulator set for low IF at {=u32} Hz with spectrum inversion",
             rtl::R82XX_IF_HZ
         );
+
+        let mut t = Tuner::new();
+        t.init(pipe, ep).await?;
+        tuner = Some(t);
     }
 
     let actual = set_sample_rate(pipe, ep, SAMPLE_RATE).await?;
+
+    // Tune before streaming, so the first samples are already on frequency.
+    if let Some(t) = tuner.as_mut() {
+        for rf in TUNE_CHECKS {
+            let _ = t.set_frequency(pipe, ep, *rf).await?;
+        }
+        // Leave it somewhere useful.
+        t.set_frequency(pipe, ep, DEFAULT_FREQ).await?;
+    }
 
     stream.start(device, rtl::SAMPLE_ENDPOINT & 0x0f, max_packet_size);
     defmt::info!("RTL2832U: streaming from endpoint 0x81");
@@ -271,5 +301,244 @@ pub async fn benchmark(stream: &mut StreamPipe<2>, window: Duration, rate: u32) 
             rate,
             target_kb_s - kb_per_s
         );
+    }
+}
+
+// ── R828D tuner ─────────────────────────────────────────────────────────────
+
+use rtl2832::r82xx;
+
+/// Drives the R828D behind the demodulator's I2C repeater.
+///
+/// Writeable registers are shadowed. The tuner's read path starts at register 0
+/// and returns bit-reversed bytes, which makes read-modify-write through the
+/// device impractical, so the authoritative copy is held here.
+pub struct Tuner {
+    shadow: [u8; r82xx::NUM_REGS],
+    /// Whether the last tuning attempt achieved PLL lock.
+    locked: bool,
+}
+
+impl Default for Tuner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Tuner {
+    pub fn new() -> Self {
+        Self {
+            shadow: r82xx::REG_INIT,
+            locked: false,
+        }
+    }
+
+    pub fn locked(&self) -> bool {
+        self.locked
+    }
+
+    fn index(reg: u8) -> usize {
+        (reg - r82xx::SHADOW_START) as usize
+    }
+
+    /// Writes one register, updating the shadow.
+    ///
+    /// The caller holds the repeater open: toggling it per register would add
+    /// two control transfers to each of the thirty-odd writes a retune makes.
+    async fn write_reg(
+        &mut self,
+        pipe: &mut ControlPipe<2>,
+        ep: Endpoint,
+        reg: u8,
+        value: u8,
+    ) -> Result<(), Error> {
+        self.shadow[Self::index(reg)] = value;
+        let mut data = [reg, value];
+        control(pipe, ep, rtl::i2c_write(r82xx::R828D_ADDR, 2), &mut data).await?;
+        Ok(())
+    }
+
+    /// Writes only the bits in `mask`, leaving the rest of the register alone.
+    async fn write_mask(
+        &mut self,
+        pipe: &mut ControlPipe<2>,
+        ep: Endpoint,
+        reg: u8,
+        value: u8,
+        mask: u8,
+    ) -> Result<(), Error> {
+        let merged = (self.shadow[Self::index(reg)] & !mask) | (value & mask);
+        self.write_reg(pipe, ep, reg, merged).await
+    }
+
+    /// Reads the first `count` registers, un-reversing them.
+    ///
+    /// These are register *contents*, so the bit order is undone here --
+    /// unlike the identity probe, which compares the raw wire byte.
+    async fn read_regs(
+        &self,
+        pipe: &mut ControlPipe<2>,
+        ep: Endpoint,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        control(
+            pipe,
+            ep,
+            rtl::i2c_read(r82xx::R828D_ADDR, count as u16),
+            &mut out[..count],
+        )
+        .await?;
+        for byte in &mut out[..count] {
+            *byte = rtl::bitrev(*byte);
+        }
+        Ok(())
+    }
+
+    /// Loads the initial register set.
+    ///
+    /// Written as one transfer starting at 0x05, as the part expects.
+    pub async fn init(
+        &mut self,
+        pipe: &mut ControlPipe<2>,
+        ep: Endpoint,
+    ) -> Result<(), Error> {
+        apply(pipe, ep, r82xx::repeater(true)).await?;
+
+        self.shadow = r82xx::REG_INIT;
+
+        // Chunked: the repeater carries at most MAX_I2C_MSG_LEN bytes
+        // including the address byte, and rejects anything longer outright
+        // rather than splitting it.
+        const CHUNK: usize = r82xx::MAX_I2C_MSG_LEN - 1;
+        let mut result = Ok(0);
+        let mut pos = 0;
+        while pos < r82xx::NUM_REGS {
+            let len = CHUNK.min(r82xx::NUM_REGS - pos);
+            let mut data = [0u8; r82xx::MAX_I2C_MSG_LEN];
+            data[0] = r82xx::SHADOW_START + pos as u8;
+            data[1..=len].copy_from_slice(&r82xx::REG_INIT[pos..pos + len]);
+            result = control(
+                pipe,
+                ep,
+                rtl::i2c_write(r82xx::R828D_ADDR, (len + 1) as u16),
+                &mut data[..=len],
+            )
+            .await;
+            if result.is_err() {
+                break;
+            }
+            pos += len;
+        }
+
+        apply(pipe, ep, r82xx::repeater(false)).await?;
+        result?;
+        defmt::info!("tuner: loaded {=usize} initial registers", r82xx::NUM_REGS);
+        Ok(())
+    }
+
+    /// Tunes to `rf_hz`, returning whether the PLL locked.
+    ///
+    /// A `false` here is a real failure: the tuner is not on frequency and the
+    /// samples will be of whatever the VCO happened to settle at.
+    pub async fn set_frequency(
+        &mut self,
+        pipe: &mut ControlPipe<2>,
+        ep: Endpoint,
+        rf_hz: u32,
+    ) -> Result<bool, Error> {
+        let (tuned_hz, inverted) = r82xx::upconverted(rf_hz, true);
+        if inverted {
+            defmt::info!(
+                "tuner: {=u32} Hz is below the crystal, upconverting to {=u32} Hz (spectrum inverted)",
+                rf_hz,
+                tuned_hz
+            );
+        }
+        // The tuner is asked for the RF frequency plus the IF it presents.
+        let lo_hz = tuned_hz.saturating_add(rtl::R82XX_IF_HZ);
+
+        apply(pipe, ep, r82xx::repeater(true)).await?;
+        let result = self.tune_inner(pipe, ep, lo_hz).await;
+        apply(pipe, ep, r82xx::repeater(false)).await?;
+        result
+    }
+
+    async fn tune_inner(
+        &mut self,
+        pipe: &mut ControlPipe<2>,
+        ep: Endpoint,
+        lo_hz: u32,
+    ) -> Result<bool, Error> {
+        // RF mux and tracking filter for this band.
+        let band = r82xx::band_for(lo_hz);
+        self.write_mask(pipe, ep, 0x17, band.open_d, 0x08).await?;
+        self.write_mask(pipe, ep, 0x1a, band.rf_mux_ploy, 0xc3).await?;
+        self.write_mask(pipe, ep, 0x1b, band.tf_c, 0xff).await?;
+        self.write_mask(pipe, ep, 0x10, band.xtal_cap, 0x0b).await?;
+        self.write_mask(pipe, ep, 0x08, 0x00, 0x3f).await?;
+        self.write_mask(pipe, ep, 0x09, 0x00, 0x3f).await?;
+
+        // PLL preamble: no reference divide-by-two, coarse auto-tune, and a
+        // starting VCO current.
+        self.write_mask(pipe, ep, 0x10, 0x00, 0x10).await?;
+        self.write_mask(pipe, ep, 0x1a, 0x00, 0x0c).await?;
+        self.write_mask(pipe, ep, 0x12, 0x80, 0xe0).await?;
+
+        // How the VCO is actually running feeds back into the divider code.
+        let mut regs = [0u8; 8];
+        self.read_regs(pipe, ep, 5, &mut regs).await?;
+        let vco_fine_tune = (regs[4] & 0x30) >> 4;
+
+        let plan = match r82xx::plan_pll(
+            r82xx::V4_XTAL_HZ,
+            lo_hz,
+            vco_fine_tune,
+            r82xx::VCO_POWER_REF_R828D,
+        ) {
+            Some(plan) => plan,
+            None => {
+                defmt::warn!("tuner: {=u32} Hz cannot be synthesised", lo_hz);
+                self.locked = false;
+                return Ok(false);
+            }
+        };
+
+        self.write_mask(pipe, ep, 0x10, plan.div_num << 5, 0xe0).await?;
+        self.write_mask(pipe, ep, 0x14, plan.reg14, 0xff).await?;
+        // The modulator is switched off for an exact divide, where it would
+        // only add noise.
+        let sdm_bit = if plan.sdm_disabled() { 0x08 } else { 0x00 };
+        self.write_mask(pipe, ep, 0x12, sdm_bit, 0x08).await?;
+        self.write_mask(pipe, ep, 0x16, (plan.sdm >> 8) as u8, 0xff).await?;
+        self.write_mask(pipe, ep, 0x15, (plan.sdm & 0xff) as u8, 0xff).await?;
+
+        // Lock lives in register 0x02, which means reading three bytes from
+        // zero. One retry at a higher VCO current, as the reference does.
+        let mut locked = false;
+        for attempt in 0..2 {
+            self.read_regs(pipe, ep, 3, &mut regs).await?;
+            if regs[2] & r82xx::PLL_LOCK_BIT != 0 {
+                locked = true;
+                break;
+            }
+            if attempt == 0 {
+                self.write_mask(pipe, ep, 0x12, 0x60, 0xe0).await?;
+            }
+        }
+
+        // Fine auto-tune either way.
+        self.write_mask(pipe, ep, 0x1a, 0x08, 0x08).await?;
+
+        self.locked = locked;
+        defmt::info!(
+            "tuner: LO {=u32} Hz | mix_div={=u8} nint={=u8} sdm={=u16} | PLL {}",
+            lo_hz,
+            plan.mix_div,
+            plan.nint,
+            plan.sdm,
+            if locked { "LOCKED" } else { "NOT LOCKED" }
+        );
+        Ok(locked)
     }
 }

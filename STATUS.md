@@ -186,3 +186,51 @@ it.
    below 28.8 MHz the V4 upconverts by the crystal frequency with an inverted
    spectrum (negate Q).
 3. Then the `rtl_tcp` server on port 1234, which is already advertised.
+
+## R828D tuner (done -- PLL locks across the range)
+
+`crates/rtl2832/src/r82xx.rs` holds the register tables and PLL arithmetic with
+host tests; `firmware/src/rtlsdr.rs` drives them.
+
+Verified on hardware, PLL lock reported by the tuner itself:
+
+| Wanted | LO | mix_div | nint | sdm | PLL |
+|---|---|---|---|---|---|
+| 7.1 MHz (upconverted to 35.9) | 39.47 MHz | 64 | 43 | 56070 | LOCKED |
+| 100 MHz | 103.57 MHz | 32 | 57 | 35317 | LOCKED |
+| 433.92 MHz | 437.49 MHz | 8 | 60 | 49971 | LOCKED |
+| 868 MHz | 871.57 MHz | 4 | 60 | 34452 | LOCKED |
+| 1090 MHz | 1093.57 MHz | 2 | 37 | 63647 | LOCKED |
+
+The register values the hardware locked on match the host test vectors exactly.
+Lock is the tuner's own answer, so this tests the divider arithmetic rather
+than checking it looks reasonable.
+
+### Provenance and licensing
+
+Written against `rs-rtl` (MIT, Copyright 2025 Xavier Olive), a pure-Rust
+RTL-SDR driver whose own comments state it matches librtlsdr's algorithms.
+librtlsdr itself is GPL-2.0. The workspace stays `MIT OR Apache-2.0`, matching
+rs-rtl's terms, and both are credited in the module. Most of the content is
+dictated by the silicon, which is why independent implementations converge --
+but the provenance is one hop from GPL, not clean-room, and that is recorded
+here rather than glossed over.
+
+### Three things the reference corrected
+
+- **Crystal.** The Blog V4's R828D runs from the RTL2832U's 28.8 MHz crystal,
+  not the 16 MHz librtlsdr assigns to every R828D. Using 16 would have put
+  every frequency out by a factor of 1.8 while still locking.
+- **`0xb1 = 0x1a` / `0x08 = 0x4d` are not V4 quirks.** They apply to any R820T
+  or R828D and mean "disable zero-IF" and "in-phase ADC only". My earlier note
+  had the values right and the reason wrong.
+- **I2C messages cap at 8 bytes**, address byte included. The initial register
+  load has to be chunked; the repeater rejects a longer transfer outright
+  rather than splitting it.
+
+### Still to do
+
+- Gain control (currently whatever the init array leaves).
+- Q negation for the upconverted HF path -- the V4 inverts the spectrum below
+  28.8 MHz and nothing undoes it yet.
+- `rtl_tcp` on port 1234, which is still advertised with nothing listening.
