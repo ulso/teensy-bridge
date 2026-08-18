@@ -95,12 +95,14 @@ pub async fn publish(iq: &[u8], center_hz: u32, sample_rate_hz: u32, inverted: b
         }
     };
 
+    let started = crate::cycles::now();
     let mut samples = [Complex32::new(0.0, 0.0); FFT_LEN];
     spectrum::to_complex(iq, window, &mut samples);
 
     let mut frame = LATEST.lock().await;
     let next = frame.sequence.wrapping_add(1);
     spectrum::frame(&mut samples, &mut frame.bins);
+    crate::cycles::FFT.record(started);
     frame.sequence = next;
     frame.center_hz = center_hz;
     frame.sample_rate_hz = sample_rate_hz;

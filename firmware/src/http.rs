@@ -417,6 +417,17 @@ fn handle_command(payload: &[u8]) {
         return;
     };
     let text = text.trim();
+    if let Some(value) = text.strip_prefix('r') {
+        // Frame period in milliseconds, for headroom measurement.
+        if let Ok(ms) = value.trim().parse::<u32>() {
+            if (1..=1000).contains(&ms) {
+                crate::rtl_tcp::SPECTRUM_PERIOD_MS
+                    .store(ms, core::sync::atomic::Ordering::Relaxed);
+                defmt::info!("web: spectrum period set to {=u32} ms", ms);
+            }
+        }
+        return;
+    }
     if let Some(value) = text.strip_prefix('f') {
         if let Ok(hz) = value.trim().parse::<u32>() {
             // Range-checked here so a stray click cannot ask the tuner for

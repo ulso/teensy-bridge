@@ -99,6 +99,20 @@ const SAMPLE_TIMEOUT: Duration = Duration::from_millis(20);
 /// thousand buffers a second and transforming every one would be pure waste.
 const SPECTRUM_PERIOD: Duration = Duration::from_millis(40);
 
+/// Overrides the spectrum period, for measuring headroom.
+///
+/// Raising the frame rate is the cleanest load we can add on demand: each
+/// frame is a known, fixed amount of arithmetic. Pushing it until buffers
+/// start dropping shows how far the normal operating point is from the limit.
+pub static SPECTRUM_PERIOD_MS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(40);
+
+fn spectrum_period() -> Duration {
+    Duration::from_millis(
+        SPECTRUM_PERIOD_MS.load(core::sync::atomic::Ordering::Relaxed) as u64,
+    )
+}
+
 /// Silence from the dongle that means it has stopped rather than gone quiet.
 ///
 /// At any supported rate samples arrive every millisecond or so, and the radio
@@ -234,7 +248,7 @@ async fn idle_pump(
         let inverted = tuner.as_ref().is_some_and(|t| t.spectrum_inverted());
         match rtlsdr::read_samples(stream, &mut buf, SAMPLE_TIMEOUT, inverted).await {
             Ok(n) if n >= spectrum::IQ_BYTES => {
-                if last.elapsed() >= SPECTRUM_PERIOD {
+                if last.elapsed() >= spectrum_period() {
                     publish_frame(&buf[..n], tuner, inverted).await;
                     last = Instant::now();
                 }
@@ -380,7 +394,7 @@ async fn serve(
             Ok(n) => {
                 quiet_since = Instant::now();
 
-                if last_spectrum.elapsed() >= SPECTRUM_PERIOD && n >= spectrum::IQ_BYTES {
+                if last_spectrum.elapsed() >= spectrum_period() && n >= spectrum::IQ_BYTES {
                     publish_frame(&samples[..n], tuner, inverted).await;
                     last_spectrum = Instant::now();
                 }

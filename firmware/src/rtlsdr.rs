@@ -304,9 +304,13 @@ pub async fn read_samples(
     inverted: bool,
 ) -> Result<usize, Error> {
     let n = stream.read(buf, timeout).await?;
+    // Timed after the await, so this measures the copy and correction work
+    // rather than time spent waiting for the radio.
+    let started = crate::cycles::now();
     if inverted && n > 0 {
         rtl::negate_q(&mut buf[..n]);
     }
+    crate::cycles::SAMPLE_PATH.record(started);
     Ok(n)
 }
 

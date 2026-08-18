@@ -45,6 +45,7 @@ use embassy_time::{Duration, Instant, Timer};
 use static_cell::StaticCell;
 use teensy4_bsp as bsp;
 
+mod cycles;
 mod debug_server;
 mod diag;
 mod http;
@@ -76,6 +77,7 @@ const LOG_BAUD: u32 = 1_000_000;
 /// The Teensy 4.x has no reset pin, so this is done in software via SCB_AIRCR.
 const AUTO_RESET_ON_LINK_FAILURE: bool = true;
 
+
 /// How long to wait for the link before rebooting.
 const LINK_DEADLINE: Duration = Duration::from_secs(12);
 
@@ -99,6 +101,7 @@ fn main() -> ! {
 
     // GPT2 becomes the embassy-time monotonic clock. Everything after this
     // point may use `embassy_time`.
+    cycles::init();
     embassy_time_imxrt::init(board.gpt2);
     diag::stage(2);
 
@@ -261,11 +264,22 @@ async fn clock_check(_spawner: Spawner) {
 
         let expected_ms = (PERIOD * tick).as_millis();
         let elapsed_ms = start.elapsed().as_millis();
+
+        let window_ms = PERIOD.as_millis();
+        let (fft_cycles, fft_calls) = cycles::FFT.take();
+        let (path_cycles, path_calls) = cycles::SAMPLE_PATH.take();
+
         defmt::info!(
-            "alive {=u64}s | monotonic {=u64}ms | drift {=i64}ms",
+            "alive {=u64}s | drift {=i64}ms | cpu: fft {=u64}/1000 ({=u32} frames, {=u64}us each), samples {=u64}/1000 ({=u32} buffers), total {=u64}/1000",
             expected_ms / 1000,
-            elapsed_ms,
             elapsed_ms as i64 - expected_ms as i64,
+            cycles::permille(fft_cycles, window_ms),
+            fft_calls,
+            if fft_calls > 0 { cycles::micros(fft_cycles / fft_calls as u64) } else { 0 },
+            cycles::permille(path_cycles, window_ms),
+            path_calls,
+            cycles::permille(fft_cycles + path_cycles, window_ms),
         );
+
     }
 }

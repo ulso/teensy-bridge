@@ -37,6 +37,7 @@ defmt.workspace = true
 defmt-serial.workspace = true
 static_cell.workspace = true
 heapless.workspace = true
+portable-atomic = { version = "1", features = ["critical-section"] }
 embedded-io-async.workspace = true
 
 [features]

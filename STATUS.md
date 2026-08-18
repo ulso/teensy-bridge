@@ -540,3 +540,41 @@ answered, or browsers eventually decide the connection is dead.
 Commands are a minimal text format (`f103300000`) rather than JSON: the only
 thing a browser needs to send is a frequency, and a JSON parser would be more
 code than the feature.
+
+## How much processor is left
+
+Measured with the Cortex-M7 cycle counter, under full load -- `rtl_tcp`
+streaming 2.4 Msps while the spectrum display runs.
+
+| Frame period | fps | FFT CPU | rtl_tcp | overruns/drops | drift |
+|---|---|---|---|---|---|
+| 40 ms (normal) | 24 | 1.9% | 4800 kB/s | 0 | 0 ms |
+| 10 ms | 72 | 5.6% | 4799 | 0 | 0 ms |
+| 4 ms | 156 | 12.2% | 4799 | 0 | 0 ms |
+| 2 ms | 247 | 19.3% | 4800 | 0 | 0 ms |
+| 1 ms | ~390 | 30.5% | 4800 | 0 | 0 ms |
+
+The display can be driven sixteen times harder than it normally runs with no
+measurable effect on the radio path. At 1 ms the frame rate stops climbing
+because the transform itself becomes the limit, not because anything else
+suffers.
+
+### One FFT costs 783 microseconds
+
+Not "tens of microseconds", which is what was claimed before this was measured.
+That is about 470,000 cycles for a 1024-point complex transform plus windowing
+and dB conversion. The likely dominant cost is `libm::log10f` called once per
+bin -- 1024 software logarithms per frame. A cheaper approximation would
+probably win back most of it and make the display nearly free, but at 1.9% it
+has not been worth doing.
+
+### There is no single "percent free" figure here
+
+An attempt to measure total occupancy by spinning on `yield_now` and timing the
+wait was invalid: a task that is always ready stops the executor sleeping, so
+it mostly measures the executor overhead it is itself causing. It read 72% busy
+on an otherwise idle board. Getting a true figure needs a hook in the
+executor's idle path that embassy does not expose.
+
+The empirical answer above is the useful one, and the system reports its own
+limit through the overrun, stall and dropped-buffer counters already in place.
