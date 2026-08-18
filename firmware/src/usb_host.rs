@@ -166,6 +166,16 @@ pub async fn run(
     // asynchronous schedule.
     let (mut pipe, mut bulk) = init_schedule::<2>(&HOST_MEMORY);
 
+    // Completion interrupts, enabled before enumeration rather than only for
+    // streaming: the same wait path serves both, and enabling it once here
+    // means enumeration exercises it every boot instead of leaving it
+    // untested until the SDR needs it.
+    //
+    // SAFETY: this task owns host controller 2, and `USB_OTG2` below routes
+    // its vector to the driver's handler. Unmasking without that routing
+    // would land in the default handler and hang.
+    unsafe { imxrt_usbh::interrupt::enable::<2>() };
+
     defmt::info!("USB host port powered, waiting for a device");
 
     loop {

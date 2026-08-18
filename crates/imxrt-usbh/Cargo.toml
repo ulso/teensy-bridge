@@ -11,6 +11,7 @@ imxrt-hal.workspace = true
 cortex-m.workspace = true
 embassy-time.workspace = true
 embassy-sync.workspace = true
+embassy-futures.workspace = true
 defmt = { workspace = true, optional = true }
 
 [features]

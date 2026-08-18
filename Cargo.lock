@@ -773,6 +773,7 @@ version = "0.1.0"
 dependencies = [
  "cortex-m",
  "defmt",
+ "embassy-futures",
  "embassy-sync",
  "embassy-time",
  "imxrt-hal",

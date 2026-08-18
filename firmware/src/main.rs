@@ -31,6 +31,15 @@ unsafe fn HardFault(frame: &cortex_m_rt::ExceptionFrame) -> ! {
     diag::hardfault_blink()
 }
 
+/// Host controller completion interrupts.
+///
+/// `usb_host` unmasks this; without the vector the unmask would land in the
+/// default handler, which spins silently and looks exactly like a hang.
+#[unsafe(no_mangle)]
+extern "C" fn USB_OTG2() {
+    imxrt_usbh::on_interrupt::<2>();
+}
+
 use embassy_executor::{Executor, Spawner};
 use embassy_time::{Duration, Instant, Timer};
 use static_cell::StaticCell;

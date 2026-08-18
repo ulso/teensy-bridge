@@ -11,10 +11,10 @@
 //!
 //! # Completion
 //!
-//! Completion is polled rather than interrupt-driven. Enumeration is not
-//! throughput-critical and polling avoids a second interrupt handler while the
-//! basics are being proven. The poll yields to the executor, so it does not
-//! starve anything. Bulk streaming for the SDR will want interrupts.
+//! Completion is interrupt-driven, with a short timer as a backstop. See
+//! `interrupt.rs` for why the interrupt only says "something finished" rather
+//! than naming the endpoint, and `ring.rs` for the streaming arrangement built
+//! on top.
 
 use core::cell::UnsafeCell;
 
@@ -790,22 +790,52 @@ async fn ring_doorbell<const N: u8>() {
     usb.USBSTS.write(usbsts::AAI);
 }
 
+/// Backstop interval for the completion wait.
+///
+/// With interrupts enabled this timer never fires -- the interrupt wakes the
+/// waiter first. It exists because enumeration may run before
+/// `interrupt::enable`, and a missed interrupt should degrade to the old
+/// polling behaviour rather than hang until the transfer deadline.
+const COMPLETION_BACKSTOP: Duration = Duration::from_millis(2);
+
 async fn wait_for_qtd_timeout<const N: u8>(
     qtd: &Qtd,
     qh: &Qh,
     timeout: Duration,
 ) -> Result<(), Error> {
+    use embassy_futures::select::{select, Either};
+
     let deadline = Instant::now() + timeout;
 
     loop {
+        // Sampled *before* the descriptor is inspected. A completion landing
+        // between the two moves the generation, so the wait below returns
+        // immediately instead of sleeping through an event that already
+        // happened.
+        let seen = crate::interrupt::generation::<N>();
+
         qtd.invalidate();
         if !qtd.is_active() {
             break;
         }
-        if Instant::now() > deadline {
+
+        let now = Instant::now();
+        if now >= deadline {
             return Err(Error::TransferTimeout);
         }
-        Timer::after(Duration::from_millis(1)).await;
+
+        // Whichever comes first: the controller says something finished, or
+        // the backstop expires. Both just re-check the descriptor.
+        let remaining = deadline - now;
+        let nap = COMPLETION_BACKSTOP.min(remaining);
+        match select(
+            crate::interrupt::wait_for_completion::<N>(seen),
+            Timer::after(nap),
+        )
+        .await
+        {
+            Either::First(()) | Either::Second(()) => {}
+        }
     }
 
     if qtd.error_bits() != 0 {

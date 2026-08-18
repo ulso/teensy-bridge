@@ -31,7 +31,7 @@ use imxrt_ral as ral;
 mod dcache;
 mod descriptor;
 mod descriptors;
-mod interrupt;
+pub mod interrupt;
 mod ring;
 mod regs;
 mod transfer;

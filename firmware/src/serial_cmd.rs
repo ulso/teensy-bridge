@@ -3,7 +3,8 @@
 //! The Teensy has no reset pin and the Beagle's digital outputs are
 //! match-triggered rather than settable, so there is no external way to
 //! restart the board. This gives one over the wire that is already attached:
-//! send `r` on the FTDI's TX and the board reboots.
+//! send `r` on the FTDI's TX and the board reboots, or `b` to drop into the
+//! bootloader so the next `flash.sh` needs no button press.
 //!
 //! That turns "reproduce an intermittent boot fault" from a cable-pulling
 //! exercise into a loop that can run unattended while the analyzer captures.
@@ -39,7 +40,7 @@ pub async fn run() -> ! {
     // nothing else in this firmware reads from it.
     uart.CTRL.write(uart.CTRL.read() | CTRL_RE);
 
-    defmt::info!("serial commands ready: 'r' = reboot, '?' = help");
+    defmt::info!("serial commands ready: 'r' = reboot, 'b' = bootloader, '?' = help");
 
     loop {
         Timer::after(Duration::from_millis(20)).await;
@@ -53,12 +54,49 @@ pub async fn run() -> ! {
                     Timer::after(Duration::from_millis(50)).await;
                     cortex_m::peripheral::SCB::sys_reset();
                 }
-                b'?' => defmt::info!("commands: r = reboot"),
+                b'b' | b'B' => {
+                    defmt::warn!("bootloader requested over serial");
+                    Timer::after(Duration::from_millis(50)).await;
+                    bootloader();
+                }
+                b'?' => defmt::info!("commands: r = reboot, b = bootloader"),
                 // Ignore line endings and anything else rather than echoing
                 // noise into the log.
                 b'\r' | b'\n' => {}
                 other => defmt::debug!("unknown serial command: {=u8:#04x}", other),
             }
         }
+    }
+}
+
+/// Hands control to the HalfKay bootloader.
+///
+/// The bootloader lives on a separate MKL02 chip that watches this one's debug
+/// interface, and `bkpt #251` is the signal it takes as a request to take
+/// over. That is the only software route in: the Teensy 4.x has no reset pin,
+/// and `sys_reset` restarts the application rather than the bootloader.
+///
+/// USB is shut down first. Leaving the device controller running means the
+/// host still sees the old device on a bus the bootloader is about to
+/// re-enumerate, and the stale connection can outlive the handover.
+///
+/// If the chip does not take the request -- with a debugger attached it halts
+/// the core instead -- this falls through to the hard-fault handler and blinks,
+/// which is recoverable with the program button.
+fn bootloader() -> ! {
+    cortex_m::interrupt::disable();
+
+    // SAFETY: stopping the device controller during teardown; nothing runs
+    // after this.
+    unsafe {
+        let usb1 = &*ral::usb::USB1;
+        usb1.USBCMD.write(0);
+    }
+
+    // SAFETY: the request the MKL02 is listening for.
+    unsafe { core::arch::asm!("bkpt #251") };
+
+    loop {
+        cortex_m::asm::wfi();
     }
 }
