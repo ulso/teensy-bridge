@@ -90,7 +90,10 @@ pub async fn run(
     let mut rx = [0u8; 512];
     // A generous transmit buffer: this is the only thing absorbing a stall on
     // the client's side, and the ring behind it holds just a few milliseconds.
-    let mut tx = [0u8; 8192];
+    // A slow client -- an older iPad, say -- can pause for longer than the
+    // ring covers, and every millisecond of buffer here is a millisecond the
+    // radio does not have to be stopped for.
+    let mut tx = [0u8; 32768];
 
     // One socket, reused. Building a fresh one per connection takes another
     // handle from the stack's pool each time and eventually starves every
@@ -176,6 +179,8 @@ async fn serve(
     let overruns_at_start = stream.overruns();
     let mut quiet_since = Instant::now();
     let mut stalls = 0u32;
+    // Buffers discarded because the client could not take them in time.
+    let mut dropped_buffers = 0u32;
 
     loop {
         if !is_attached() || !socket.may_send() {
@@ -231,6 +236,18 @@ async fn serve(
             }
             Ok(n) => {
                 quiet_since = Instant::now();
+
+                // Never block the reader on the network. `write_all` waits for
+                // room, and while it waits nothing drains the ring, so the
+                // dongle's FIFO overflows and the chip stops -- costing a
+                // quarter-second gap and a restart. Dropping one buffer costs
+                // a millisecond. For a live radio the choice is easy, and it
+                // is the difference between a client that glitches and a
+                // client that goes silent.
+                if socket.send_capacity() - socket.send_queue() < n {
+                    dropped_buffers += 1;
+                    continue;
+                }
                 if socket.write_all(&samples[..n]).await.is_err() {
                     break;
                 }
@@ -250,11 +267,12 @@ async fn serve(
         if reported.elapsed() >= Duration::from_secs(5) {
             let window_ms = reported.elapsed().as_millis().max(1);
             defmt::info!(
-                "rtl_tcp: {=u64} kB/s now, {=u64} bytes total, {=u32} ring overruns, {=u32} dongle stalls, margin {=u32}/10",
+                "rtl_tcp: {=u64} kB/s now, {=u64} bytes, {=u32} ring overruns, {=u32} stalls, {=u32} dropped to client, margin {=u32}/10",
                 (sent - sent_at_report) / window_ms,
                 sent,
                 stream.overruns() - overruns_at_start,
                 stalls,
+                dropped_buffers,
                 stream.margin_tenths()
             );
             reported = Instant::now();
@@ -265,12 +283,13 @@ async fn serve(
     let ms = start.elapsed().as_millis().max(1);
     let dropped = stream.overruns() - overruns_at_start;
     defmt::info!(
-        "rtl_tcp: session ended, {=u64} bytes in {=u64} ms ({=u64} kB/s), {=u32} overruns, {=u32} stalls",
+        "rtl_tcp: session ended, {=u64} bytes in {=u64} ms ({=u64} kB/s), {=u32} overruns, {=u32} stalls, {=u32} dropped to client",
         sent,
         ms,
         sent / ms,
         dropped,
-        stalls
+        stalls,
+        dropped_buffers
     );
     if dropped > 0 {
         defmt::warn!(
