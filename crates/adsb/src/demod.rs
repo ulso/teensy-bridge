@@ -81,9 +81,18 @@ impl Demodulator {
         }
 
         let pulse = |us: f32| power[self.at(start, us)];
-        let high = [pulse(0.0), pulse(1.0), pulse(3.5), pulse(4.5)];
+
+        // Cheap rejection first. This runs at every sample position -- two
+        // million times a second -- so the common case of "no preamble here"
+        // must cost as little as possible. A real preamble always has its
+        // first pulse well above the gap that follows.
+        let first = pulse(0.0);
+        if first == 0 || pulse(0.5) * 2 >= first {
+            return false;
+        }
+
+        let high = [first, pulse(1.0), pulse(3.5), pulse(4.5)];
         let low = [
-            pulse(0.5),
             pulse(1.5),
             pulse(2.0),
             pulse(2.5),

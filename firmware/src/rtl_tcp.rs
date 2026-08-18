@@ -247,6 +247,10 @@ async fn idle_pump(
     );
     let mut quiet_since = Instant::now();
     let mut stalls = 0u32;
+    let mut adsb = crate::adsb_rx::Receiver::new(
+        rtlsdr::CURRENT_RATE.load(core::sync::atomic::Ordering::Relaxed),
+    );
+    let mut last_expiry = Instant::now();
 
     while is_attached() {
         apply_tune_request(pipe, ep, tuner).await;
@@ -261,6 +265,18 @@ async fn idle_pump(
                     let started = crate::cycles::now();
                     chain.process(&buf[..n]);
                     crate::cycles::AUDIO.record(started);
+                }
+                if crate::adsb_rx::is_enabled() {
+                    // Every buffer, not a sample of them: a frame lasts
+                    // 120 microseconds, so a skipped buffer is a missed
+                    // aircraft rather than a slower update.
+                    let started = crate::cycles::now();
+                    adsb.process(&buf[..n], Instant::now().as_millis()).await;
+                    crate::cycles::ADSB.record(started);
+                    if last_expiry.elapsed() >= Duration::from_secs(5) {
+                        crate::adsb_rx::expire(Instant::now().as_millis()).await;
+                        last_expiry = Instant::now();
+                    }
                 }
                 if last.elapsed() >= spectrum_period() {
                     publish_frame(&buf[..n], tuner, inverted).await;

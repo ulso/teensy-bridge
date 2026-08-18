@@ -25,7 +25,8 @@ const CAPABILITIES: &str = concat!(
     r#""usbSerial":{"protocol":"RAW","port":7000,"service":"_usbserial._tcp"},"#,
     r#""rtlTcp":{"protocol":"RTL-TCP","port":1234,"service":"_rtl_tcp._tcp"},"#,
     r#""spectrum":{"websocket":"/spectrum","bins":1024,"format":"u8-db"},"#,
-    r#""audio":{"websocket":"/audio","format":"PCM_S16LE","modes":["nfm","wfm","am"]},"#,
+    r#""audio":{"websocket":"/audio","format":"PCM_S16LE","modes":["nfm","wfm","am","usb","lsb","cw"]},"#,
+    r#""adsb":{"api":"/api/aircraft","frequencyHz":1090000000},"#,
     r#""pages":{"spectrum":"/"}"#
 );
 
@@ -115,6 +116,11 @@ async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error
             write_response(socket, "text/html; charset=utf-8", INDEX_HTML.as_bytes()).await
         }
         "/api/status" => write_status(socket).await,
+        "/api/aircraft" => {
+            let mut body = heapless::String::<4096>::new();
+            crate::adsb_rx::to_json(&mut body).await;
+            write_response(socket, "application/json", body.as_bytes()).await
+        }
         _ => {
             socket
                 .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -496,6 +502,13 @@ fn handle_command(payload: &[u8]) {
         return;
     };
     let text = text.trim();
+    if let Some(value) = text.strip_prefix('a') {
+        // ADS-B on or off. Tuning is left to the caller so the spectrum can be
+        // watched at 1090 MHz before decoding is switched on.
+        crate::adsb_rx::set_enabled(value.trim() != "0");
+        defmt::info!("web: adsb {=bool}", value.trim() != "0");
+        return;
+    }
     if let Some(name) = text.strip_prefix('m') {
         if let Some(mode) = crate::audio::Mode::from_name(name.trim()) {
             crate::audio::set_mode(mode);

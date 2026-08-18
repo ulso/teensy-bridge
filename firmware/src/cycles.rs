@@ -91,6 +91,7 @@ pub fn micros(cycles: u64) -> u64 {
 pub static FFT: Meter = Meter::new();
 pub static SAMPLE_PATH: Meter = Meter::new();
 pub static AUDIO: Meter = Meter::new();
+pub static ADSB: Meter = Meter::new();
 
 // A note on measuring total occupancy.
 //

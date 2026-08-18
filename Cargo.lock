@@ -1234,6 +1234,7 @@ dependencies = [
 name = "teensy-bridge"
 version = "0.1.0"
 dependencies = [
+ "adsb",
  "bridge-core",
  "cortex-m",
  "cortex-m-rt",

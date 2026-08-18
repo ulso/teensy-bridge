@@ -4,7 +4,7 @@
 //! squitter, which is ADS-B proper. Interrogation replies need a radar on the
 //! ground and are of no use to a listener.
 
-use libm::{acos, atan2f, cos, floor, sqrtf};
+use libm::{atan2f, floorf, sqrtf};
 
 /// Long messages are 112 bits; short ones 56.
 pub const LONG_BYTES: usize = 14;
@@ -159,19 +159,42 @@ fn velocity(message: &[u8]) -> Payload {
     }
 }
 
+/// Latitudes at which the number of longitude zones steps down.
+///
+/// Entry `i` is the latitude below which there are `59 - i` zones.
+const NL_BOUNDS: [f32; 58] = [
+    10.4704713, 14.8281744, 18.1862636, 21.0293949, 23.5450449, 25.8292471,
+    27.9389871, 29.9113569, 31.7720971, 33.5399344, 35.2289960, 36.8502511,
+    38.4124189, 39.9225668, 41.3865183, 42.8091401, 44.1945495, 45.5462672,
+    46.8673325, 48.1603913, 49.4277644, 50.6715017, 51.8934247, 53.0951615,
+    54.2781747, 55.4437844, 56.5931876, 57.7274735, 58.8476378, 59.9545928,
+    61.0491777, 62.1321666, 63.2042748, 64.2661652, 65.3184531, 66.3617101,
+    67.3964677, 68.4232202, 69.4424263, 70.4545107, 71.4598647, 72.4588454,
+    73.4517744, 74.4389342, 75.4205626, 76.3968439, 77.3678946, 78.3337408,
+    79.2942823, 80.2492321, 81.1980135, 82.1395698, 83.0719944, 83.9917356,
+    84.8916619, 85.7554162, 86.5353700, 87.0000000,
+];
+
 /// Number of longitude zones at a latitude.
 ///
-/// The globe is divided into fewer zones towards the poles so zones stay
+/// The globe is divided into fewer zones towards the poles so they stay
 /// roughly equal in width. Getting this wrong displaces an aircraft by a whole
 /// zone, which looks like a perfectly plausible position somewhere else.
-pub fn longitude_zones(lat: f64) -> i32 {
+///
+/// A table rather than the closed-form expression in the specification. That
+/// formula needs an arc cosine near 1, where single precision is not accurate
+/// enough -- it returns 60 zones at the equator instead of 59, exactly the
+/// off-by-one-zone error described above -- and this part has no
+/// double-precision unit. The table is exact at every latitude, needs no
+/// transcendental functions, and is smaller than either.
+pub fn longitude_zones(lat: f32) -> i32 {
     let lat = if lat < 0.0 { -lat } else { lat };
-    if lat >= 87.0 {
-        return 1;
+    for (i, bound) in NL_BOUNDS.iter().enumerate() {
+        if lat < *bound {
+            return 59 - i as i32;
+        }
     }
-    let numerator = 1.0 - cos(core::f64::consts::PI / 30.0);
-    let denominator = cos(core::f64::consts::PI / 180.0 * lat);
-    floor(2.0 * core::f64::consts::PI / acos(1.0 - numerator / (denominator * denominator))) as i32
+    1
 }
 
 /// Recovers a position from an even and an odd message.
@@ -186,12 +209,16 @@ pub fn position(
     odd_lat: u32,
     odd_lon: u32,
     even_is_newer: bool,
-) -> Option<(f64, f64)> {
-    const SCALE: f64 = 131_072.0;
-    let lat_even = even_lat as f64 / SCALE;
-    let lat_odd = odd_lat as f64 / SCALE;
+) -> Option<(f32, f32)> {
+    // Single precision throughout. This target has no double-precision FPU,
+    // so every f64 operation would be software emulated -- several kilobytes
+    // of code for arithmetic whose result is quantised to about five metres
+    // by the transmitted format anyway.
+    const SCALE: f32 = 131_072.0;
+    let lat_even = even_lat as f32 / SCALE;
+    let lat_odd = odd_lat as f32 / SCALE;
 
-    let j = floor(59.0 * lat_even - 60.0 * lat_odd + 0.5);
+    let j = floorf(59.0 * lat_even - 60.0 * lat_odd + 0.5);
 
     let mut rlat_even = (360.0 / 60.0) * (rem(j, 60.0) + lat_even);
     let mut rlat_odd = (360.0 / 59.0) * (rem(j, 59.0) + lat_odd);
@@ -209,17 +236,17 @@ pub fn position(
         return None;
     }
 
-    let m = floor(
-        (even_lon as f64 / SCALE) * (nl - 1) as f64 - (odd_lon as f64 / SCALE) * nl as f64 + 0.5,
+    let m = floorf(
+        (even_lon as f32 / SCALE) * (nl - 1) as f32 - (odd_lon as f32 / SCALE) * nl as f32 + 0.5,
     );
 
     let (lat, ni, lon_cpr) = if even_is_newer {
-        (rlat_even, core::cmp::max(nl, 1), even_lon as f64 / SCALE)
+        (rlat_even, core::cmp::max(nl, 1), even_lon as f32 / SCALE)
     } else {
-        (rlat_odd, core::cmp::max(nl - 1, 1), odd_lon as f64 / SCALE)
+        (rlat_odd, core::cmp::max(nl - 1, 1), odd_lon as f32 / SCALE)
     };
 
-    let mut lon = (360.0 / ni as f64) * (rem(m, ni as f64) + lon_cpr);
+    let mut lon = (360.0 / ni as f32) * (rem(m, ni as f32) + lon_cpr);
     if lon > 180.0 {
         lon -= 360.0;
     }
@@ -228,8 +255,8 @@ pub fn position(
 
 /// Positive remainder, which is what the specification's modulo means and what
 /// Rust's `%` does not give for negative operands.
-fn rem(value: f64, modulus: f64) -> f64 {
-    let r = value - modulus * floor(value / modulus);
+fn rem(value: f32, modulus: f32) -> f32 {
+    let r = value - modulus * floorf(value / modulus);
     if r < 0.0 {
         r + modulus
     } else {

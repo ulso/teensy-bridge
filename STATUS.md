@@ -694,3 +694,66 @@ The measurements confirm the sideband selection does something real -- USB on
 the correct side reads about five times stronger than the wrong one -- but a
 proper check needs an actual SSB or CW signal. That means HF, where the V4's
 upconverter works but the fitted AIS whip is the wrong antenna.
+
+## ADS-B (built, NOT yet verified on hardware)
+
+`crates/adsb` holds demodulation, message decoding and aircraft tracking with
+22 host tests. `firmware/src/adsb_rx.rs` runs it on the sample stream and
+serves `/api/aircraft`. Enable with the `a1` websocket command after tuning to
+1090 MHz.
+
+**Nothing here has been confirmed against a real aircraft.** The bench session
+ended when a lead on the USB host connector was found to be loose, which
+presented as zero sample buffers and zero spectrum frames while the network
+side stayed perfectly healthy. Everything below is unverified on hardware.
+
+Checked against published Mode S examples rather than against itself: callsign
+KLM1023, position 52.25720/3.91937, 38000 ft, 159.2 kt at 182.88 degrees. The
+demodulator is tested by transmitting -- a frame is rendered into the power
+waveform a transmitter would produce, then demodulated and decoded back.
+
+Three tests exist for the characteristic failure of a receiver like this,
+inventing aircraft that are not there: noise must produce nothing, a steady
+carrier must not read as a preamble, and a damaged frame must be rejected.
+
+### A precision fault worth remembering
+
+The CPR maths originally used f64. This part has no double-precision unit, so
+that pulled in kilobytes of software emulation. Converting to f32 broke it:
+the closed-form expression for the number of longitude zones needs an arc
+cosine near 1, and single precision returned **60 zones at the equator instead
+of 59** -- exactly the off-by-one-zone error that displaces an aircraft to a
+plausible-looking wrong place.
+
+The fix is a boundary table rather than more precision. The zone count is a
+step function, so 58 latitude thresholds give an exact answer with no
+transcendental functions, and less code than either float version.
+
+## Instruction memory is nearly full
+
+`.text` is 195068 bytes against an ITCM region of 196608 -- **1540 bytes
+spare**. The next feature will not fit.
+
+Two things were done to get there, both of which should be revisited:
+
+- `opt-level` moved from `"s"` to `"z"`. This has **not** been measured against
+  the DSP, and the audio chain was already the most expensive thing on the
+  board at 23% of a core.
+- The proper fix was attempted and abandoned: `teensy4-bsp` hard-codes the
+  FlexRAM split at six 32 KiB banks of instruction memory and ten of data,
+  while this firmware leaves over a hundred kilobytes of data memory unused.
+  Overriding it means dropping the BSP's `rt` feature and supplying our own
+  `RuntimeBuilder`, but that feature is what provides `cortex-m-rt`, and the
+  build fails to link. Worth solving properly before adding anything else.
+
+## Resuming
+
+The board currently holds an **unverified** build: ADS-B included, `opt-level`
+changed, and no hardware confirmation of any of it. When the host connector is
+repaired, re-check in this order:
+
+1. That the dongle enumerates and the spectrum returns at all.
+2. That the previously working modes still behave -- `opt-level="z"` is
+   untested and audio is the most timing-sensitive path.
+3. Then ADS-B: tune 1090 MHz, send `a1`, and read `/api/aircraft`. Expect
+   nothing without a suitable antenna; a quarter wave is about 6.5 cm.

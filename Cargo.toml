@@ -82,7 +82,7 @@ opt-level = 1
 debug = 2
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 debug = 2
 lto = "fat"
 codegen-units = 1

@@ -45,6 +45,7 @@ use embassy_time::{Duration, Instant, Timer};
 use static_cell::StaticCell;
 use teensy4_bsp as bsp;
 
+mod adsb_rx;
 mod audio;
 mod cycles;
 mod debug_server;
@@ -281,6 +282,19 @@ async fn clock_check(_spawner: Spawner) {
             path_calls,
             cycles::permille(fft_cycles + path_cycles, window_ms),
         );
+
+        let (adsb_cycles, adsb_calls) = cycles::ADSB.take();
+        if adsb_calls > 0 {
+            let (accepted, rejected) = adsb_rx::counters();
+            defmt::info!(
+                "adsb cpu: {=u64}/1000 ({=u32} buffers, {=u64}us each) | {=u32} frames, {=u32} rejected",
+                cycles::permille(adsb_cycles, window_ms),
+                adsb_calls,
+                cycles::micros(adsb_cycles / adsb_calls as u64),
+                accepted,
+                rejected,
+            );
+        }
 
         let (audio_cycles, audio_calls) = cycles::AUDIO.take();
         if audio_calls > 0 {
