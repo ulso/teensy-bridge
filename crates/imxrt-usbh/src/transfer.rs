@@ -257,7 +257,7 @@ pub fn init_schedule<const N: u8>(
         .write(mem.qh_at(qh_index::CONTROL) as *const Qh as u32);
     usb.USBCMD.write(usb.USBCMD.read() | usbcmd::ASE);
 
-    (ControlPipe { mem }, BulkPipe { mem, configured: false })
+    (ControlPipe { mem }, BulkPipe { mem, configured: false, in_pending: None })
 }
 
 impl<const N: u8> ControlPipe<N> {
@@ -559,6 +559,14 @@ mod tests {
 pub struct BulkPipe<const N: u8> {
     mem: &'static HostMemory,
     configured: bool,
+    /// Length of an IN transfer already handed to the controller.
+    ///
+    /// A polled read leaves the transfer posted rather than cancelling it.
+    /// Cancelling meant rewriting a queue head that is still linked into the
+    /// running schedule -- EHCI requires unlinking and waiting on the async
+    /// advance doorbell first -- and doing it in place corrupted the endpoint
+    /// after the first poll.
+    in_pending: Option<usize>,
 }
 
 impl<const N: u8> BulkPipe<N> {
@@ -605,37 +613,64 @@ impl<const N: u8> BulkPipe<N> {
     /// Polls the bulk IN endpoint, returning 0 if nothing arrived in time.
     ///
     /// Intended for bridging, where an idle device is the normal case and a
-    /// timeout is not an error. Cancels cleanly so the descriptor is safe to
-    /// reuse immediately.
-    pub async fn poll_read(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, Error> {
-        match self.read_inner(buf, timeout).await {
-            Ok(n) => Ok(n),
-            Err(Error::TransferTimeout) => {
-                self.cancel_in().await;
-                Ok(0)
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Abandons an in-flight bulk IN transfer.
+    /// timeout is not an error.
     ///
-    /// Clearing Active stops further transactions, detaching the chain stops
-    /// the queue head picking it up again, and the async advance doorbell is
-    /// how the controller tells us it is no longer looking at the descriptor.
-    /// Without that handshake the next transfer could re-prepare a descriptor
-    /// the controller is still reading.
-    async fn cancel_in(&mut self) {
+    /// A transfer that has not completed is left posted, and the next call
+    /// simply waits on it again. That is how a bulk IN endpoint is meant to be
+    /// driven -- the host keeps a read outstanding and the device answers when
+    /// it has something -- and it avoids cancelling, which cannot be done
+    /// safely on a queue head that is still linked into the running schedule.
+    pub async fn poll_read(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, Error> {
+        if !self.configured {
+            return Err(Error::NotConfigured);
+        }
+        let len = buf.len().min(HostMemory::MAX_BULK_LEN);
+        if len == 0 {
+            return Ok(0);
+        }
+
         let mem = self.mem;
+        let ptr = mem.bulk_buffer_ptr(0);
         let qtd = mem.bulk_qtd(0);
         let qh = mem.qh_at(qh_index::BULK_IN);
 
-        qtd.deactivate();
-        qtd.clean_invalidate();
-        qh.detach();
-        qh.clean_invalidate();
+        // Post a read only if one is not already outstanding.
+        let posted = match self.in_pending {
+            Some(n) => n,
+            None => {
+                dcache::clean_invalidate(ptr as usize, HostMemory::MAX_BULK_LEN);
+                qtd.prepare(pid::IN, ptr, len, false, true);
+                qtd.set_terminate();
+                qtd.clean_invalidate();
+                qh.queue(qtd as *const Qtd);
+                qh.clean_invalidate();
+                self.in_pending = Some(len);
+                len
+            }
+        };
 
-        ring_doorbell::<N>().await;
+        match wait_for_qtd_timeout::<N>(qtd, qh, timeout).await {
+            Ok(()) => {}
+            // Still outstanding: leave it posted for the next poll.
+            Err(Error::TransferTimeout) => return Ok(0),
+            Err(e) => {
+                self.in_pending = None;
+                return Err(e);
+            }
+        }
+
+        self.in_pending = None;
+        let received = posted - qtd.bytes_remaining();
+        if received > 0 {
+            dcache::invalidate(ptr as usize, HostMemory::MAX_BULK_LEN);
+            let copy = received.min(buf.len());
+            // SAFETY: bounded by both the posted length and the caller's buffer.
+            unsafe {
+                core::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), copy);
+            }
+            return Ok(copy);
+        }
+        Ok(0)
     }
 
     /// Reads up to `buf.len()` bytes from the bulk IN endpoint.

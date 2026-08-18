@@ -87,6 +87,17 @@ async fn pump(
             return;
         }
 
+        // Detect the peer closing.
+        //
+        // `wait_read_ready` fires on data arriving, not on a close, so a peer
+        // that sends FIN without data never wakes that arm: the select always
+        // takes the timer, `read` is never called, and the session is held
+        // open forever. The symptom is one working client followed by a bridge
+        // that never accepts another.
+        if !socket.may_recv() {
+            return;
+        }
+
         // Wait for either TCP data or the poll interval. `wait_read_ready`
         // consumes nothing, so dropping it loses no data.
         let ready = select(socket.wait_read_ready(), Timer::after(USB_POLL)).await;
