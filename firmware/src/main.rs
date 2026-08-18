@@ -135,7 +135,10 @@ fn main() -> ! {
         spawner.spawn(services::mdns_responder(stack, seed).unwrap());
         spawner.spawn(usb_host::run(ccm_analog, stack).unwrap());
         spawner.spawn(debug_server::run(stack).unwrap());
-        spawner.spawn(http::run(stack).unwrap());
+        // Several listeners: see http::LISTENERS.
+        for _ in 0..http::LISTENERS {
+            spawner.spawn(http::run(stack).unwrap());
+        }
         spawner.spawn(serial_cmd::run().unwrap());
     })
 }

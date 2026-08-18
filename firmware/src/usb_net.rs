@@ -146,7 +146,10 @@ pub fn build(instances: Instances<1>, seed: u64) -> NetParts {
     // StackResources holds a raw pointer so it is not Send, which rules out
     // ConstStaticCell. It is small and almost entirely MaybeUninit, so it
     // costs nothing meaningful on the stack.
-    static RESOURCES: StaticCell<StackResources<8>> = StaticCell::new();
+    // Twelve rather than eight: the HTTP server runs several concurrent
+    // listeners, because a WebSocket holds its socket for the whole life of
+    // the connection and would otherwise leave nothing free to serve a page.
+    static RESOURCES: StaticCell<StackResources<12>> = StaticCell::new();
     let (stack, net) = embassy_net::new(device, net_config, RESOURCES.init(StackResources::new()), seed);
 
     NetParts { usb, ncm, net, stack }

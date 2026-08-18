@@ -28,7 +28,15 @@ const CAPABILITIES: &str = concat!(
     r#""pages":{"spectrum":"/"}"#
 );
 
-#[embassy_executor::task]
+/// Concurrent listeners.
+///
+/// A WebSocket occupies its socket until the client goes away, so a single
+/// listener means the spectrum stream locks out every other request -- the
+/// page cannot be reloaded and a second tab cannot connect. Three allows one
+/// live stream plus ordinary page and API traffic.
+pub const LISTENERS: usize = 3;
+
+#[embassy_executor::task(pool_size = LISTENERS)]
 pub async fn run(stack: Stack<'static>) -> ! {
     let mut rx = [0u8; 1024];
     let mut tx = [0u8; 2048];
