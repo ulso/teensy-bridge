@@ -343,3 +343,23 @@ seen. Mode changes now hold the current gain and wait for the value.
 Verified: 200 rapid gain commands 4051 kB/s, 20 mode toggles 3897 kB/s, 100
 rapid retunes 4016 kB/s, all with zero overruns and zero stalls, where the
 first two previously gave 140 and 0.
+
+## Confirmed working end to end
+
+SDR++ on macOS, connected to `teensy-bridge.local:1234` over the bridge,
+receiving and demodulating FM broadcast at 103.3 MHz with RDS. mDNS resolution,
+DNS-SD advertisement, DHCP, CDC-NCM, the EHCI host driver, the streaming ring,
+the R828D tuner and the rtl_tcp server all in one path.
+
+### TCP throughput at every supported rate
+
+| Rate | Delivered | Needed | |
+|---|---|---|---|
+| 2.048 Msps | 4096 kB/s | 4096 | 100% |
+| 2.400 Msps | 4800 kB/s | 4800 | 100% |
+| 3.200 Msps | 6361 kB/s | 6400 | 99.4% |
+
+The shortfall at 3.2 Msps matches what was measured over raw USB before the TCP
+server existed, so it is the dongle dropping at the source rather than the
+bridge -- that rate is outside the RTL2832U's reliable range. Whatever rate a
+client selects is carried.
