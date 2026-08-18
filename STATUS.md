@@ -434,3 +434,31 @@ first.
 Unmeasured: how long a demanding client actually pauses. Worth instrumenting
 the gap between successful writes before sizing a new buffer, since that
 decides whether doubling is enough or whether it needs ten times as much.
+
+## Resolved: the transmit buffer was 3.5x too small
+
+SDR++ at 2.4 Msps, measured with the 256 KB buffer in OCRAM:
+
+```
+4800 kB/s, 0 overruns, 0 stalls, 0 dropped, peak queue 111768/262144
+```
+
+Zero drops at the rate that was previously losing about ten buffers every five
+seconds, confirmed by ear as well.
+
+The peak queue is the number that explains everything. SDR++ falls up to
+**111 KB behind** while it renders its waterfall -- roughly 23 ms of backlog at
+this rate. The old buffer held 32 KB, or 6.8 ms. It was about 3.5 times too
+small for how this client reads, which is why a fast Mac at a high rate
+glitched while a slower iPhone at a lower rate did not: the variable that
+mattered was burst depth against buffer size, not host speed.
+
+Peak occupancy is now 43%, so there is 2.3x headroom rather than a marginal
+pass.
+
+### Instrumentation note
+
+`worst client pause` reads 0 ms here because it only starts timing when a drop
+occurs, so a session that never drops never records one. Peak queue occupancy
+is the metric that carries the information in the healthy case, and the two
+together distinguish "comfortable" from "just barely coping".
