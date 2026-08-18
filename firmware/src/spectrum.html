@@ -69,7 +69,7 @@
     <button data-f="1090">ADS-B</button>
     <button data-f="433.92">433.92</button>
   </span>
-  <span id="hint">click to tune · right-drag or two-finger swipe to pan</span>
+  <span id="hint">click to tune · drag or two-finger swipe to pan</span>
 </div>
 
 <div id="tuner">
@@ -325,31 +325,49 @@ function panBy(pixels, width) {
   }, wait);
 }
 
+// True when the pointer moved far enough that the gesture was a drag, so the
+// click that follows must not also retune.
+let didDrag = false;
+
 (function enablePan() {
   const plots = document.getElementById('plots');
-  let dragging = false, lastX = 0;
+  // Below this, a gesture is a click; above it, a drag. Without a threshold a
+  // click with a pixel of hand tremor would pan slightly instead of tuning.
+  const DRAG_THRESHOLD = 5;
+  let down = false, dragging = false, lastX = 0, startX = 0;
 
   plots.addEventListener('contextmenu', e => e.preventDefault());
 
   plots.addEventListener('mousedown', e => {
-    if (e.button !== 2) return;
-    dragging = true; lastX = e.clientX;
-    plots.classList.add('panning');
+    // Either button. Left is what every map and SDR display uses, and the
+    // conflict with click-to-tune is settled by whether the pointer moved --
+    // the same way a map distinguishes dragging from selecting.
+    if (e.button !== 0 && e.button !== 2) return;
+    down = true; dragging = false;
+    lastX = startX = e.clientX;
+    didDrag = false;
     e.preventDefault();
   });
+
   window.addEventListener('mousemove', e => {
-    if (!dragging) return;
-    const box = plots.getBoundingClientRect();
-    panBy(e.clientX - lastX, box.width);
+    if (!down) return;
+    if (!dragging && Math.abs(e.clientX - startX) < DRAG_THRESHOLD) return;
+    if (!dragging) { dragging = true; plots.classList.add('panning'); }
+    panBy(e.clientX - lastX, plots.getBoundingClientRect().width);
     lastX = e.clientX;
   });
-  window.addEventListener('mouseup', e => {
-    if (e.button !== 2 || !dragging) return;
-    dragging = false;
-    plots.classList.remove('panning');
-    // Settle on wherever the drag ended.
-    if (panPending !== null && socket && socket.readyState === 1) {
-      socket.send('f' + Math.round(panPending));
+
+  window.addEventListener('mouseup', () => {
+    if (!down) return;
+    down = false;
+    if (dragging) {
+      dragging = false;
+      didDrag = true;
+      plots.classList.remove('panning');
+      // Settle on wherever the drag ended.
+      if (panPending !== null && socket && socket.readyState === 1) {
+        socket.send('f' + Math.round(panPending));
+      }
     }
   });
 
@@ -389,6 +407,9 @@ function panBy(pixels, width) {
 function clickToTune(canvas) {
   canvas.addEventListener('click', ev => {
     if (!lastRate) return;
+    // A click at the end of a drag is the mouse being released, not a request
+    // to tune somewhere.
+    if (didDrag) { didDrag = false; return; }
     const r = canvas.getBoundingClientRect();
     const fraction = (ev.clientX - r.left) / r.width;
     const delta = (fraction - 0.5) * lastRate;
