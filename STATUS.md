@@ -394,3 +394,35 @@ Also: `b` puts the board into HalfKay, which enumerates on whichever host the
 *device* port is plugged into. Sending it while the board is attached to an
 iPad means the bootloader appears there and the Mac cannot flash it -- and the
 running session dies for nothing.
+
+## Dropouts are a rate limit, not an application difference
+
+The obvious reading of the three-host results was that CoronaSDR behaved better
+than SDR++. It was a confound: the hosts were also running at different sample
+rates, and the dropout ranking tracked the rate exactly.
+
+Settled by changing one variable -- same application, same machine, only the
+rate:
+
+| Rate | Dropped buffers |
+|---|---|
+| 2.4 Msps | 939 -> 981, climbing ~10 per 5 s |
+| 1.024 Msps | 3, frozen across 25 s and 266 MB |
+
+**The board is never the limit.** Zero ring overruns, zero dongle stalls and a
+full ring margin at every rate on every host: everything the dongle produces
+reaches the socket. Drops happen when the client cannot drain TCP fast enough
+and the 32 KB transmit buffer fills -- about 7 ms of slack at 2.4 Msps, which a
+client doing FFT and waterfall rendering can exceed.
+
+### The fix, and what blocks it
+
+More transmit buffering. That needs the buffers moved to OCRAM first: **DTCM
+has 2.9 KB free** (`.bss` ends at 0x2001C7F4 against a 0x20020000 limit), so
+the buffer cannot simply grow. That headroom is worth removing as a hazard in
+its own right -- this project already had one boot-time stack overflow from
+exactly that pressure, and `.uninit` maps to OCRAM for this purpose.
+
+Unmeasured: how long a demanding client actually pauses. Worth instrumenting
+the gap between successful writes before sizing a new buffer, since that
+decides whether doubling is enough or whether it needs ten times as much.
