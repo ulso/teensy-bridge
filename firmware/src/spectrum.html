@@ -33,7 +33,9 @@
   /* The overlay is HTML, not drawn into the canvas: the waterfall scrolls by
      copying its own image, so anything drawn into it would smear down through
      the history instead of following the pointer. */
-  #plots { position:relative; }
+  #plots { position:relative; touch-action:pan-y; }
+  #plots.panning { cursor:grabbing; }
+  #plots.panning canvas { cursor:grabbing; }
   #cursor { position:absolute; top:0; bottom:0; width:1px;
             background:rgba(230,237,243,.55); pointer-events:none; display:none; }
   #tip { position:absolute; pointer-events:none; display:none; z-index:2;
@@ -67,7 +69,7 @@
     <button data-f="1090">ADS-B</button>
     <button data-f="433.92">433.92</button>
   </span>
-  <span id="hint">or click the spectrum to tune there</span>
+  <span id="hint">click to tune · right-drag or two-finger swipe to pan</span>
 </div>
 
 <div id="tuner">
@@ -287,6 +289,101 @@ document.querySelectorAll('button[data-f]').forEach(b => {
   b.onclick = () => tune(parseFloat(b.dataset.f) * 1e6);
 });
 
+// ── Panning ────────────────────────────────────────────────────────────────
+//
+// Drag with the right button, or swipe horizontally on a trackpad, to slide
+// the spectrum. The content follows the pointer, as dragging a map does:
+// pulling right brings lower frequencies into view.
+//
+// Retuning costs about thirty control transfers on the same bus carrying the
+// samples, so a request per mouse-move would starve the sample reader -- the
+// fault that stopped the stream when the gain slider was dragged. Sends are
+// throttled, with a trailing one so the final position always lands.
+const PAN_INTERVAL_MS = 150;
+let panPending = null, panTimer = null, panLastSent = 0;
+
+function panBy(pixels, width) {
+  if (!lastRate || !width) return;
+  const centre = panPending !== null ? panPending : lastCentre;
+  const target = centre - (pixels / width) * lastRate;
+  panPending = Math.max(24e6, Math.min(1800e6, target));
+
+  // Shown immediately even though the hardware has not moved yet, so the
+  // readout tracks the gesture rather than lagging a few frames behind it.
+  el('centre').textContent = hz(panPending);
+  el('freq').value = (panPending / 1e6).toFixed(3).replace(/0+$/,'').replace(/\.$/,'');
+
+  const now = performance.now();
+  const wait = Math.max(0, PAN_INTERVAL_MS - (now - panLastSent));
+  if (panTimer) return;
+  panTimer = setTimeout(() => {
+    panTimer = null;
+    panLastSent = performance.now();
+    if (panPending !== null && socket && socket.readyState === 1) {
+      socket.send('f' + Math.round(panPending));
+    }
+  }, wait);
+}
+
+(function enablePan() {
+  const plots = document.getElementById('plots');
+  let dragging = false, lastX = 0;
+
+  plots.addEventListener('contextmenu', e => e.preventDefault());
+
+  plots.addEventListener('mousedown', e => {
+    if (e.button !== 2) return;
+    dragging = true; lastX = e.clientX;
+    plots.classList.add('panning');
+    e.preventDefault();
+  });
+  window.addEventListener('mousemove', e => {
+    if (!dragging) return;
+    const box = plots.getBoundingClientRect();
+    panBy(e.clientX - lastX, box.width);
+    lastX = e.clientX;
+  });
+  window.addEventListener('mouseup', e => {
+    if (e.button !== 2 || !dragging) return;
+    dragging = false;
+    plots.classList.remove('panning');
+    // Settle on wherever the drag ended.
+    if (panPending !== null && socket && socket.readyState === 1) {
+      socket.send('f' + Math.round(panPending));
+    }
+  });
+
+  // Trackpad horizontal swipes arrive as wheel events with deltaX; a mouse
+  // wheel with shift held reports the same intent on deltaY.
+  plots.addEventListener('wheel', e => {
+    const dx = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : (e.shiftKey ? e.deltaY : 0);
+    if (!dx) return;
+    e.preventDefault();
+    panBy(-dx, plots.getBoundingClientRect().width);
+  }, { passive: false });
+
+  // Two fingers on a touch screen, which is the same gesture on the iPad.
+  let touchX = null;
+  plots.addEventListener('touchstart', e => {
+    if (e.touches.length === 2) touchX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+  });
+  plots.addEventListener('touchmove', e => {
+    if (e.touches.length !== 2 || touchX === null) return;
+    const x = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+    panBy(x - touchX, plots.getBoundingClientRect().width);
+    touchX = x;
+    e.preventDefault();
+  }, { passive: false });
+  plots.addEventListener('touchend', e => {
+    if (e.touches.length < 2) {
+      touchX = null;
+      if (panPending !== null && socket && socket.readyState === 1) {
+        socket.send('f' + Math.round(panPending));
+      }
+    }
+  });
+})();
+
 // Clicking either display tunes to the frequency under the pointer, which is
 // the whole point of having a waterfall: see a signal, go to it.
 function clickToTune(canvas) {
@@ -326,13 +423,18 @@ function connect() {
     const bins = new Uint8Array(ev.data, 12);
 
     lastCentre = centre; lastRate = rate; lastBins = bins;
+    // The pan target is cleared once the hardware reports it, so the display
+    // goes back to showing what the radio is actually tuned to.
+    if (panPending !== null && Math.abs(centre - panPending) < rate / 1024) {
+      panPending = null;
+    }
     drawTrace(bins);
     drawFall(bins);
     frames++;
 
-    el('centre').textContent = hz(centre);
+    if (panPending === null) el('centre').textContent = hz(centre);
     el('span').textContent = hz(rate);
-    if (document.activeElement !== el('freq')) {
+    if (document.activeElement !== el('freq') && panPending === null) {
       el('freq').value = (centre / 1e6).toFixed(3).replace(/0+$/,'').replace(/\.$/,'');
     }
 
