@@ -8,6 +8,7 @@ members = [
     "crates/imxrt-usbh",
     "crates/rtl2832",
     "crates/spectrum",
+    "crates/demod",
 ]
 
 [workspace.package]
