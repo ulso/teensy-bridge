@@ -1232,6 +1232,7 @@ dependencies = [
  "cortex-m-rt",
  "defmt",
  "defmt-serial",
+ "demod",
  "edge-dhcp",
  "edge-mdns",
  "edge-nal",

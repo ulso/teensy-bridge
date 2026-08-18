@@ -25,6 +25,7 @@ const CAPABILITIES: &str = concat!(
     r#""usbSerial":{"protocol":"RAW","port":7000,"service":"_usbserial._tcp"},"#,
     r#""rtlTcp":{"protocol":"RTL-TCP","port":1234,"service":"_rtl_tcp._tcp"},"#,
     r#""spectrum":{"websocket":"/spectrum","bins":1024,"format":"u8-db"},"#,
+    r#""audio":{"websocket":"/audio","format":"PCM_S16LE","modes":["nfm","wfm","am"]},"#,
     r#""pages":{"spectrum":"/"}"#
 );
 
@@ -39,7 +40,10 @@ pub const LISTENERS: usize = 3;
 #[embassy_executor::task(pool_size = LISTENERS)]
 pub async fn run(stack: Stack<'static>) -> ! {
     let mut rx = [0u8; 1024];
-    let mut tx = [0u8; 2048];
+    // Room for several audio blocks: each is about a kilobyte and they arrive
+    // a hundred times a second, so a buffer that holds only one makes the
+    // writer wait on the peer for every single block.
+    let mut tx = [0u8; 8192];
 
     stack.wait_config_up().await;
 
@@ -87,6 +91,14 @@ async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error
 
     let request = core::str::from_utf8(&buf[..len]).unwrap_or("");
     let target = request_target(request).unwrap_or("/");
+
+    if target == "/audio" {
+        if let Some(key) = header_value(request, "sec-websocket-key") {
+            let mut accept = [0u8; 28];
+            websocket_accept(key, &mut accept);
+            return stream_audio(socket, &accept).await;
+        }
+    }
 
     if target == "/spectrum" {
         if let Some(key) = header_value(request, "sec-websocket-accept-probe")
@@ -281,12 +293,7 @@ async fn stream_spectrum(
     socket: &mut TcpSocket<'_>,
     accept: &[u8; 28],
 ) -> Result<(), embassy_net::tcp::Error> {
-    socket
-        .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
-        .await?;
-    socket.write_all(accept).await?;
-    socket.write_all(b"\r\n\r\n").await?;
-
+    upgrade(socket, accept).await?;
     defmt::info!("http: spectrum client connected");
 
     let mut frame = spectrum_feed::Frame {
@@ -339,6 +346,78 @@ async fn stream_spectrum(
 
     defmt::info!("http: spectrum client disconnected");
     Ok(())
+}
+
+/// Streams demodulated audio until the client leaves.
+async fn stream_audio(
+    socket: &mut TcpSocket<'_>,
+    accept: &[u8; 28],
+) -> Result<(), embassy_net::tcp::Error> {
+    upgrade(socket, accept).await?;
+    defmt::info!("http: audio client connected");
+
+    // Anything already queued belongs to a previous listener.
+    crate::audio::flush();
+    crate::audio::set_listening(true);
+
+    let mut inbox = [0u8; 128];
+    let result = loop {
+        let event = embassy_futures::select::select(
+            crate::audio::next_block(),
+            socket.wait_read_ready(),
+        )
+        .await;
+
+        let block = match event {
+            embassy_futures::select::Either::First(block) => block,
+            embassy_futures::select::Either::Second(()) => {
+                match read_client_frame(socket, &mut inbox).await {
+                    Ok(true) => continue,
+                    Ok(false) | Err(_) => break Ok(()),
+                }
+            }
+        };
+
+        // Assembled and written as one segment.
+        //
+        // Writing the header, rate and samples separately produced three small
+        // segments per block, which met the peer's delayed acknowledgement and
+        // throttled the stream to about 40% of the rate the demodulator was
+        // producing -- most blocks were then dropped for want of queue space.
+        // The DSP was keeping up the whole time; only the writing was wrong.
+        //
+        // The rate is carried per block because it follows the dongle's sample
+        // rate through the decimation and rarely lands on exactly 48 kHz.
+        let payload = 4 + block.samples.len() * 2;
+        let mut out = [0u8; 8 + crate::audio::BLOCK * 2];
+        out[0] = 0x82;
+        out[1] = 126;
+        out[2] = (payload >> 8) as u8;
+        out[3] = payload as u8;
+        out[4..8].copy_from_slice(&block.rate_hz.to_le_bytes());
+        for (i, sample) in block.samples.iter().enumerate() {
+            let at = 8 + i * 2;
+            out[at..at + 2].copy_from_slice(&sample.to_le_bytes());
+        }
+        if socket.write_all(&out).await.is_err() {
+            break Ok(());
+        }
+    };
+
+    crate::audio::set_listening(false);
+    defmt::info!("http: audio client disconnected");
+    result
+}
+
+async fn upgrade(
+    socket: &mut TcpSocket<'_>,
+    accept: &[u8; 28],
+) -> Result<(), embassy_net::tcp::Error> {
+    socket
+        .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+        .await?;
+    socket.write_all(accept).await?;
+    socket.write_all(b"\r\n\r\n").await
 }
 
 /// Reads and acts on one frame from the client.
@@ -417,6 +496,22 @@ fn handle_command(payload: &[u8]) {
         return;
     };
     let text = text.trim();
+    if let Some(name) = text.strip_prefix('m') {
+        if let Some(mode) = crate::audio::Mode::from_name(name.trim()) {
+            crate::audio::set_mode(mode);
+        }
+        return;
+    }
+    if let Some(value) = text.strip_prefix('o') {
+        // Offset within the tuned span, so a station can be listened to
+        // without moving the hardware.
+        if let Ok(hz) = value.trim().parse::<i32>() {
+            if hz.abs() <= 2_000_000 {
+                crate::audio::set_offset(hz);
+            }
+        }
+        return;
+    }
     if let Some(value) = text.strip_prefix('r') {
         // Frame period in milliseconds, for headroom measurement.
         if let Ok(ms) = value.trim().parse::<u32>() {

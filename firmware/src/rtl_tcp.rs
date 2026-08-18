@@ -241,6 +241,9 @@ async fn idle_pump(
 ) {
     let mut buf = [0u8; imxrt_usbh::SLOT_LEN];
     let mut last = Instant::now();
+    let mut chain = crate::audio::Chain::new(
+        rtlsdr::CURRENT_RATE.load(core::sync::atomic::Ordering::Relaxed),
+    );
 
     while is_attached() {
         apply_tune_request(pipe, ep, tuner).await;
@@ -248,6 +251,13 @@ async fn idle_pump(
         let inverted = tuner.as_ref().is_some_and(|t| t.spectrum_inverted());
         match rtlsdr::read_samples(stream, &mut buf, SAMPLE_TIMEOUT, inverted).await {
             Ok(n) if n >= spectrum::IQ_BYTES => {
+                // Audio takes every sample -- a skipped buffer is an audible
+                // gap -- while the spectrum is rate-limited.
+                if crate::audio::is_listening() {
+                    let started = crate::cycles::now();
+                    chain.process(&buf[..n]);
+                    crate::cycles::AUDIO.record(started);
+                }
                 if last.elapsed() >= spectrum_period() {
                     publish_frame(&buf[..n], tuner, inverted).await;
                     last = Instant::now();
@@ -328,6 +338,9 @@ async fn serve(
     let overruns_at_start = stream.overruns();
     let mut quiet_since = Instant::now();
     let mut last_spectrum = Instant::now();
+    let mut chain = crate::audio::Chain::new(
+        rtlsdr::CURRENT_RATE.load(core::sync::atomic::Ordering::Relaxed),
+    );
     let mut stalls = 0u32;
     // Buffers discarded because the client could not take them in time.
     let mut dropped_buffers = 0u32;
@@ -394,6 +407,11 @@ async fn serve(
             Ok(n) => {
                 quiet_since = Instant::now();
 
+                if crate::audio::is_listening() && n >= spectrum::IQ_BYTES {
+                    let started = crate::cycles::now();
+                    chain.process(&samples[..n]);
+                    crate::cycles::AUDIO.record(started);
+                }
                 if last_spectrum.elapsed() >= spectrum_period() && n >= spectrum::IQ_BYTES {
                     publish_frame(&samples[..n], tuner, inverted).await;
                     last_spectrum = Instant::now();

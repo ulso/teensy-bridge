@@ -45,6 +45,7 @@ use embassy_time::{Duration, Instant, Timer};
 use static_cell::StaticCell;
 use teensy4_bsp as bsp;
 
+mod audio;
 mod cycles;
 mod debug_server;
 mod diag;
@@ -280,6 +281,16 @@ async fn clock_check(_spawner: Spawner) {
             path_calls,
             cycles::permille(fft_cycles + path_cycles, window_ms),
         );
+
+        let (audio_cycles, audio_calls) = cycles::AUDIO.take();
+        if audio_calls > 0 {
+            defmt::info!(
+                "audio cpu: {=u64}/1000 ({=u32} buffers, {=u64}us each)",
+                cycles::permille(audio_cycles, window_ms),
+                audio_calls,
+                cycles::micros(audio_cycles / audio_calls as u64),
+            );
+        }
 
     }
 }

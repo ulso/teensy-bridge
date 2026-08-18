@@ -217,6 +217,54 @@ impl<const TAPS: usize> FirDecimator<TAPS> {
     }
 }
 
+/// A decimating FIR over real samples, for audio after a discriminator.
+///
+/// Wide FM has to be demodulated at a rate that contains its deviation --
+/// 75 kHz for broadcast -- and the result decimated to an audio rate
+/// afterwards. Filtering the *signal* to 48 kHz first would clip it before the
+/// discriminator saw it, which distorts rather than merely band-limits.
+pub struct RealFirDecimator<const TAPS: usize> {
+    taps: [f32; TAPS],
+    history: [f32; TAPS],
+    position: usize,
+    factor: usize,
+    countdown: usize,
+}
+
+impl<const TAPS: usize> RealFirDecimator<TAPS> {
+    pub fn new(factor: usize, cutoff: f32) -> Self {
+        let mut taps = [0.0f32; TAPS];
+        lowpass(&mut taps, cutoff);
+        Self {
+            taps,
+            history: [0.0; TAPS],
+            position: 0,
+            factor: factor.max(1),
+            countdown: factor.max(1),
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, sample: f32) -> Option<f32> {
+        self.history[self.position] = sample;
+        self.position = (self.position + 1) % TAPS;
+
+        self.countdown -= 1;
+        if self.countdown != 0 {
+            return None;
+        }
+        self.countdown = self.factor;
+
+        let mut acc = 0.0;
+        let mut index = self.position;
+        for tap in self.taps.iter() {
+            acc += self.history[index] * tap;
+            index = (index + 1) % TAPS;
+        }
+        Some(acc)
+    }
+}
+
 // ── Demodulators ────────────────────────────────────────────────────────────
 
 /// Fast two-argument arctangent.
@@ -414,6 +462,23 @@ mod tests {
             }
         }
         assert!(worst < 0.001, "stop-band tone survived at {worst}");
+    }
+
+    #[test]
+    fn the_real_decimator_matches_the_complex_one_on_real_input() {
+        // The audio stage must behave identically to the signal stage when fed
+        // real samples, or wide FM audio would be filtered differently from
+        // narrow.
+        let mut real = RealFirDecimator::<32>::new(4, 0.1);
+        let mut complex = FirDecimator::<32>::new(4, 0.1);
+        for i in 0..400 {
+            let v = libm::sinf(i as f32 * 0.05);
+            match (real.push(v), complex.push(C32::new(v, 0.0))) {
+                (Some(x), Some(y)) => assert!((x - y.re).abs() < 1e-4, "{x} vs {}", y.re),
+                (None, None) => {}
+                _ => panic!("stages disagreed on when to emit"),
+            }
+        }
     }
 
     #[test]

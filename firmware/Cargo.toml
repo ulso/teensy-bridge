@@ -31,6 +31,7 @@ embassy-usb-imxrt.workspace = true
 imxrt-usbh.workspace = true
 rtl2832 = { path = "../crates/rtl2832", features = ["defmt"] }
 spectrum = { path = "../crates/spectrum" }
+demod = { path = "../crates/demod" }
 microfft = { version = "0.6", default-features = false, features = ["size-1024"] }
 
 defmt.workspace = true

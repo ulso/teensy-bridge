@@ -58,6 +58,19 @@
   <span id="hint">or click the spectrum to tune there</span>
 </div>
 
+<div id="tuner">
+  <button id="listen">▶ Listen</button>
+  <select id="mode">
+    <option value="nfm">NFM</option>
+    <option value="wfm">WFM</option>
+    <option value="am">AM</option>
+  </select>
+  <label for="vol">vol</label>
+  <input id="vol" type="range" min="0" max="100" value="70" style="width:110px">
+  <span class="tag">offset <b id="offset">0 Hz</b></span>
+  <span id="hint">shift-click the spectrum to listen off-centre</span>
+</div>
+
 <main>
   <canvas id="trace"></canvas>
   <canvas id="fall"></canvas>
@@ -177,7 +190,15 @@ function clickToTune(canvas) {
     if (!lastRate) return;
     const r = canvas.getBoundingClientRect();
     const fraction = (ev.clientX - r.left) / r.width;
-    tune(lastCentre + (fraction - 0.5) * lastRate);
+    const delta = (fraction - 0.5) * lastRate;
+    if (ev.shiftKey) {
+      // Listen off-centre without moving the hardware: the demodulator mixes
+      // the chosen offset down to zero itself.
+      setOffset(Math.round(delta));
+    } else {
+      tune(lastCentre + delta);
+      setOffset(0);
+    }
   });
 }
 clickToTune(trace);
@@ -230,5 +251,70 @@ function connect() {
   ws.onclose = retry;
   ws.onerror = () => ws.close();
 }
+// ── Audio ──────────────────────────────────────────────────────────────────
+
+let audioCtx = null, audioWs = null, playAt = 0, gain = null;
+
+function setOffset(hz) {
+  if (socket && socket.readyState === 1) socket.send('o' + hz);
+  if (audioWs && audioWs.readyState === 1) audioWs.send('o' + hz);
+  el('offset').textContent = (Math.abs(hz) >= 1000)
+    ? (hz / 1000).toFixed(1) + ' kHz' : hz + ' Hz';
+}
+
+function sendMode() {
+  const m = el('mode').value;
+  if (audioWs && audioWs.readyState === 1) audioWs.send('m' + m);
+  if (socket && socket.readyState === 1) socket.send('m' + m);
+}
+el('mode').onchange = sendMode;
+el('vol').oninput = () => { if (gain) gain.gain.value = el('vol').value / 100; };
+
+function startAudio() {
+  // Created on a click: browsers refuse to start audio without one.
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  gain = audioCtx.createGain();
+  gain.gain.value = el('vol').value / 100;
+  gain.connect(audioCtx.destination);
+  playAt = 0;
+
+  audioWs = new WebSocket(`ws://${location.host}/audio`);
+  audioWs.binaryType = 'arraybuffer';
+  audioWs.onopen = () => {
+    el('listen').textContent = '■ Stop';
+    sendMode();
+    el('note').textContent = 'listening';
+  };
+  audioWs.onmessage = ev => {
+    const view = new DataView(ev.data);
+    const rate = view.getUint32(0, true);
+    const n = (ev.data.byteLength - 4) / 2;
+    const buf = audioCtx.createBuffer(1, n, rate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) ch[i] = view.getInt16(4 + i * 2, true) / 32768;
+
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    src.connect(gain);
+    // Scheduled back to back. If we have fallen behind -- a stalled tab, say
+    // -- restart slightly ahead rather than trying to catch up, which would
+    // play a burst of stale audio.
+    const now = audioCtx.currentTime;
+    if (playAt < now + 0.02) playAt = now + 0.06;
+    src.start(playAt);
+    playAt += buf.duration;
+  };
+  audioWs.onclose = stopAudio;
+  audioWs.onerror = () => audioWs.close();
+}
+
+function stopAudio() {
+  if (audioWs) { const w = audioWs; audioWs = null; w.close(); }
+  if (audioCtx) { audioCtx.close(); audioCtx = null; }
+  el('listen').textContent = '▶ Listen';
+}
+
+el('listen').onclick = () => audioWs ? stopAudio() : startAudio();
+
 connect();
 </script>
