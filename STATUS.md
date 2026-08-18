@@ -363,3 +363,34 @@ The shortfall at 3.2 Msps matches what was measured over raw USB before the TCP
 server existed, so it is the dongle dropping at the source rather than the
 bridge -- that rate is outside the RTL2832U's reliable range. Whatever rate a
 client selects is carried.
+
+## Verified across three hosts
+
+| Host | Client | Rate | Result |
+|---|---|---|---|
+| macOS | SDR++ | 2.4 Msps | FM with RDS, clean |
+| iPad Pro (older) | CoronaSDR | 2.048 Msps | worked; 4 dongle stalls before the fix |
+| iPhone 16 Pro | CoronaSDR | 1.024 Msps | 0 stalls, 0 overruns, 603 MB clean |
+
+The older iPad earned its keep. Being slower, it exposed a coupling between the
+network and the radio that every test on macOS hid completely: a client that
+pauses blocked the TCP write, which stopped the sample reader, which let the
+dongle's FIFO overflow and halt. Four quarter-second gaps over one session.
+Nothing on the Mac side ever showed it.
+
+After the fix the iPhone reports `0 ring overruns, 0 stalls, margin 10/10` with
+a dropped-buffer count that stops rising once the client settles. CoronaSDR's
+"Audio Buffer Low" indicator continues to show on both iOS devices while the
+board is delivering a steady, unbroken stream, so that warning is the app's own
+audio pipeline rather than the bridge.
+
+### Diagnostic note
+
+The log UART is independent of whichever machine is the USB host, so the board
+can be watched from the Mac while an iPhone or iPad drives it. That is what
+made these measurements possible and is worth keeping wired.
+
+Also: `b` puts the board into HalfKay, which enumerates on whichever host the
+*device* port is plugged into. Sending it while the board is attached to an
+iPad means the bootloader appears there and the Mac cannot flash it -- and the
+running session dies for nothing.
