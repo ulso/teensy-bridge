@@ -132,3 +132,33 @@ and is not one. Capture for 45 s or more before concluding anything about boot.
 
 `b` on the log UART enters the HalfKay bootloader via `bkpt #251`, so
 reflashing no longer needs the program button.
+
+## RTL2832U (staged bring-up, awaiting hardware)
+
+`crates/rtl2832/` holds the register encodings with 14 tests; `firmware/src/rtlsdr.rs`
+drives them. The dispatch in `usb_host.rs` routes VID 0x0bda / PID 0x2832 or
+0x2838 to the SDR path and everything else to the serial bridge.
+
+**Deliberately staged without the tuner.** The chip streams from its bulk
+endpoint whether or not the R828D is configured -- noise instead of signal, but
+at the full rate. Bringing up the demodulator alone therefore measures the
+transfer layer by itself, before any tuner code exists to be blamed for a
+shortfall or to hide one. The benchmark reports kB/s against the 4096 kB/s that
+2.048 Msps of 8-bit I/Q needs.
+
+Two encoding errors the tests caught, both of which would have failed quietly:
+
+- The sample rate range is a **gap**, not an interval. Around 450 kHz the
+  resampler ratio is exactly 0x1000_0000, which masks to zero and cannot be
+  encoded. 300--900 kHz is forbidden for that reason.
+- The demodulator write flush reads **page 0x0a, register 0x01** -- not page
+  0x01, register 0x0a. The swapped version addresses a register that exists, so
+  it would have looked like it worked.
+
+### Next
+
+1. Plug the RTL-SDR V4 into the host port and read the benchmark line.
+2. Then the R828D tuner: I2C 0x74 via the repeater, low IF (`V4_LOW_IF`), and
+   below 28.8 MHz the V4 upconverts by the crystal frequency with an inverted
+   spectrum (negate Q).
+3. Then the `rtl_tcp` server on port 1234, which is already advertised.
