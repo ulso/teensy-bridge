@@ -78,6 +78,9 @@
     <option value="nfm">NFM</option>
     <option value="wfm">WFM</option>
     <option value="am">AM</option>
+    <option value="usb">USB</option>
+    <option value="lsb">LSB</option>
+    <option value="cw">CW</option>
   </select>
   <label for="vol">vol</label>
   <input id="vol" type="range" min="0" max="100" value="70" style="width:110px">
@@ -103,7 +106,7 @@ const DB_FLOOR = -100, DB_CEIL = 0;
 // mode that is too narrow for the signal is visible rather than merely
 // audible -- narrow FM on a broadcast station sounds like distortion and
 // gives no clue that the filter, not the radio, is the problem.
-const BANDWIDTH = { nfm: 12500, wfm: 180000, am: 8000 };
+const BANDWIDTH = { nfm: 12500, wfm: 180000, am: 8000, usb: 2700, lsb: 2700, cw: 800 };
 
 // Rough band plan, used to suggest a mode on tuning. Not authoritative, and
 // always overridable -- it exists so the common cases are right by default.
@@ -219,11 +222,18 @@ function drawTrace(bins) {
   // The demodulator's passband, so a mode too narrow for the signal is
   // obvious at a glance.
   if (audioWs && lastRate) {
-    const bw = BANDWIDTH[el('mode').value] || 0;
+    const m = el('mode').value;
+    const bw = BANDWIDTH[m] || 0;
     const centreX = (0.5 + currentOffset / lastRate) * w;
-    const halfW = (bw / lastRate) * w / 2;
+    const span = (bw / lastRate) * w;
+    // A sideband sits entirely above or below the carrier, so the passband is
+    // drawn to one side rather than straddling it -- which is also the
+    // clearest way to see why picking the wrong sideband hears nothing.
+    let left = centreX - span / 2;
+    if (m === 'usb' || m === 'cw') left = centreX;
+    else if (m === 'lsb') left = centreX - span;
     tctx.fillStyle = 'rgba(63,185,80,0.13)';
-    tctx.fillRect(centreX - halfW, 0, halfW * 2, h);
+    tctx.fillRect(left, 0, span, h);
     tctx.strokeStyle = 'rgba(63,185,80,0.5)';
     tctx.beginPath();
     tctx.moveTo(centreX, 0); tctx.lineTo(centreX, h); tctx.stroke();

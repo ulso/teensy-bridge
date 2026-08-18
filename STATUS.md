@@ -653,3 +653,44 @@ saw everything working, and would have closed the issue wrongly.
 
 Verified: a 45-step throttled pan stalls the dongle three times and recovers
 from all three, ending at full frame rate.
+
+## SSB and CW (done)
+
+USB, LSB and CW, on the decimation chain the AM/FM work already built.
+
+### One detector serves all three
+
+At complex baseband the upper sideband occupies positive frequencies and the
+lower occupies negative ones, so **conjugating the input turns LSB into USB**
+and the same detector handles both. CW is narrow SSB with a pitch offset: a
+carrier tuned exactly right is silent in SSB, so it is shifted to a 700 Hz beat
+note.
+
+A plain low-pass cannot select a sideband -- it keeps both halves of a complex
+spectrum and folds them together, so every signal would be heard twice,
+mirrored. The wanted sideband is shifted to straddle zero *before* the channel
+filter, where a symmetric low-pass of half the bandwidth keeps it and rejects
+the other, then shifted back.
+
+21 host tests, including that the wrong sideband is rejected and that a carrier
+is silent in SSB but audible in CW.
+
+### The bug that made all three arrive as narrow FM
+
+The mode travels between the web task and the sample loop as an integer. The
+enum gained three variants and the integer-to-enum mapping did not, so codes
+3, 4 and 5 fell into a `_ => Nfm` default. The command was received and the
+chain reconfigured -- with the wrong mode. It presented as a demodulator that
+ignored the selector entirely.
+
+`Mode` now lives in `crates/demod` with an explicit `code`/`from_code` pair and
+a round-trip test over every variant. It moved there because the first fix put
+its test in the firmware binary, which cannot be host-tested -- a test that
+never runs is worse than no test at all.
+
+### Still to verify by ear
+
+The measurements confirm the sideband selection does something real -- USB on
+the correct side reads about five times stronger than the wrong one -- but a
+proper check needs an actual SSB or CW signal. That means HF, where the V4's
+upconverter works but the fitted AIS whip is the wrong antenna.

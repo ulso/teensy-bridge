@@ -355,6 +355,217 @@ impl Fm {
     }
 }
 
+/// Single-sideband detection, and with a pitch offset, CW.
+///
+/// # How one detector serves both sidebands
+///
+/// At complex baseband the upper sideband occupies positive frequencies and
+/// the lower occupies negative ones. Conjugating a signal mirrors its
+/// spectrum, so a lower-sideband signal becomes an upper-sideband one and the
+/// same detector handles it. That is why there is no separate LSB path.
+///
+/// # Why the filter cannot simply be a low-pass
+///
+/// A real low-pass keeps both halves of a complex spectrum, so it would pass
+/// both sidebands and they would fold on top of each other at the output. The
+/// wanted sideband is therefore shifted to straddle zero *before* filtering,
+/// where a symmetric low-pass of half the bandwidth keeps it and rejects the
+/// other, and shifted back afterwards. That shift back is what this does.
+///
+/// The pre-filter shift belongs to whatever drives the decimation, since it
+/// has to happen before the channel filter; [`Ssb::pre_shift_hz`] computes it.
+pub struct Ssb {
+    nco: Nco,
+    bandwidth: f32,
+}
+
+impl Ssb {
+    pub fn new(bandwidth_hz: f32, sample_rate: f32) -> Self {
+        let mut nco = Nco::new();
+        nco.set_frequency(bandwidth_hz / 2.0, sample_rate);
+        Self {
+            nco,
+            bandwidth: bandwidth_hz,
+        }
+    }
+
+    /// The shift to apply before the channel filter.
+    ///
+    /// `offset` is where the wanted signal sits relative to the tuned centre,
+    /// and `pitch` is the audio frequency a carrier at that offset should
+    /// produce -- zero for voice, a few hundred hertz for CW, where the point
+    /// is to hear an audible tone rather than silence.
+    ///
+    /// For the lower sideband the input is conjugated first, which negates the
+    /// offset, so the caller passes `lower` and this accounts for it.
+    pub fn pre_shift_hz(bandwidth_hz: f32, offset_hz: f32, pitch_hz: f32, lower: bool) -> f32 {
+        let effective = if lower { -offset_hz } else { offset_hz };
+        pitch_hz - effective - bandwidth_hz / 2.0
+    }
+
+    /// Conjugates when the lower sideband is wanted, turning it into the upper.
+    #[inline(always)]
+    pub fn prepare(sample: C32, lower: bool) -> C32 {
+        if lower {
+            C32::new(sample.re, -sample.im)
+        } else {
+            sample
+        }
+    }
+
+    pub fn bandwidth(&self) -> f32 {
+        self.bandwidth
+    }
+
+    /// Shifts the filtered sideband back up and takes the real part, which is
+    /// the audio.
+    #[inline]
+    pub fn demodulate(&mut self, sample: C32) -> f32 {
+        sample.mul(self.nco.next()).re
+    }
+}
+
+/// Audio sample rate the chain aims for. The achieved rate is the input rate
+/// divided by the decimation, which rarely lands exactly here.
+pub const TARGET_RATE: u32 = 48_000;
+
+/// Beat note for CW, in hertz.
+///
+/// A carrier tuned exactly right produces no audio in SSB. CW offsets it to a
+/// tone so the operator hears something; around 700 Hz sits where the ear
+/// discriminates well and is comfortable over a long session.
+pub const CW_PITCH_HZ: f32 = 700.0;
+
+/// What the detector should do with the signal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Nfm,
+    Wfm,
+    Am,
+    Usb,
+    Lsb,
+    Cw,
+}
+
+impl Mode {
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "nfm" => Mode::Nfm,
+            "wfm" => Mode::Wfm,
+            "am" => Mode::Am,
+            "usb" => Mode::Usb,
+            "lsb" => Mode::Lsb,
+            "cw" => Mode::Cw,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Nfm => "nfm",
+            Mode::Wfm => "wfm",
+            Mode::Am => "am",
+            Mode::Usb => "usb",
+            Mode::Lsb => "lsb",
+            Mode::Cw => "cw",
+        }
+    }
+
+    /// Stable code for carrying a mode through an atomic between tasks.
+    ///
+    /// Written out rather than using `as u32`, so adding a variant fails to
+    /// compile here instead of defaulting silently. Extending the enum without
+    /// extending the reverse mapping is exactly how USB, LSB and CW first
+    /// reached the detector as narrow FM: the command arrived, the chain
+    /// reconfigured, and the mode was wrong.
+    pub fn code(self) -> u32 {
+        match self {
+            Mode::Nfm => 0,
+            Mode::Wfm => 1,
+            Mode::Am => 2,
+            Mode::Usb => 3,
+            Mode::Lsb => 4,
+            Mode::Cw => 5,
+        }
+    }
+
+    pub fn from_code(code: u32) -> Self {
+        match code {
+            1 => Mode::Wfm,
+            2 => Mode::Am,
+            3 => Mode::Usb,
+            4 => Mode::Lsb,
+            5 => Mode::Cw,
+            _ => Mode::Nfm,
+        }
+    }
+
+    /// Channel bandwidth.
+    pub fn bandwidth_hz(self) -> f32 {
+        match self {
+            Mode::Nfm => 12_500.0,
+            Mode::Wfm => 180_000.0,
+            Mode::Am => 8_000.0,
+            // Enough for speech; narrower sounds muffled, wider lets the
+            // neighbouring signal in, which on a crowded band is worse.
+            Mode::Usb | Mode::Lsb => 2_700.0,
+            // Narrow enough to pull one signal out of a crowd, which is why
+            // CW works at levels voice cannot.
+            Mode::Cw => 800.0,
+        }
+    }
+
+    /// The rate the detector runs at.
+    ///
+    /// Wide FM must be demodulated above its deviation; at an audio rate the
+    /// channel filter would clip the signal before the discriminator saw it,
+    /// which distorts rather than band-limits.
+    pub fn if_rate_hz(self) -> u32 {
+        match self {
+            Mode::Wfm => 240_000,
+            _ => TARGET_RATE,
+        }
+    }
+
+    pub fn deviation_hz(self) -> f32 {
+        match self {
+            Mode::Wfm => 75_000.0,
+            _ => 5_000.0,
+        }
+    }
+
+    pub fn is_ssb(self) -> bool {
+        matches!(self, Mode::Usb | Mode::Lsb | Mode::Cw)
+    }
+
+    /// Whether the wanted sideband lies below the carrier.
+    pub fn is_lower(self) -> bool {
+        matches!(self, Mode::Lsb)
+    }
+
+    pub fn pitch_hz(self) -> f32 {
+        match self {
+            Mode::Cw => CW_PITCH_HZ,
+            _ => 0.0,
+        }
+    }
+
+    /// Output scaling.
+    ///
+    /// A discriminator can swing a full half-turn of phase on noise, well past
+    /// what a real signal uses, so FM is scaled with headroom. Sideband output
+    /// is the signal itself rather than a detector's full-scale swing and
+    /// needs far more.
+    pub fn gain(self) -> f32 {
+        match self {
+            Mode::Wfm => 5_000.0,
+            Mode::Nfm => 8_000.0,
+            Mode::Am => 16_000.0,
+            Mode::Usb | Mode::Lsb | Mode::Cw => 20_000.0,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,6 +758,151 @@ mod tests {
             b = down.demodulate(s);
         }
         assert!(a > 0.0 && b < 0.0, "signs wrong: {a} and {b}");
+    }
+
+    /// Estimates the dominant frequency of a real signal by counting how often
+    /// it crosses zero going upward.
+    fn dominant_hz(samples: &[f32], rate: f32) -> f32 {
+        let mut crossings = 0;
+        for pair in samples.windows(2) {
+            if pair[0] <= 0.0 && pair[1] > 0.0 {
+                crossings += 1;
+            }
+        }
+        crossings as f32 * rate / samples.len() as f32
+    }
+
+    /// Runs a tone at `signal_hz` through the SSB chain and returns the audio
+    /// frequency it produces.
+    fn ssb_audio_hz(signal_hz: f32, offset_hz: f32, pitch_hz: f32, lower: bool) -> f32 {
+        const BW: f32 = 2_700.0;
+        let mut pre = Nco::new();
+        pre.set_frequency(Ssb::pre_shift_hz(BW, offset_hz, pitch_hz, lower), RATE);
+        let mut filter = FirDecimator::<64>::new(1, BW / 2.0 / RATE);
+        let mut ssb = Ssb::new(BW, RATE);
+
+        let mut out = Vec::new();
+        for s in tone(signal_hz, RATE, 8192) {
+            let prepared = Ssb::prepare(s, lower);
+            let shifted = prepared.mul(pre.next());
+            if let Some(filtered) = filter.push(shifted) {
+                out.push(ssb.demodulate(filtered));
+            }
+        }
+        // Skip the filter transient.
+        dominant_hz(&out[256..], RATE)
+    }
+
+    #[test]
+    fn every_mode_survives_the_round_trip_through_an_integer() {
+        // The mode travels between tasks as an integer. A variant missing from
+        // the reverse mapping silently becomes narrow FM, which presents as a
+        // demodulator that ignores the mode selector entirely.
+        for mode in [Mode::Nfm, Mode::Wfm, Mode::Am, Mode::Usb, Mode::Lsb, Mode::Cw] {
+            assert_eq!(Mode::from_code(mode.code()), mode, "{mode:?} did not round-trip");
+            assert_eq!(Mode::from_name(mode.name()), Some(mode), "{mode:?} name");
+        }
+    }
+
+    #[test]
+    fn mode_codes_are_distinct() {
+        let modes = [Mode::Nfm, Mode::Wfm, Mode::Am, Mode::Usb, Mode::Lsb, Mode::Cw];
+        for (i, a) in modes.iter().enumerate() {
+            for b in &modes[i + 1..] {
+                assert_ne!(a.code(), b.code(), "{a:?} and {b:?} share a code");
+            }
+        }
+    }
+
+    #[test]
+    fn sideband_modes_are_narrow_and_fm_is_not() {
+        // A sideband filter wider than a few kilohertz admits the neighbouring
+        // signal; a wide-FM filter narrower than the deviation clips it.
+        assert!(Mode::Usb.bandwidth_hz() < 4_000.0);
+        assert!(Mode::Cw.bandwidth_hz() < Mode::Usb.bandwidth_hz());
+        assert!(Mode::Wfm.bandwidth_hz() > 2.0 * Mode::Wfm.deviation_hz());
+        assert!(Mode::Wfm.if_rate_hz() as f32 > 2.0 * Mode::Wfm.deviation_hz());
+    }
+
+    #[test]
+    fn only_cw_has_a_pitch_and_only_lsb_is_lower() {
+        assert_eq!(Mode::Cw.pitch_hz(), CW_PITCH_HZ);
+        assert_eq!(Mode::Usb.pitch_hz(), 0.0);
+        assert!(Mode::Lsb.is_lower());
+        assert!(!Mode::Usb.is_lower() && !Mode::Cw.is_lower());
+        for m in [Mode::Usb, Mode::Lsb, Mode::Cw] {
+            assert!(m.is_ssb(), "{m:?}");
+        }
+        for m in [Mode::Nfm, Mode::Wfm, Mode::Am] {
+            assert!(!m.is_ssb(), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn upper_sideband_maps_frequency_above_the_carrier_to_audio() {
+        // A tone 1 kHz above where the receiver is set must come out at 1 kHz.
+        let audio = ssb_audio_hz(1_000.0, 0.0, 0.0, false);
+        assert!((audio - 1_000.0).abs() < 60.0, "got {audio} Hz");
+
+        let audio = ssb_audio_hz(2_000.0, 0.0, 0.0, false);
+        assert!((audio - 2_000.0).abs() < 80.0, "got {audio} Hz");
+    }
+
+    #[test]
+    fn lower_sideband_maps_frequency_below_the_carrier_to_audio() {
+        // The mirror image: a tone 1 kHz *below* gives 1 kHz of audio, and the
+        // conjugation is what makes one detector serve both.
+        let audio = ssb_audio_hz(-1_000.0, 0.0, 0.0, true);
+        assert!((audio - 1_000.0).abs() < 60.0, "got {audio} Hz");
+    }
+
+    #[test]
+    fn the_wrong_sideband_is_rejected() {
+        // A tone on the unwanted side must not appear. Without the pre-shift
+        // and half-bandwidth filter both sidebands fold together and every
+        // signal is heard twice, mirrored.
+        let wanted = ssb_audio_hz(1_000.0, 0.0, 0.0, false);
+        assert!(wanted > 800.0, "wanted sideband missing: {wanted}");
+
+        // Same tone, but asking for the lower sideband: it is on the wrong
+        // side and should produce little.
+        const BW: f32 = 2_700.0;
+        let mut pre = Nco::new();
+        pre.set_frequency(Ssb::pre_shift_hz(BW, 0.0, 0.0, true), RATE);
+        let mut filter = FirDecimator::<64>::new(1, BW / 2.0 / RATE);
+        let mut ssb = Ssb::new(BW, RATE);
+        let mut worst: f32 = 0.0;
+        let mut n = 0;
+        for s in tone(1_000.0, RATE, 8192) {
+            let prepared = Ssb::prepare(s, true);
+            if let Some(f) = filter.push(prepared.mul(pre.next())) {
+                n += 1;
+                if n > 256 {
+                    worst = worst.max(ssb.demodulate(f).abs());
+                }
+            }
+        }
+        assert!(worst < 0.1, "wrong sideband leaked at {worst}");
+    }
+
+    #[test]
+    fn cw_puts_a_carrier_at_the_chosen_pitch() {
+        // A carrier exactly on frequency is silent in SSB. CW offsets it to an
+        // audible tone, which is the whole point -- without it, tuning a CW
+        // signal correctly makes it disappear.
+        let silent = ssb_audio_hz(0.0, 0.0, 0.0, false);
+        assert!(silent < 60.0, "carrier should be near silent, got {silent} Hz");
+
+        let audible = ssb_audio_hz(0.0, 0.0, 700.0, false);
+        assert!((audible - 700.0).abs() < 60.0, "got {audible} Hz, wanted 700");
+    }
+
+    #[test]
+    fn an_offset_signal_still_lands_at_the_right_pitch() {
+        // Listening off-centre must not change the audio frequency: a signal
+        // 5 kHz up, selected by offset, sounds the same as one on centre.
+        let audio = ssb_audio_hz(5_000.0 + 800.0, 5_000.0, 0.0, false);
+        assert!((audio - 800.0).abs() < 60.0, "got {audio} Hz");
     }
 
     #[test]

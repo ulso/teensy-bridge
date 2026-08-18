@@ -15,95 +15,19 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use demod::{Am, FirDecimator, Fm, Nco, RealFirDecimator};
+pub use demod::Mode;
+use demod::{Am, FirDecimator, Fm, Nco, RealFirDecimator, Ssb, TARGET_RATE};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 
 /// Samples per block.
 pub const BLOCK: usize = 480;
 
-/// Nominal output rate. The real rate is the input rate divided by the chosen
-/// decimation, which rarely lands exactly here -- the browser is told the
-/// actual figure and resamples.
-pub const TARGET_RATE: u32 = 48_000;
-
 /// Taps per stage. The first runs at a high rate so it is kept short; the
 /// second does the sharp channel filtering, where samples are cheap.
 const STAGE1_TAPS: usize = 32;
 const STAGE2_TAPS: usize = 64;
 const AUDIO_TAPS: usize = 32;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Mode {
-    Nfm,
-    Wfm,
-    Am,
-}
-
-impl Mode {
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "nfm" => Some(Mode::Nfm),
-            "wfm" => Some(Mode::Wfm),
-            "am" => Some(Mode::Am),
-            _ => None,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Mode::Nfm => "nfm",
-            Mode::Wfm => "wfm",
-            Mode::Am => "am",
-        }
-    }
-
-    /// Channel bandwidth, which sets the signal filter's cutoff.
-    fn bandwidth_hz(self) -> f32 {
-        match self {
-            Mode::Nfm => 12_500.0,
-            // 75 kHz deviation, so the signal filter must pass it undamaged.
-            Mode::Wfm => 180_000.0,
-            Mode::Am => 8_000.0,
-        }
-    }
-
-    /// The rate the discriminator runs at.
-    ///
-    /// Wide FM must be demodulated above its deviation. At an audio rate the
-    /// channel filter would clip the signal before the discriminator saw it,
-    /// which distorts rather than band-limits. Narrow modes fit within the
-    /// audio rate and need no extra stage.
-    fn if_rate_hz(self) -> u32 {
-        match self {
-            Mode::Wfm => 240_000,
-            _ => TARGET_RATE,
-        }
-    }
-
-    fn deviation_hz(self) -> f32 {
-        match self {
-            Mode::Wfm => 75_000.0,
-            _ => 5_000.0,
-        }
-    }
-
-    /// Output scaling.
-    ///
-    /// A discriminator can swing to a full half-turn of phase on noise, which
-    /// is well beyond the deviation a real signal uses. Scaling so that full
-    /// deviation reaches full scale therefore clips on every noise spike --
-    /// measured as a crest factor of 27 with the peak pegged. These leave
-    /// headroom above nominal deviation instead, and the listener has a volume
-    /// control for the rest.
-    fn gain(self) -> f32 {
-        match self {
-            Mode::Wfm => 5_000.0,
-            Mode::Nfm => 8_000.0,
-            Mode::Am => 16_000.0,
-        }
-    }
-}
 
 /// One block of audio, with the rate needed to play it.
 #[derive(Clone, Copy)]
@@ -131,16 +55,12 @@ pub fn is_listening() -> bool {
 }
 
 pub fn set_mode(mode: Mode) {
-    MODE.store(mode as u32, Ordering::Release);
+    MODE.store(mode.code(), Ordering::Release);
     DIRTY.store(true, Ordering::Release);
 }
 
 pub fn mode() -> Mode {
-    match MODE.load(Ordering::Acquire) {
-        1 => Mode::Wfm,
-        2 => Mode::Am,
-        _ => Mode::Nfm,
-    }
+    Mode::from_code(MODE.load(Ordering::Acquire))
 }
 
 /// Offset from the tuned centre, in hertz, of the signal to listen to.
@@ -170,6 +90,7 @@ pub struct Chain {
     audio: RealFirDecimator<AUDIO_TAPS>,
     am: Am,
     fm: Fm,
+    ssb: Ssb,
     mode: Mode,
     input_rate: u32,
     if_rate: u32,
@@ -187,6 +108,7 @@ impl Chain {
             audio: RealFirDecimator::new(1, 0.25),
             am: Am::new(),
             fm: Fm::new(5_000.0, TARGET_RATE as f32),
+            ssb: Ssb::new(2_700.0, TARGET_RATE as f32),
             mode: Mode::Nfm,
             input_rate,
             if_rate: TARGET_RATE,
@@ -223,7 +145,12 @@ impl Chain {
         self.stage1 = FirDecimator::new(first, (0.45 / first as f32).min(0.45));
 
         // Never wider than the IF rate can carry, whatever the mode asks for.
-        let bandwidth = self.mode.bandwidth_hz().min(self.if_rate as f32 * 0.45);
+        // Sideband modes filter at *half* the bandwidth: the wanted sideband
+        // has been shifted to straddle zero, so it occupies plus and minus
+        // half, and a wider filter would readmit the other sideband.
+        let wanted = self.mode.bandwidth_hz();
+        let wanted = if self.mode.is_ssb() { wanted / 2.0 } else { wanted };
+        let bandwidth = wanted.min(self.if_rate as f32 * 0.45);
         self.stage2 = FirDecimator::new(second, (bandwidth / intermediate).min(0.45));
 
         // Audio stage, needed only when the IF runs above the audio rate.
@@ -235,7 +162,22 @@ impl Chain {
 
         self.fm = Fm::new(self.mode.deviation_hz(), self.if_rate as f32);
         self.am = Am::new();
-        self.nco.set_frequency(-(offset() as f32), input_rate as f32);
+        self.ssb = Ssb::new(self.mode.bandwidth_hz(), self.if_rate as f32);
+
+        // Sideband work needs the wanted half shifted across zero *before* the
+        // channel filter, since a symmetric low-pass would otherwise keep both
+        // halves and fold them together.
+        let shift = if self.mode.is_ssb() {
+            Ssb::pre_shift_hz(
+                self.mode.bandwidth_hz(),
+                offset() as f32,
+                self.mode.pitch_hz(),
+                self.mode.is_lower(),
+            )
+        } else {
+            -(offset() as f32)
+        };
+        self.nco.set_frequency(shift, input_rate as f32);
         self.filled = 0;
 
         defmt::info!(
@@ -260,8 +202,11 @@ impl Chain {
             self.reconfigure(self.input_rate);
         }
 
+        let lower = self.mode.is_lower();
         for pair in iq.chunks_exact(2) {
-            let sample = demod::from_iq(pair[0], pair[1]);
+            // Conjugated for the lower sideband, which mirrors the spectrum
+            // and turns it into an upper-sideband problem.
+            let sample = Ssb::prepare(demod::from_iq(pair[0], pair[1]), lower);
             let mixed = sample.mul(self.nco.next());
 
             let Some(first) = self.stage1.push(mixed) else {
@@ -274,6 +219,7 @@ impl Chain {
             let discriminated = match self.mode {
                 Mode::Am => self.am.demodulate(second),
                 Mode::Nfm | Mode::Wfm => self.fm.demodulate(second),
+                Mode::Usb | Mode::Lsb | Mode::Cw => self.ssb.demodulate(second),
             };
             let Some(audio) = self.audio.push(discriminated) else {
                 continue;
@@ -299,3 +245,4 @@ impl Chain {
         }
     }
 }
+
