@@ -308,3 +308,38 @@ window, so a stall reads as zero.
   three observations. `AUTO_RESET_ON_LINK_FAILURE` currently hides it -- and
   note that harness was built for a different bug that turned out to be a
   misdiagnosis, so it should not be taken as evidence of anything.
+
+## Gain slider killed the stream (fixed)
+
+Real use found this before any test did: FM broadcast received in SDR++ at
+103.3 MHz, then moving the gain slider back and forth stopped everything.
+
+Reproduced by sending gain commands the way a slider drag does. A gentle drag
+(40 changes, 50 ms apart) survived; 200 back-to-back did not, dropping the
+stream to 140 kB/s and then to zero.
+
+The board's own report was the diagnostic: **0 kB/s, 0 ring overruns, margin
+10/10.** A healthy, fully armed ring with nothing arriving means the fault is
+upstream of the host -- the dongle had stopped. Each command costs about nine
+control transfers, and hundreds of them starve the sample reader until the
+chip's FIFO overflows and it halts.
+
+Two fixes:
+
+- **Commands are coalesced.** Every command waiting is collapsed to the last
+  value of each setting before any of it reaches the tuner, so a slider drag
+  becomes one gain write instead of hundreds. The intermediate values are stale
+  by the time they are read anyway.
+- **A stalled dongle is restarted.** No samples for 250 ms means the chip has
+  stopped, not that the band is quiet -- the radio has no idea whether anyone
+  is listening. The FIFO is flushed and the ring re-armed, turning a permanent
+  session death into a glitch. Stalls are counted and reported.
+
+A third bug fell out of the same work: switching to manual gain mode called
+`set_gain_manual(0)`, jamming the gain to minimum. A client that toggles the
+mode before sending a gain value would go silent -- which may well be what was
+seen. Mode changes now hold the current gain and wait for the value.
+
+Verified: 200 rapid gain commands 4051 kB/s, 20 mode toggles 3897 kB/s, 100
+rapid retunes 4016 kB/s, all with zero overruns and zero stalls, where the
+first two previously gave 140 and 0.

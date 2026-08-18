@@ -29,6 +29,53 @@ pub const PORT: u16 = 1234;
 /// How long to wait for samples before checking the client again.
 const SAMPLE_TIMEOUT: Duration = Duration::from_millis(20);
 
+/// Silence from the dongle that means it has stopped rather than gone quiet.
+///
+/// At any supported rate samples arrive every millisecond or so, and the radio
+/// never genuinely pauses -- it has no idea whether anyone is listening. This
+/// much silence means the chip has stopped, which it does when its FIFO
+/// overflows.
+const STALL_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// The last value seen for each setting in one batch of commands.
+///
+/// A slider drag sends a command per pixel of travel. Applying each one costs
+/// about nine control transfers, and doing that hundreds of times starves the
+/// sample reader badly enough that the dongle's FIFO overflows and it stops
+/// sending -- which is how a gain adjustment killed a working session. Only
+/// the final value of each setting is worth applying; the intermediate ones
+/// are already stale by the time they are read.
+#[derive(Default)]
+struct Batch {
+    freq: Option<u32>,
+    sample_rate: Option<u32>,
+    gain_mode_manual: Option<bool>,
+    gain_tenth_db: Option<i16>,
+    gain_index: Option<u32>,
+}
+
+impl Batch {
+    fn fold(&mut self, cmd: proto::Command) {
+        use proto::Command::*;
+        match cmd {
+            SetCenterFreq(hz) => self.freq = Some(hz),
+            SetSampleRate(hz) => self.sample_rate = Some(hz),
+            SetGainMode(manual) => self.gain_mode_manual = Some(manual),
+            SetGain(tenth) => self.gain_tenth_db = Some(tenth as i16),
+            SetGainByIndex(i) => self.gain_index = Some(i),
+            other => defmt::info!("rtl_tcp: ignoring {}", other),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.freq.is_none()
+            && self.sample_rate.is_none()
+            && self.gain_mode_manual.is_none()
+            && self.gain_tenth_db.is_none()
+            && self.gain_index.is_none()
+    }
+}
+
 /// Serves one client at a time until the dongle is unplugged.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
@@ -127,39 +174,63 @@ async fn serve(
     let mut reported = Instant::now();
     let mut sent_at_report = 0u64;
     let overruns_at_start = stream.overruns();
+    let mut quiet_since = Instant::now();
+    let mut stalls = 0u32;
 
     loop {
         if !is_attached() || !socket.may_send() {
             break;
         }
 
-        // Commands, if any are waiting. Checked without blocking: the sample
-        // stream must not stall behind a client that sends nothing.
-        if socket.may_recv() {
-            let ready = select(socket.wait_read_ready(), Timer::after(Duration::from_micros(1))).await;
-            if matches!(ready, Either::First(())) {
-                match socket.read(&mut pending[pending_len..]).await {
-                    Ok(0) => {}
-                    Ok(n) => {
-                        pending_len += n;
-                        // TCP splits wherever it likes, so a command may arrive
-                        // in pieces; act only on a whole one.
-                        if pending_len >= proto::COMMAND_LEN {
-                            if let Some(cmd) = proto::parse_command(&pending) {
-                                apply(cmd, pipe, ep, tuner).await;
-                            }
-                            pending_len = 0;
-                        }
-                    }
-                    Err(_) => break,
-                }
+        // Every command that is waiting, collapsed to the last value of each
+        // setting before any of it touches the tuner.
+        let mut batch = Batch::default();
+        while socket.may_recv() {
+            let ready =
+                select(socket.wait_read_ready(), Timer::after(Duration::from_micros(1))).await;
+            if !matches!(ready, Either::First(())) {
+                break;
             }
+            match socket.read(&mut pending[pending_len..]).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    pending_len += n;
+                    // TCP splits wherever it likes, so a command may arrive in
+                    // pieces; act only on a whole one.
+                    if pending_len >= proto::COMMAND_LEN {
+                        if let Some(cmd) = proto::parse_command(&pending) {
+                            batch.fold(cmd);
+                        }
+                        pending_len = 0;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+        if !batch.is_empty() {
+            apply(&batch, pipe, ep, tuner).await;
         }
 
         let inverted = tuner.as_ref().is_some_and(|t| t.spectrum_inverted());
         match rtlsdr::read_samples(stream, &mut samples, SAMPLE_TIMEOUT, inverted).await {
-            Ok(0) => {}
+            Ok(0) => {
+                // The dongle has stopped, not paused. Flushing its FIFO and
+                // re-arming the ring is what restarts it; without this a single
+                // hiccup ends the session permanently, with the client still
+                // connected and receiving nothing.
+                if quiet_since.elapsed() > STALL_TIMEOUT {
+                    defmt::warn!("rtl_tcp: no samples for {=u64} ms, restarting the dongle",
+                        quiet_since.elapsed().as_millis());
+                    if rtlsdr::reset_buffer(pipe, ep).await.is_err() {
+                        break;
+                    }
+                    stream.start(ep, 1, max_packet_size);
+                    stalls += 1;
+                    quiet_since = Instant::now();
+                }
+            }
             Ok(n) => {
+                quiet_since = Instant::now();
                 if socket.write_all(&samples[..n]).await.is_err() {
                     break;
                 }
@@ -179,10 +250,11 @@ async fn serve(
         if reported.elapsed() >= Duration::from_secs(5) {
             let window_ms = reported.elapsed().as_millis().max(1);
             defmt::info!(
-                "rtl_tcp: {=u64} kB/s now, {=u64} bytes total, {=u32} ring overruns, margin {=u32}/10",
+                "rtl_tcp: {=u64} kB/s now, {=u64} bytes total, {=u32} ring overruns, {=u32} dongle stalls, margin {=u32}/10",
                 (sent - sent_at_report) / window_ms,
                 sent,
                 stream.overruns() - overruns_at_start,
+                stalls,
                 stream.margin_tenths()
             );
             reported = Instant::now();
@@ -193,11 +265,12 @@ async fn serve(
     let ms = start.elapsed().as_millis().max(1);
     let dropped = stream.overruns() - overruns_at_start;
     defmt::info!(
-        "rtl_tcp: session ended, {=u64} bytes in {=u64} ms ({=u64} kB/s), {=u32} overruns",
+        "rtl_tcp: session ended, {=u64} bytes in {=u64} ms ({=u64} kB/s), {=u32} overruns, {=u32} stalls",
         sent,
         ms,
         sent / ms,
-        dropped
+        dropped,
+        stalls
     );
     if dropped > 0 {
         defmt::warn!(
@@ -207,62 +280,62 @@ async fn serve(
     }
 }
 
-/// Acts on one command.
+/// Applies one batch of settings.
+///
+/// Ordering is deliberate: rate before frequency, because changing the rate
+/// resets the demodulator, and gain last so it survives both.
 async fn apply(
-    cmd: proto::Command,
+    batch: &Batch,
     pipe: &mut ControlPipe<2>,
     ep: Endpoint,
     tuner: &mut Option<Tuner>,
 ) {
-    use proto::Command::*;
-
-    match cmd {
-        SetCenterFreq(hz) => {
-            if let Some(t) = tuner.as_mut() {
-                match t.set_frequency(pipe, ep, hz).await {
-                    Ok(true) => {}
-                    Ok(false) => defmt::warn!("rtl_tcp: PLL did not lock at {=u32} Hz", hz),
-                    Err(e) => defmt::warn!("rtl_tcp: tuning failed: {}", e),
-                }
-            }
-        }
-        SetSampleRate(hz) => match rtlsdr::set_sample_rate(pipe, ep, hz).await {
+    if let Some(hz) = batch.sample_rate {
+        match rtlsdr::set_sample_rate(pipe, ep, hz).await {
             Ok(actual) => defmt::info!("rtl_tcp: sample rate {=u32} Hz", actual),
             Err(e) => defmt::warn!("rtl_tcp: sample rate {=u32} rejected: {}", hz, e),
-        },
-        SetGainMode(manual) => {
-            if let Some(t) = tuner.as_mut() {
-                let r = if manual {
-                    // The client will follow with an explicit gain; this only
-                    // takes the AGC out of the loop.
-                    t.set_gain_manual(pipe, ep, 0).await.map(|_| ())
-                } else {
-                    t.set_gain_auto(pipe, ep).await
-                };
-                if let Err(e) = r {
-                    defmt::warn!("rtl_tcp: gain mode failed: {}", e);
-                }
+        }
+    }
+
+    if let Some(hz) = batch.freq {
+        if let Some(t) = tuner.as_mut() {
+            match t.set_frequency(pipe, ep, hz).await {
+                Ok(true) => {}
+                Ok(false) => defmt::warn!("rtl_tcp: PLL did not lock at {=u32} Hz", hz),
+                Err(e) => defmt::warn!("rtl_tcp: tuning failed: {}", e),
             }
         }
-        SetGain(tenth_db) => {
-            if let Some(t) = tuner.as_mut() {
-                if let Err(e) = t.set_gain_manual(pipe, ep, tenth_db as i16).await {
-                    defmt::warn!("rtl_tcp: gain failed: {}", e);
-                }
+    }
+
+    let Some(t) = tuner.as_mut() else { return };
+
+    // A mode change on its own only decides who controls gain. When an
+    // explicit gain came in the same batch, that value settles it -- switching
+    // to manual mode by itself must not jam the gain to minimum, which is what
+    // silenced the receiver when a client toggled the mode.
+    let explicit_gain = batch.gain_tenth_db.or_else(|| {
+        batch.gain_index.map(|i| {
+            let gains = &rtl2832::r82xx::SUPPORTED_GAINS;
+            gains[(i as usize).min(gains.len() - 1)]
+        })
+    });
+
+    match (batch.gain_mode_manual, explicit_gain) {
+        (Some(false), _) => {
+            if let Err(e) = t.set_gain_auto(pipe, ep).await {
+                defmt::warn!("rtl_tcp: gain mode failed: {}", e);
             }
         }
-        SetGainByIndex(index) => {
-            if let Some(t) = tuner.as_mut() {
-                let gains = &rtl2832::r82xx::SUPPORTED_GAINS;
-                let tenth = gains[(index as usize).min(gains.len() - 1)];
-                if let Err(e) = t.set_gain_manual(pipe, ep, tenth).await {
-                    defmt::warn!("rtl_tcp: gain by index failed: {}", e);
-                }
+        (_, Some(tenth)) => {
+            if let Err(e) = t.set_gain_manual(pipe, ep, tenth).await {
+                defmt::warn!("rtl_tcp: gain failed: {}", e);
             }
         }
-        // Accepted and ignored: acting on some of these would need code that
-        // does not exist yet, and dropping the connection over them would be
-        // worse than carrying on at the current setting.
-        other => defmt::info!("rtl_tcp: ignoring {}", other),
+        (Some(true), None) => {
+            // Manual requested with no value yet. Hold the current gain rather
+            // than dropping to zero; the client's gain command follows.
+            defmt::info!("rtl_tcp: manual gain mode, holding current gain");
+        }
+        (None, None) => {}
     }
 }
