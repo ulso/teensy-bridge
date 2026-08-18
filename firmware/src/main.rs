@@ -47,6 +47,7 @@ use teensy4_bsp as bsp;
 
 mod debug_server;
 mod diag;
+mod rtlsdr;
 mod serial_bridge;
 mod serial_cmd;
 mod services;

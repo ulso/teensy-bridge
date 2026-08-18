@@ -6,6 +6,7 @@ members = [
     "crates/embassy-time-imxrt",
     "crates/embassy-usb-imxrt",
     "crates/imxrt-usbh",
+    "crates/rtl2832",
 ]
 
 [workspace.package]

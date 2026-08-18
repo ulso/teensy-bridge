@@ -1000,6 +1000,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
+name = "rtl2832"
+version = "0.1.0"
+dependencies = [
+ "defmt",
+]
+
+[[package]]
 name = "rustc_version"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1177,6 +1184,7 @@ dependencies = [
  "imxrt-hal",
  "imxrt-ral",
  "imxrt-usbh",
+ "rtl2832",
  "static_cell",
  "teensy4-bsp",
 ]

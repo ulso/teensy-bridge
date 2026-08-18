@@ -262,7 +262,27 @@ pub async fn run(
                                         } else {
                                             defmt::info!("configuration {=u8} selected", cfg.value);
 
-                                            if let Some(iface) = cfg.data_interface {
+                                            if crate::rtlsdr::is_rtlsdr(
+                                                info.vendor_id,
+                                                info.product_id,
+                                            ) {
+                                                // The SDR path does its own
+                                                // endpoint setup: the sample
+                                                // endpoint is fixed at 0x81
+                                                // and the chip has to be
+                                                // configured before it will
+                                                // produce anything.
+                                                run_rtlsdr(
+                                                    &mut pipe,
+                                                    endpoint,
+                                                    &mut stream,
+                                                    cfg.data_interface
+                                                        .and_then(|i| i.bulk_in)
+                                                        .map(|e| e.max_packet_size)
+                                                        .unwrap_or(512),
+                                                )
+                                                .await;
+                                            } else if let Some(iface) = cfg.data_interface {
                                                 // Configure once: the queue
                                                 // heads track the data toggles
                                                 // from here on.
@@ -381,6 +401,27 @@ async fn open_cdc_acm(host: &mut Host, pipe: &mut ControlPipe<2>, endpoint: Endp
 /// leaves the descriptor active while the controller retries, which is
 /// indistinguishable from a schedule that never ran. Only a reply that comes
 /// back distinguishes the two, which is why this writes first.
+/// Brings up an RTL-SDR and measures what the transfer layer sustains.
+///
+/// The tuner is not configured, so the samples are noise. That is the point:
+/// the chip streams at the full rate regardless, so this measures the transfer
+/// layer alone, before any tuner code exists to be blamed or to hide a
+/// shortfall.
+async fn run_rtlsdr(
+    pipe: &mut ControlPipe<2>,
+    endpoint: Endpoint,
+    stream: &mut imxrt_usbh::StreamPipe<2>,
+    max_packet_size: u16,
+) {
+    match crate::rtlsdr::start(pipe, endpoint, stream, endpoint, max_packet_size).await {
+        Ok(rate) => {
+            defmt::info!("RTL2832U ready at {=u32} Hz, benchmarking", rate);
+            crate::rtlsdr::benchmark(stream, embassy_time::Duration::from_secs(5)).await;
+        }
+        Err(e) => defmt::error!("RTL2832U init failed: {}", e),
+    }
+}
+
 async fn probe_bulk(bulk: &mut BulkPipe<2>, stream: &mut imxrt_usbh::StreamPipe<2>) {
     // "AT" is the BleuIO's identify command; a CDC device that does not speak
     // AT simply will not answer, which is a legitimate outcome.

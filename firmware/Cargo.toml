@@ -29,6 +29,7 @@ bridge-core.workspace = true
 embassy-time-imxrt.workspace = true
 embassy-usb-imxrt.workspace = true
 imxrt-usbh.workspace = true
+rtl2832 = { path = "../crates/rtl2832", features = ["defmt"] }
 
 defmt.workspace = true
 defmt-serial.workspace = true
