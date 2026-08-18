@@ -189,7 +189,7 @@ pub async fn run(
         let accepted = select(
             socket.accept(PORT),
             select(
-                idle_pump(stream, pipe, ep, tuner, &is_attached),
+                idle_pump(stream, pipe, ep, tuner, max_packet_size, &is_attached),
                 wait_detached(&is_attached),
             ),
         )
@@ -237,6 +237,7 @@ async fn idle_pump(
     pipe: &mut ControlPipe<2>,
     ep: Endpoint,
     tuner: &mut Option<Tuner>,
+    max_packet_size: u16,
     is_attached: &impl Fn() -> bool,
 ) {
     let mut buf = [0u8; imxrt_usbh::SLOT_LEN];
@@ -244,6 +245,8 @@ async fn idle_pump(
     let mut chain = crate::audio::Chain::new(
         rtlsdr::CURRENT_RATE.load(core::sync::atomic::Ordering::Relaxed),
     );
+    let mut quiet_since = Instant::now();
+    let mut stalls = 0u32;
 
     while is_attached() {
         apply_tune_request(pipe, ep, tuner).await;
@@ -251,6 +254,7 @@ async fn idle_pump(
         let inverted = tuner.as_ref().is_some_and(|t| t.spectrum_inverted());
         match rtlsdr::read_samples(stream, &mut buf, SAMPLE_TIMEOUT, inverted).await {
             Ok(n) if n >= spectrum::IQ_BYTES => {
+                quiet_since = Instant::now();
                 // Audio takes every sample -- a skipped buffer is an audible
                 // gap -- while the spectrum is rate-limited.
                 if crate::audio::is_listening() {
@@ -263,11 +267,48 @@ async fn idle_pump(
                     last = Instant::now();
                 }
             }
-            Ok(_) => {}
+            Ok(_) => {
+                if recover_if_stalled(stream, pipe, ep, &quiet_since, max_packet_size).await {
+                    stalls += 1;
+                    quiet_since = Instant::now();
+                    defmt::info!("idle pump: restarted after stall ({=u32} total)", stalls);
+                }
+            }
             Err(_) => Timer::after(Duration::from_millis(50)).await,
         }
     }
     core::future::pending::<()>().await
+}
+
+/// Restarts a dongle that has stopped sending.
+///
+/// Returns true if it acted. The chip halts when its FIFO overflows, which
+/// happens whenever the sample reader is kept away for longer than the ring
+/// covers -- a burst of retunes will do it, since each is about thirty control
+/// transfers on the same bus.
+///
+/// Shared by both loops on purpose. This logic existed only in the serving
+/// path, so a stall with just a browser attached was never recovered: the
+/// display simply froze and stayed frozen.
+async fn recover_if_stalled(
+    stream: &mut StreamPipe<2>,
+    pipe: &mut ControlPipe<2>,
+    ep: Endpoint,
+    quiet_since: &Instant,
+    max_packet_size: u16,
+) -> bool {
+    if quiet_since.elapsed() <= STALL_TIMEOUT {
+        return false;
+    }
+    defmt::warn!(
+        "dongle silent for {=u64} ms, restarting",
+        quiet_since.elapsed().as_millis()
+    );
+    if rtlsdr::reset_buffer(pipe, ep).await.is_err() {
+        return false;
+    }
+    stream.start(ep, 1, max_packet_size);
+    true
 }
 
 /// Applies a retune asked for by a browser client, if one is pending.
@@ -389,17 +430,7 @@ async fn serve(
         let inverted = tuner.as_ref().is_some_and(|t| t.spectrum_inverted());
         match rtlsdr::read_samples(stream, &mut samples, SAMPLE_TIMEOUT, inverted).await {
             Ok(0) => {
-                // The dongle has stopped, not paused. Flushing its FIFO and
-                // re-arming the ring is what restarts it; without this a single
-                // hiccup ends the session permanently, with the client still
-                // connected and receiving nothing.
-                if quiet_since.elapsed() > STALL_TIMEOUT {
-                    defmt::warn!("rtl_tcp: no samples for {=u64} ms, restarting the dongle",
-                        quiet_since.elapsed().as_millis());
-                    if rtlsdr::reset_buffer(pipe, ep).await.is_err() {
-                        break;
-                    }
-                    stream.start(ep, 1, max_packet_size);
+                if recover_if_stalled(stream, pipe, ep, &quiet_since, max_packet_size).await {
                     stalls += 1;
                     quiet_since = Instant::now();
                 }

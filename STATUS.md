@@ -628,3 +628,28 @@ delayed acknowledgement and throttled the stream, so most blocks were dropped
 for want of queue space. Assembling each block and writing it once fixed it.
 The board's own counters -- buffers processed, microseconds each -- are what
 showed the DSP was innocent.
+
+## Panning froze the display (fixed)
+
+Dragging the spectrum quickly stopped the update entirely, and it never came
+back. The board's counters showed the cause plainly: zero FFT frames and 499
+sample buffers per ten seconds where there should be ten thousand -- 499 being
+exactly one per 20 ms read timeout, so the dongle was sending nothing at all.
+
+Sustained retuning starves the sample reader. Each retune is about thirty
+control transfers on the bus carrying the samples, and the ring only covers a
+few milliseconds, so the chip's FIFO overflows and it halts.
+
+**The stall was recoverable and simply was not being recovered.** That logic
+existed only in the `rtl_tcp` serving loop. With just a browser attached the
+idle pump runs instead, and it had none -- so the display froze and stayed
+frozen. Both loops now share one recovery routine.
+
+A burst of retunes does *not* reproduce this: the request is carried by a
+`Signal`, so eighty instant sends collapse into a handful of actual retunes.
+It takes a *throttled* stream, where every request lands, which is precisely
+what the panning gesture produces. The first reproduction attempt used a burst,
+saw everything working, and would have closed the issue wrongly.
+
+Verified: a 45-step throttled pan stalls the dongle three times and recovers
+from all three, ending at full frame rate.
