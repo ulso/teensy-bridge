@@ -228,9 +228,34 @@ here rather than glossed over.
   load has to be chunked; the repeater rejects a longer transfer outright
   rather than splitting it.
 
+### Gain (done)
+
+Automatic and manual, verified on hardware: a request of 300 tenths dB lands on
+328 (LNA index 9, mixer index 8). The achieved figure is reported, not the
+request -- the steps are uneven and reporting the request would misstate the
+receiver's sensitivity.
+
+The stepping has a genuine quirk: the **last mixer step is negative**, so an
+unclamped request past the maximum takes it and ends at 488 -- less gain than
+asking for 496. Requests are clamped to 496, which makes the result monotonic
+across the whole supported range. A test sweeps every tenth of a dB rather than
+sampling, because the reversal is one step wide and a coarse sweep steps over
+it -- as my first version of that test did.
+
+### Spectrum inversion (done)
+
+Below 28.8 MHz the V4 reaches the tuner through an upconverter that flips the
+spectrum. `negate_q` conjugates the stream, and every consumer reads through
+`rtlsdr::read_samples`, which applies it when the current frequency needs it.
+Negation is `256 - q` in offset binary with the one unrepresentable value
+clamped, rather than the usual `!q`, which is a half-LSB off and leaves a DC
+offset on Q.
+
+Throughput is unchanged with the correction in the path: 4096 kB/s, zero
+overruns.
+
 ### Still to do
 
-- Gain control (currently whatever the init array leaves).
-- Q negation for the upconverted HF path -- the V4 inverts the spectrum below
-  28.8 MHz and nothing undoes it yet.
 - `rtl_tcp` on port 1234, which is still advertised with nothing listening.
+- The intermittent CDC-NCM link failure at boot, which the auto-reset harness
+  papers over. Seen several times per session.

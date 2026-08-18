@@ -419,10 +419,13 @@ async fn run_rtlsdr(
     stream: &mut imxrt_usbh::StreamPipe<2>,
     max_packet_size: u16,
 ) {
-    if let Err(e) = crate::rtlsdr::start(pipe, endpoint, stream, endpoint, max_packet_size).await {
-        defmt::error!("RTL2832U init failed: {}", e);
-        return;
-    }
+    let inverted = match crate::rtlsdr::start(pipe, endpoint, stream, endpoint, max_packet_size).await {
+        Ok(state) => state.spectrum_inverted,
+        Err(e) => {
+            defmt::error!("RTL2832U init failed: {}", e);
+            return;
+        }
+    };
 
     if !BENCHMARK_ON_ATTACH {
         return;
@@ -446,6 +449,7 @@ async fn run_rtlsdr(
                     stream,
                     embassy_time::Duration::from_secs(5),
                     actual,
+                    inverted,
                 )
                 .await
             }

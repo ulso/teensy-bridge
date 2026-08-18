@@ -462,6 +462,25 @@ pub fn if_freq_registers(rtl_xtal_hz: u32, if_hz: u32) -> [Op; 3] {
     ]
 }
 
+/// Undoes the spectrum inversion the V4's upconverter introduces.
+///
+/// Samples are interleaved 8-bit I and Q in offset binary, with 128 as zero.
+/// Mixing an HF signal *up* to reach the tuner flips the spectrum, and undoing
+/// that means conjugating: negate Q, leave I alone.
+///
+/// Negation in offset binary is `256 - q`, which for `q == 0` falls outside the
+/// range and is clamped. The common shortcut `!q` is a half-LSB off and leaves
+/// a small DC offset on Q; the exact form costs one comparison per sample and
+/// is used here instead.
+///
+/// `buf` must start on an I sample. A buffer starting mid-pair would negate I
+/// instead of Q, which mirrors the spectrum rather than correcting it.
+pub fn negate_q(buf: &mut [u8]) {
+    for pair in buf.chunks_exact_mut(2) {
+        pair[1] = (256u16 - pair[1] as u16).min(255) as u8;
+    }
+}
+
 /// Resets the endpoint's FIFO, discarding whatever the chip buffered.
 ///
 /// Needed before streaming: without it the first transfers deliver samples
@@ -735,6 +754,51 @@ mod tests {
             .expect("setup sets 0xb1");
         assert_eq!(b1, 0x1a);
         assert_ne!(b1, 0x1b, "must differ from the baseband default");
+    }
+
+    #[test]
+    fn negating_q_leaves_i_untouched() {
+        let mut buf = [10u8, 200, 30, 40];
+        negate_q(&mut buf);
+        assert_eq!(buf[0], 10, "I unchanged");
+        assert_eq!(buf[2], 30, "I unchanged");
+        assert_eq!(buf[1], 56, "256 - 200");
+        assert_eq!(buf[3], 216, "256 - 40");
+    }
+
+    #[test]
+    fn negating_q_is_symmetric_about_the_zero_point() {
+        // 128 is zero in offset binary, so it must be its own negation, and
+        // values either side must swap.
+        let mut buf = [0u8, 128, 0, 129, 0, 127];
+        negate_q(&mut buf);
+        assert_eq!(buf[1], 128, "zero negates to itself");
+        assert_eq!(buf[3], 127);
+        assert_eq!(buf[5], 129);
+    }
+
+    #[test]
+    fn negating_q_twice_is_a_no_op_except_at_the_clamp() {
+        for q in 1..=255u8 {
+            let mut buf = [0u8, q];
+            negate_q(&mut buf);
+            negate_q(&mut buf);
+            assert_eq!(buf[1], q, "q={q} did not round-trip");
+        }
+        // q == 0 has no representable negation and clamps, so it is the one
+        // value that does not survive a round trip.
+        let mut buf = [0u8, 0];
+        negate_q(&mut buf);
+        assert_eq!(buf[1], 255);
+    }
+
+    #[test]
+    fn negating_q_ignores_a_trailing_odd_byte() {
+        // A split transfer can leave half a pair; touching it would negate an
+        // I sample.
+        let mut buf = [10u8, 20, 30];
+        negate_q(&mut buf);
+        assert_eq!(buf[2], 30);
     }
 
     #[test]

@@ -37,6 +37,16 @@ const TUNE_CHECKS: &[u32] = &[
 /// Where to leave the tuner after bring-up.
 pub const DEFAULT_FREQ: u32 = 100_000_000;
 
+/// What bring-up settled on, for the sample consumers that follow.
+#[derive(Clone, Copy, Debug)]
+pub struct SdrState {
+    pub sample_rate: u32,
+    /// Whether samples need Q negation -- true only below 28.8 MHz.
+    pub spectrum_inverted: bool,
+    /// Whether a tuner was found. Without one the stream is noise.
+    pub tuned: bool,
+}
+
 pub fn is_rtlsdr(vendor: u16, product: u16) -> bool {
     vendor == VENDOR_ID && PRODUCT_IDS.contains(&product)
 }
@@ -148,7 +158,7 @@ pub async fn start(
     stream: &mut StreamPipe<2>,
     device: Endpoint,
     max_packet_size: u16,
-) -> Result<u32, Error> {
+) -> Result<SdrState, Error> {
     defmt::info!("RTL2832U: initialising baseband");
     for op in rtl::BASEBAND_INIT {
         apply(pipe, ep, *op).await?;
@@ -187,6 +197,7 @@ pub async fn start(
 
         let mut t = Tuner::new();
         t.init(pipe, ep).await?;
+        t.set_gain_auto(pipe, ep).await?;
         tuner = Some(t);
     }
 
@@ -197,13 +208,19 @@ pub async fn start(
         for rf in TUNE_CHECKS {
             let _ = t.set_frequency(pipe, ep, *rf).await?;
         }
-        // Leave it somewhere useful.
+        // Exercise manual gain too, then leave the tuner somewhere useful.
+        t.set_gain_manual(pipe, ep, 300).await?;
+        t.set_gain_auto(pipe, ep).await?;
         t.set_frequency(pipe, ep, DEFAULT_FREQ).await?;
     }
 
     stream.start(device, rtl::SAMPLE_ENDPOINT & 0x0f, max_packet_size);
     defmt::info!("RTL2832U: streaming from endpoint 0x81");
-    Ok(actual)
+    Ok(SdrState {
+        sample_rate: actual,
+        spectrum_inverted: tuner.as_ref().is_some_and(|t| t.spectrum_inverted()),
+        tuned: tuner.is_some(),
+    })
 }
 
 /// Programs the resampler, returning the rate achieved.
@@ -253,19 +270,43 @@ pub async fn set_sample_rate(
     Ok(actual)
 }
 
+/// Reads one buffer of samples, correcting the spectrum if necessary.
+///
+/// Every consumer should read through here rather than touching the stream
+/// directly: below 28.8 MHz the V4 reaches the tuner through an upconverter
+/// that flips the spectrum, and a consumer that forgets to undo it gets a
+/// mirrored band that looks like a valid signal in the wrong place.
+pub async fn read_samples(
+    stream: &mut StreamPipe<2>,
+    buf: &mut [u8],
+    timeout: Duration,
+    inverted: bool,
+) -> Result<usize, Error> {
+    let n = stream.read(buf, timeout).await?;
+    if inverted && n > 0 {
+        rtl::negate_q(&mut buf[..n]);
+    }
+    Ok(n)
+}
+
 /// Reads the stream for a fixed window and reports sustained throughput.
 ///
 /// This is the measurement the SDR work has been waiting on: whether the
 /// transfer layer can carry 2.048 Msps at all. It runs before any tuner code
 /// so that a shortfall cannot be blamed on, or hidden by, the tuner.
-pub async fn benchmark(stream: &mut StreamPipe<2>, window: Duration, rate: u32) {
+pub async fn benchmark(
+    stream: &mut StreamPipe<2>,
+    window: Duration,
+    rate: u32,
+    inverted: bool,
+) {
     let mut buf = [0u8; imxrt_usbh::SLOT_LEN];
     let mut bytes = 0u64;
     let mut empty = 0u32;
 
     let start = Instant::now();
     while start.elapsed() < window {
-        match stream.read(&mut buf, Duration::from_millis(50)).await {
+        match read_samples(stream, &mut buf, Duration::from_millis(50), inverted).await {
             Ok(0) => empty += 1,
             Ok(n) => bytes += n as u64,
             Err(e) => {
@@ -317,6 +358,9 @@ pub struct Tuner {
     shadow: [u8; r82xx::NUM_REGS],
     /// Whether the last tuning attempt achieved PLL lock.
     locked: bool,
+    /// Whether the current frequency reaches the tuner via the upconverter,
+    /// which flips the spectrum. Samples need [`rtl::negate_q`] applied.
+    inverted: bool,
 }
 
 impl Default for Tuner {
@@ -330,11 +374,73 @@ impl Tuner {
         Self {
             shadow: r82xx::REG_INIT,
             locked: false,
+            inverted: false,
         }
     }
 
     pub fn locked(&self) -> bool {
         self.locked
+    }
+
+    /// Whether samples need Q negation to undo the upconverter's flip.
+    pub fn spectrum_inverted(&self) -> bool {
+        self.inverted
+    }
+
+    /// Hands gain control to the tuner's own AGC.
+    pub async fn set_gain_auto(
+        &mut self,
+        pipe: &mut ControlPipe<2>,
+        ep: Endpoint,
+    ) -> Result<(), Error> {
+        apply(pipe, ep, r82xx::repeater(true)).await?;
+        let result = async {
+            // LNA AGC on, mixer AGC on, VGA at its automatic-mode setting.
+            self.write_mask(pipe, ep, 0x05, 0x00, 0x10).await?;
+            self.write_mask(pipe, ep, 0x07, 0x10, 0x10).await?;
+            self.write_mask(pipe, ep, 0x0c, r82xx::VGA_AUTO, 0x9f).await
+        }
+        .await;
+        apply(pipe, ep, r82xx::repeater(false)).await?;
+        result?;
+        defmt::info!("tuner: gain automatic");
+        Ok(())
+    }
+
+    /// Sets a fixed gain, returning the gain actually achieved.
+    ///
+    /// The returned value is what the stages add up to, which is generally not
+    /// what was asked for -- the steps are uneven. Reporting the request back
+    /// would misstate the receiver's sensitivity.
+    pub async fn set_gain_manual(
+        &mut self,
+        pipe: &mut ControlPipe<2>,
+        ep: Endpoint,
+        tenth_db: i16,
+    ) -> Result<i16, Error> {
+        let plan = r82xx::plan_gain(tenth_db);
+
+        apply(pipe, ep, r82xx::repeater(true)).await?;
+        let result = async {
+            // Both AGCs off, VGA fixed, then the two stage indices.
+            self.write_mask(pipe, ep, 0x05, 0x10, 0x10).await?;
+            self.write_mask(pipe, ep, 0x07, 0x00, 0x10).await?;
+            self.write_mask(pipe, ep, 0x0c, r82xx::VGA_MANUAL, 0x9f).await?;
+            self.write_mask(pipe, ep, 0x05, plan.lna_index, 0x0f).await?;
+            self.write_mask(pipe, ep, 0x07, plan.mix_index, 0x0f).await
+        }
+        .await;
+        apply(pipe, ep, r82xx::repeater(false)).await?;
+        result?;
+
+        defmt::info!(
+            "tuner: gain manual, requested {=i16} -> {=i16} tenths dB (lna={=u8} mix={=u8})",
+            tenth_db,
+            plan.total_tenth_db,
+            plan.lna_index,
+            plan.mix_index
+        );
+        Ok(plan.total_tenth_db)
     }
 
     fn index(reg: u8) -> usize {
@@ -448,6 +554,7 @@ impl Tuner {
         rf_hz: u32,
     ) -> Result<bool, Error> {
         let (tuned_hz, inverted) = r82xx::upconverted(rf_hz, true);
+        self.inverted = inverted;
         if inverted {
             defmt::info!(
                 "tuner: {=u32} Hz is below the crystal, upconverting to {=u32} Hz (spectrum inverted)",

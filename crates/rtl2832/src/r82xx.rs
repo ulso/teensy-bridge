@@ -218,6 +218,87 @@ pub fn plan_pll(
     })
 }
 
+/// Incremental LNA gain at each index, in tenths of a dB.
+///
+/// Increments, not absolutes: index `n`'s gain is the sum of entries 1..=n.
+/// The steps are markedly uneven -- 4.0 dB at index 3, 0.5 dB at index 13 --
+/// which is why the distribution below walks the table rather than scaling.
+pub const LNA_GAIN_STEPS: [i16; 16] = [0, 9, 13, 40, 38, 13, 31, 22, 26, 31, 26, 14, 19, 5, 35, 13];
+
+/// Incremental mixer gain at each index, in tenths of a dB.
+///
+/// Note the final entry is negative: the last step loses gain.
+pub const MIXER_GAIN_STEPS: [i16; 16] = [0, 5, 10, 10, 19, 9, 10, 25, 17, 10, 8, 16, 13, 6, 3, -8];
+
+/// Gains the tuner can actually be set to, in tenths of a dB.
+///
+/// An SDR application asks for the list and then picks from it; offering a
+/// value outside it means the application believes it is at a gain the
+/// hardware never selected.
+pub const SUPPORTED_GAINS: [i16; 29] = [
+    0, 9, 14, 27, 37, 77, 87, 125, 144, 157, 166, 197, 207, 229, 254, 280, 297, 328, 338, 364,
+    372, 386, 402, 421, 434, 439, 445, 480, 496,
+];
+
+/// LNA and mixer indices realising a requested gain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GainPlan {
+    pub lna_index: u8,
+    pub mix_index: u8,
+    /// Gain actually reached, in tenths of a dB. Rarely equals the request.
+    pub total_tenth_db: i16,
+}
+
+/// Highest gain the stepping actually reaches, in tenths of a dB.
+pub const MAX_GAIN_TENTH_DB: i16 = 496;
+
+/// Distributes a requested gain across the LNA and mixer stages.
+///
+/// The two stages are stepped alternately until the total reaches the request,
+/// which is what the reference does. It is not an optimal split -- a search
+/// would land closer -- but the gain tables were characterised against this
+/// walk, so reproducing it is what makes the reported figure meaningful.
+///
+/// The request is first clamped to [`MAX_GAIN_TENTH_DB`]. The last mixer step
+/// is *negative*, so an unclamped request beyond the maximum takes that step
+/// and ends up at 488 -- less gain than asking for 496. Within the clamp the
+/// result is monotonic in the request, which is what a caller sweeping gain
+/// expects.
+pub fn plan_gain(requested_tenth_db: i16) -> GainPlan {
+    let requested_tenth_db = requested_tenth_db.min(MAX_GAIN_TENTH_DB);
+    let mut total: i16 = 0;
+    let mut lna_index: u8 = 0;
+    let mut mix_index: u8 = 0;
+
+    for _ in 0..15 {
+        if total >= requested_tenth_db {
+            break;
+        }
+        if (lna_index as usize) + 1 < LNA_GAIN_STEPS.len() {
+            lna_index += 1;
+            total += LNA_GAIN_STEPS[lna_index as usize];
+        }
+        if total >= requested_tenth_db {
+            break;
+        }
+        if (mix_index as usize) + 1 < MIXER_GAIN_STEPS.len() {
+            mix_index += 1;
+            total += MIXER_GAIN_STEPS[mix_index as usize];
+        }
+    }
+
+    GainPlan {
+        lna_index,
+        mix_index,
+        total_tenth_db: total,
+    }
+}
+
+/// VGA setting used in manual gain mode, 16.3 dB.
+pub const VGA_MANUAL: u8 = 0x08;
+/// VGA setting used in automatic gain mode, 26.5 dB.
+pub const VGA_AUTO: u8 = 0x0b;
+
 /// Bit in tuner register 0x02 that reports PLL lock.
 ///
 /// Because reads start at register 0, checking it means reading three bytes
@@ -247,6 +328,78 @@ mod tests {
     /// LO for a wanted RF frequency: the tuner is asked for RF plus the IF.
     fn lo(rf: u32) -> u32 {
         rf + R82XX_IF_HZ
+    }
+
+    #[test]
+    fn gain_zero_selects_the_lowest_indices() {
+        let p = plan_gain(0);
+        assert_eq!((p.lna_index, p.mix_index, p.total_tenth_db), (0, 0, 0));
+    }
+
+    #[test]
+    fn gain_is_monotonic_in_the_request() {
+        // Swept at every tenth of a dB, not sampled: the one reversal in this
+        // algorithm is a single step wide and a coarse sweep steps over it.
+        let mut previous = -1;
+        for request in 0..=(MAX_GAIN_TENTH_DB + 100) {
+            let p = plan_gain(request);
+            assert!(
+                p.total_tenth_db >= previous,
+                "request {request} gave {} after {previous}",
+                p.total_tenth_db
+            );
+            previous = p.total_tenth_db;
+        }
+    }
+
+    #[test]
+    fn asking_beyond_the_maximum_does_not_reduce_gain() {
+        // The final mixer step is negative. Unclamped, a request past the top
+        // takes it and lands at 488 -- quieter than asking for 496, which is
+        // the sort of thing that reads as a broken antenna.
+        assert_eq!(plan_gain(MAX_GAIN_TENTH_DB).total_tenth_db, MAX_GAIN_TENTH_DB);
+        assert_eq!(plan_gain(1000).total_tenth_db, MAX_GAIN_TENTH_DB);
+        assert_eq!(plan_gain(i16::MAX).total_tenth_db, MAX_GAIN_TENTH_DB);
+    }
+
+    #[test]
+    fn the_maximum_matches_the_advertised_gain_list() {
+        assert_eq!(
+            MAX_GAIN_TENTH_DB,
+            *SUPPORTED_GAINS.last().unwrap(),
+            "the top of the advertised list must be reachable"
+        );
+    }
+
+    #[test]
+    fn gain_reaches_the_request_when_it_can() {
+        // The walk stops as soon as it meets or exceeds the request, so the
+        // achieved gain is at least what was asked for, up to the maximum.
+        for request in [50i16, 100, 200, 300, 400] {
+            let p = plan_gain(request);
+            assert!(
+                p.total_tenth_db >= request,
+                "request {request} reached only {}",
+                p.total_tenth_db
+            );
+        }
+    }
+
+    #[test]
+    fn gain_saturates_rather_than_running_off_the_tables() {
+        let p = plan_gain(i16::MAX);
+        assert!((p.lna_index as usize) < LNA_GAIN_STEPS.len());
+        assert!((p.mix_index as usize) < MIXER_GAIN_STEPS.len());
+    }
+
+    #[test]
+    fn the_supported_gain_list_is_sorted_and_starts_at_zero() {
+        // An application picks from this list; unsorted or duplicated entries
+        // make its own nearest-value search misbehave.
+        assert_eq!(SUPPORTED_GAINS[0], 0);
+        for pair in SUPPORTED_GAINS.windows(2) {
+            assert!(pair[1] > pair[0], "not strictly ascending at {pair:?}");
+        }
     }
 
     #[test]
