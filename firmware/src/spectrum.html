@@ -80,6 +80,26 @@
 
 <script>
 const DB_FLOOR = -100, DB_CEIL = 0;
+
+// What each demodulator actually listens to. Drawn over the spectrum so a
+// mode that is too narrow for the signal is visible rather than merely
+// audible -- narrow FM on a broadcast station sounds like distortion and
+// gives no clue that the filter, not the radio, is the problem.
+const BANDWIDTH = { nfm: 12500, wfm: 180000, am: 8000 };
+
+// Rough band plan, used to suggest a mode on tuning. Not authoritative, and
+// always overridable -- it exists so the common cases are right by default.
+const BANDS = [
+  { from:   88e6, to:  108e6, mode: 'wfm', what: 'broadcast FM' },
+  { from:  118e6, to:  137e6, mode: 'am',  what: 'airband' },
+  { from:  144e6, to:  148e6, mode: 'nfm', what: '2 m amateur' },
+  { from:  156e6, to:  163e6, mode: 'nfm', what: 'marine VHF' },
+  { from:  430e6, to:  440e6, mode: 'nfm', what: '70 cm amateur' },
+  { from:  108e6, to:  118e6, mode: 'am',  what: 'navigation' },
+];
+function suggestMode(hz) {
+  return BANDS.find(b => hz >= b.from && hz <= b.to) || null;
+}
 const trace = document.getElementById('trace'), tctx = trace.getContext('2d');
 const fall  = document.getElementById('fall'),  fctx = fall.getContext('2d');
 const el = id => document.getElementById(id);
@@ -133,6 +153,19 @@ function drawTrace(bins) {
   tctx.strokeStyle = '#30363d';
   tctx.beginPath(); tctx.moveTo(w/2, 0); tctx.lineTo(w/2, h); tctx.stroke();
 
+  // The demodulator's passband, so a mode too narrow for the signal is
+  // obvious at a glance.
+  if (audioWs && lastRate) {
+    const bw = BANDWIDTH[el('mode').value] || 0;
+    const centreX = (0.5 + currentOffset / lastRate) * w;
+    const halfW = (bw / lastRate) * w / 2;
+    tctx.fillStyle = 'rgba(63,185,80,0.13)';
+    tctx.fillRect(centreX - halfW, 0, halfW * 2, h);
+    tctx.strokeStyle = 'rgba(63,185,80,0.5)';
+    tctx.beginPath();
+    tctx.moveTo(centreX, 0); tctx.lineTo(centreX, h); tctx.stroke();
+  }
+
   tctx.beginPath();
   tctx.strokeStyle = '#3fb950'; tctx.lineWidth = Math.max(1, (window.devicePixelRatio||1));
   for (let i = 0; i < n; i++) {
@@ -162,7 +195,7 @@ function drawFall(bins) {
   fctx.putImageData(fallImage, 0, 0);
 }
 
-let socket = null, lastCentre = 0, lastRate = 0;
+let socket = null, lastCentre = 0, lastRate = 0, currentOffset = 0;
 
 function tune(target) {
   const value = Math.round(target);
@@ -170,7 +203,17 @@ function tune(target) {
   if (value < 24e6 || value > 1800e6) { el('note').textContent = 'out of range (24 MHz – 1.8 GHz)'; return; }
   socket.send('f' + value);
   el('freq').value = (value / 1e6).toFixed(3).replace(/0+$/,'').replace(/\.$/,'');
-  el('note').textContent = 'tuning to ' + hz(value);
+
+  // Suggest the mode this band normally uses. Wrong mode is the easiest
+  // mistake to make here and the hardest to diagnose by ear.
+  const band = suggestMode(value);
+  if (band && el('mode').value !== band.mode) {
+    el('mode').value = band.mode;
+    sendMode();
+    el('note').textContent = `tuning to ${hz(value)} — ${band.what}, switched to ${band.mode.toUpperCase()}`;
+  } else {
+    el('note').textContent = 'tuning to ' + hz(value) + (band ? ` — ${band.what}` : '');
+  }
 }
 
 // Wire the controls once; they stay valid across reconnects.
@@ -256,6 +299,7 @@ function connect() {
 let audioCtx = null, audioWs = null, playAt = 0, gain = null;
 
 function setOffset(hz) {
+  currentOffset = hz;
   if (socket && socket.readyState === 1) socket.send('o' + hz);
   if (audioWs && audioWs.readyState === 1) audioWs.send('o' + hz);
   el('offset').textContent = (Math.abs(hz) >= 1000)
