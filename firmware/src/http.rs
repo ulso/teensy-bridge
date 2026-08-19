@@ -505,8 +505,25 @@ fn handle_command(payload: &[u8]) {
     if let Some(value) = text.strip_prefix('a') {
         // ADS-B on or off. Tuning is left to the caller so the spectrum can be
         // watched at 1090 MHz before decoding is switched on.
-        crate::adsb_rx::set_enabled(value.trim() != "0");
-        defmt::info!("web: adsb {=bool}", value.trim() != "0");
+        let on = value.trim() != "0";
+        crate::adsb_rx::set_enabled(on);
+        if on {
+            // Maximum gain. ADS-B is a short burst from a distant aircraft
+            // with no error correction beyond a parity check, so sensitivity
+            // matters more than avoiding overload -- which is why dedicated
+            // receivers run flat out. Automatic gain backs off for the
+            // strongest thing in a two-megahertz window, which is rarely the
+            // aeroplane.
+            crate::spectrum_feed::request_gain(rtl2832::r82xx::MAX_GAIN_TENTH_DB);
+        }
+        defmt::info!("web: adsb {=bool}", on);
+        return;
+    }
+    if let Some(value) = text.strip_prefix('g') {
+        // Gain in tenths of a dB; negative selects automatic.
+        if let Ok(tenth) = value.trim().parse::<i16>() {
+            crate::spectrum_feed::request_gain(tenth);
+        }
         return;
     }
     if let Some(name) = text.strip_prefix('m') {

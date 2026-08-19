@@ -695,17 +695,28 @@ the correct side reads about five times stronger than the wrong one -- but a
 proper check needs an actual SSB or CW signal. That means HF, where the V4's
 upconverter works but the fitted AIS whip is the wrong antenna.
 
-## ADS-B (built, NOT yet verified on hardware)
+## ADS-B (running; no signal received yet)
 
 `crates/adsb` holds demodulation, message decoding and aircraft tracking with
 22 host tests. `firmware/src/adsb_rx.rs` runs it on the sample stream and
 serves `/api/aircraft`. Enable with the `a1` websocket command after tuning to
 1090 MHz.
 
-**Nothing here has been confirmed against a real aircraft.** The bench session
-ended when a lead on the USB host connector was found to be loose, which
-presented as zero sample buffers and zero spectrum frames while the network
-side stayed perfectly healthy. Everything below is unverified on hardware.
+**The chain runs on hardware; no aircraft has been decoded.** The preamble
+detector fires about 190 times a second and every candidate fails parity.
+
+A control experiment settles what that means: the candidate rate is the same at
+1090 MHz as at 1000 MHz where nothing transmits (175/s against 197/s), so those
+candidates are noise rather than signal decoded wrongly. The spectrum at
+1090 MHz is also indistinguishable from noise -- 21 dB peak-to-floor, which is
+what a 1024-point transform of noise gives unaided. Nothing is arriving.
+
+That makes it an antenna question rather than a software one. Maximum gain is
+now applied automatically when ADS-B is switched on, which is what dedicated
+receivers do: the mode is a short burst from a distant aircraft with only a
+parity check, so sensitivity matters more than avoiding overload, and automatic
+gain backs off for the strongest thing in a two-megahertz window -- rarely the
+aeroplane. A quarter wave at 1090 MHz is about 6.5 cm.
 
 Checked against published Mode S examples rather than against itself: callsign
 KLM1023, position 52.25720/3.91937, 38000 ft, 159.2 kt at 182.88 degrees. The
@@ -728,6 +739,35 @@ plausible-looking wrong place.
 The fix is a boundary table rather than more precision. The zone count is a
 step function, so 58 latitude thresholds give an exact answer with no
 transcendental functions, and less code than either float version.
+
+## The stack overflowed, silently
+
+The first ADS-B build rebooted in a loop. The board completed enumeration, the
+tuner sweep and the whole benchmark, printed `rtl_tcp: listening on port 1234`,
+and reset -- with no panic and no hard fault logged, then `LINK FAILED` on the
+next cycle as the auto-reset harness amplified it.
+
+The cause was the ADS-B receiver: a 9.4 KB power window built as a local plus
+an 8 KB scratch buffer inside the scan, on a 32 KB stack already carrying
+nested async futures. **It presented as a silent reset rather than the hard
+fault this firmware normally prints, because the overflow destroyed the fault
+handler's own working space.** That is worth remembering: an overflow large
+enough to matter is an overflow large enough to hide itself.
+
+Both buffers now live in OCRAM, the powers are computed straight into place
+rather than through a copy, and the stack is 48 KB for margin rather than as a
+workaround.
+
+## The preamble search was several times too slow
+
+At 1107 microseconds per buffer against buffers arriving every 1000, only 198
+of every 1000 were processed and the dongle overran. `preamble_at` recomputed
+each probe offset with a floating-point multiply and conversion -- a dozen per
+candidate, at two million candidates a second.
+
+The offsets depend only on the sample rate, so they are now computed once.
+479 microseconds per buffer, every buffer processed. Still 47% of a core, which
+is the price of scanning every sample at full rate.
 
 ## Instruction memory is nearly full
 

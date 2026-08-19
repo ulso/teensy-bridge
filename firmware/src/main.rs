@@ -287,7 +287,7 @@ async fn clock_check(_spawner: Spawner) {
         if adsb_calls > 0 {
             let (accepted, rejected) = adsb_rx::counters();
             defmt::info!(
-                "adsb cpu: {=u64}/1000 ({=u32} buffers, {=u64}us each) | {=u32} frames, {=u32} rejected",
+                "adsb cpu: {=u64}/1000 ({=u32} buffers, {=u64}us each) | {=u32} frames, {=u32} candidates",
                 cycles::permille(adsb_cycles, window_ms),
                 adsb_calls,
                 cycles::micros(adsb_cycles / adsb_calls as u64),

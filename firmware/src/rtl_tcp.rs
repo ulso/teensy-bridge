@@ -254,6 +254,7 @@ async fn idle_pump(
 
     while is_attached() {
         apply_tune_request(pipe, ep, tuner).await;
+        apply_gain_request(pipe, ep, tuner).await;
 
         let inverted = tuner.as_ref().is_some_and(|t| t.spectrum_inverted());
         match rtlsdr::read_samples(stream, &mut buf, SAMPLE_TIMEOUT, inverted).await {
@@ -325,6 +326,26 @@ async fn recover_if_stalled(
     }
     stream.start(ep, 1, max_packet_size);
     true
+}
+
+/// Applies a gain change asked for by a browser client, if one is pending.
+async fn apply_gain_request(
+    pipe: &mut ControlPipe<2>,
+    ep: Endpoint,
+    tuner: &mut Option<Tuner>,
+) {
+    let Some(tenth) = crate::spectrum_feed::take_gain_request() else {
+        return;
+    };
+    let Some(t) = tuner.as_mut() else { return };
+    let result = if tenth < 0 {
+        t.set_gain_auto(pipe, ep).await.map(|_| 0)
+    } else {
+        t.set_gain_manual(pipe, ep, tenth).await
+    };
+    if let Err(e) = result {
+        defmt::warn!("web: gain change failed: {}", e);
+    }
 }
 
 /// Applies a retune asked for by a browser client, if one is pending.
@@ -442,6 +463,7 @@ async fn serve(
             apply(&batch, pipe, ep, tuner).await;
         }
         apply_tune_request(pipe, ep, tuner).await;
+        apply_gain_request(pipe, ep, tuner).await;
 
         let inverted = tuner.as_ref().is_some_and(|t| t.spectrum_inverted());
         match rtlsdr::read_samples(stream, &mut samples, SAMPLE_TIMEOUT, inverted).await {

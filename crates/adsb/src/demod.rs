@@ -52,21 +52,59 @@ pub fn power_buffer(iq: &[u8], out: &mut [u32]) -> usize {
     n
 }
 
+/// What one pass over a buffer saw.
+///
+/// Candidates are preambles that looked right but whose frame failed parity.
+/// They matter for diagnosis: no candidates at all means nothing is reaching
+/// the receiver, while plenty of candidates and no frames means the signal is
+/// there and something after the preamble is wrong. Without the distinction a
+/// bad antenna and a broken decoder look identical.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Scan {
+    pub candidates: u32,
+    pub frames: u32,
+    pub tail: usize,
+}
+
 /// Finds frames in a buffer of sample powers.
 pub struct Demodulator {
     samples_per_us: f32,
+    /// Sample offsets of the four preamble pulses.
+    high: [usize; 4],
+    /// Sample offsets of the quiet slots between them.
+    low: [usize; 7],
+    /// Offsets of the two half-chips of every data bit.
+    early: [u16; LONG_BITS],
+    late: [u16; LONG_BITS],
+    span: usize,
 }
 
 impl Demodulator {
     pub fn new(sample_rate_hz: u32) -> Self {
-        Self {
-            samples_per_us: sample_rate_hz as f32 / 1_000_000.0,
-        }
-    }
+        let per_us = sample_rate_hz as f32 / 1_000_000.0;
+        let at = |us: f32| (us * per_us) as usize;
 
-    #[inline(always)]
-    fn at(&self, start: usize, micros: f32) -> usize {
-        start + (micros * self.samples_per_us) as usize
+        // Precomputed once. These offsets depend only on the sample rate, and
+        // recomputing them per candidate meant a floating-point multiply and
+        // conversion for each of a dozen probes at every sample position --
+        // two million positions a second. It made the scan several times
+        // slower than the radio produces data.
+        let mut early = [0u16; LONG_BITS];
+        let mut late = [0u16; LONG_BITS];
+        for bit in 0..LONG_BITS {
+            let us = PREAMBLE_US + bit as f32;
+            early[bit] = at(us) as u16;
+            late[bit] = at(us + 0.5) as u16;
+        }
+
+        Self {
+            samples_per_us: per_us,
+            high: [at(0.0), at(1.0), at(3.5), at(4.5)],
+            low: [at(0.5), at(1.5), at(2.0), at(2.5), at(3.0), at(4.0), at(5.0)],
+            early,
+            late,
+            span: frame_samples(per_us),
+        }
     }
 
     /// Whether a preamble begins at `start`.
@@ -76,40 +114,37 @@ impl Demodulator {
     /// a steady strong carrier passes a pulses-only test everywhere, and the
     /// band has plenty of those.
     pub fn preamble_at(&self, power: &[u32], start: usize) -> bool {
-        if start + self.at(0, PREAMBLE_US) >= power.len() {
+        if start + self.span >= power.len() {
             return false;
         }
-
-        let pulse = |us: f32| power[self.at(start, us)];
 
         // Cheap rejection first. This runs at every sample position -- two
-        // million times a second -- so the common case of "no preamble here"
-        // must cost as little as possible. A real preamble always has its
-        // first pulse well above the gap that follows.
-        let first = pulse(0.0);
-        if first == 0 || pulse(0.5) * 2 >= first {
+        // million times a second -- so "no preamble here" must cost almost
+        // nothing. A real preamble always has its first pulse well above the
+        // gap that follows, and that one comparison discards nearly all of
+        // the band.
+        let first = power[start + self.high[0]];
+        if first == 0 || power[start + self.low[0]] * 2 >= first {
             return false;
         }
 
-        let high = [first, pulse(1.0), pulse(3.5), pulse(4.5)];
-        let low = [
-            pulse(1.5),
-            pulse(2.0),
-            pulse(2.5),
-            pulse(3.0),
-            pulse(4.0),
-            pulse(5.0),
-            pulse(5.5),
-        ];
-
-        let weakest = high.iter().copied().min().unwrap_or(0);
+        let mut weakest = first;
+        for offset in &self.high[1..] {
+            let v = power[start + offset];
+            if v < weakest {
+                weakest = v;
+            }
+        }
         if weakest == 0 {
             return false;
         }
-        // Every quiet slot must sit clearly below the weakest pulse. Half is
-        // the threshold dump1090 uses and it works because the modulation is
-        // on-off, not a shallow amplitude change.
-        low.iter().all(|&v| v * 2 < weakest)
+
+        // Every quiet slot must sit clearly below the weakest pulse. Checking
+        // the gaps matters as much as the pulses: a steady carrier passes a
+        // pulses-only test everywhere, and the band is full of those.
+        self.low
+            .iter()
+            .all(|offset| power[start + offset] * 2 < weakest)
     }
 
     /// Slices the bits following a preamble at `start`.
@@ -118,40 +153,39 @@ impl Demodulator {
     /// which is how a frame straddling two buffers is handled: the caller
     /// keeps the tail and retries with the next one.
     pub fn bits_at(&self, power: &[u32], start: usize, out: &mut [u8; LONG_BYTES]) -> bool {
-        let first = self.at(start, PREAMBLE_US);
-        let last = self.at(start, PREAMBLE_US + LONG_BITS as f32);
-        if last >= power.len() {
+        if start + self.span >= power.len() {
             return false;
         }
 
         out.fill(0);
         for bit in 0..LONG_BITS {
-            let us = PREAMBLE_US + bit as f32;
-            let early = power[self.at(start, us)];
-            let late = power[self.at(start, us + 0.5)];
+            let early = power[start + self.early[bit] as usize];
+            let late = power[start + self.late[bit] as usize];
             if early > late {
                 out[bit / 8] |= 1 << (7 - bit % 8);
             }
         }
-        let _ = first;
         true
     }
 
     /// Scans a buffer, calling `found` for each frame that passes parity.
-    ///
-    /// Returns the number of samples at the end that could hold the start of a
-    /// frame running past the buffer, so the caller can carry them over.
-    pub fn scan(&self, power: &[u32], mut found: impl FnMut(&[u8; LONG_BYTES])) -> usize {
-        let span = frame_samples(self.samples_per_us);
+    pub fn scan(&self, power: &[u32], mut found: impl FnMut(&[u8; LONG_BYTES])) -> Scan {
+        let span = self.span;
         if power.len() <= span {
-            return power.len();
+            return Scan {
+                candidates: 0,
+                frames: 0,
+                tail: power.len(),
+            };
         }
 
+        let mut result = Scan::default();
         let mut frame = [0u8; LONG_BYTES];
         let mut i = 0;
         while i + span < power.len() {
             if self.preamble_at(power, i) && self.bits_at(power, i, &mut frame) {
                 if crate::message::syndrome(&frame) == 0 {
+                    result.frames += 1;
                     found(&frame);
                     // Skip the whole frame: the tail of a valid message cannot
                     // also be the start of another, and rescanning it produces
@@ -159,10 +193,12 @@ impl Demodulator {
                     i += span;
                     continue;
                 }
+                result.candidates += 1;
             }
             i += 1;
         }
-        power.len() - i
+        result.tail = power.len() - i;
+        result
     }
 }
 
@@ -294,8 +330,12 @@ mod tests {
 
         let demod = Demodulator::new(RATE);
         let mut count = 0;
-        demod.scan(&wave, |_| count += 1);
+        let scan = demod.scan(&wave, |_| count += 1);
         assert_eq!(count, 0, "damaged frame was reported as good");
+        assert!(
+            scan.candidates > 0,
+            "the preamble is intact, so this should be a candidate that failed parity"
+        );
     }
 
     #[test]
@@ -322,8 +362,9 @@ mod tests {
         // the end could still be the start of one.
         let wave = vec![0u32; 5_000];
         let demod = Demodulator::new(RATE);
-        let tail = demod.scan(&wave, |_| panic!("no frames expected"));
-        assert!(tail >= frame_samples(RATE as f32 / 1_000_000.0));
-        assert!(tail < wave.len());
+        let scan = demod.scan(&wave, |_| panic!("no frames expected"));
+        assert!(scan.tail >= frame_samples(RATE as f32 / 1_000_000.0));
+        assert!(scan.tail < wave.len());
+        assert_eq!(scan.candidates, 0);
     }
 }

@@ -12,4 +12,9 @@ DEFMT_LOG = "debug"
 # teensy4-bsp defaults to 16 KiB. The network stack and USB descriptors are
 # static, but smoltcp does a fair amount of work on the stack from interrupt
 # and task context, so give it room.
-TEENSY4_STACK_SIZE = "32768"
+# 48 KiB. The 16 KiB default was raised to 32 once already, and the ADS-B
+# receiver overflowed even that -- silently, since the overflow destroyed the
+# fault handler's own working space and the board simply reset instead of
+# printing the hard fault it normally would. The large buffers now live in
+# OCRAM rather than on the stack, so this is margin rather than a workaround.
+TEENSY4_STACK_SIZE = "49152"

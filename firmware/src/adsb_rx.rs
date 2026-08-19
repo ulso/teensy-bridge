@@ -33,7 +33,10 @@ pub static TRACKER: Mutex<CriticalSectionRawMutex, Tracker> = Mutex::new(Tracker
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static ACCEPTED: AtomicU32 = AtomicU32::new(0);
-static REJECTED: AtomicU32 = AtomicU32::new(0);
+/// Preambles that looked right but failed parity. Mostly noise -- and the
+/// number that distinguishes "hearing nothing" from "hearing something and
+/// decoding it wrongly".
+static CANDIDATES: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Release);
@@ -46,23 +49,57 @@ pub fn is_enabled() -> bool {
 pub fn counters() -> (u32, u32) {
     (
         ACCEPTED.load(Ordering::Relaxed),
-        REJECTED.load(Ordering::Relaxed),
+        CANDIDATES.load(Ordering::Relaxed),
     )
 }
+
+/// The window of sample powers, in OCRAM rather than on the stack.
+///
+/// Nine kilobytes is far too much to build as a local. Constructing it inside
+/// the sample loop overflowed the stack, and did so silently: the overflow
+/// took out the fault handler's own working space, so instead of the hard
+/// fault message this firmware normally prints, the board simply reset.
+#[unsafe(link_section = ".uninit")]
+static POWER: Ocram<WINDOW> = Ocram(core::cell::UnsafeCell::new(
+    core::mem::MaybeUninit::uninit(),
+));
+
+#[repr(C, align(4))]
+struct Ocram<const N: usize>(core::cell::UnsafeCell<core::mem::MaybeUninit<[u32; N]>>);
+
+// SAFETY: a single `Receiver` exists, guarded by the claim flag below.
+unsafe impl<const N: usize> Sync for Ocram<N> {}
+
+static POWER_CLAIMED: AtomicBool = AtomicBool::new(false);
 
 /// Per-session decoder state, owned by the sample loop.
 pub struct Receiver {
     demod: Demodulator,
-    power: [u32; WINDOW],
+    power: &'static mut [u32],
     carried: usize,
     span: usize,
 }
 
 impl Receiver {
+    /// # Panics
+    ///
+    /// If two receivers exist at once. There is one sample loop, so a second
+    /// would mean a structural mistake rather than a condition to handle.
     pub fn new(sample_rate_hz: u32) -> Self {
+        assert!(
+            !POWER_CLAIMED.swap(true, Ordering::AcqRel),
+            "adsb receiver claimed twice"
+        );
+        // SAFETY: exclusive by the flag above. `.uninit` is NOLOAD, so it is
+        // zeroed in place rather than through a stack-sized temporary.
+        let power = unsafe {
+            let p = POWER.0.get() as *mut u32;
+            core::ptr::write_bytes(p, 0, WINDOW);
+            core::slice::from_raw_parts_mut(p, WINDOW)
+        };
         Self {
             demod: Demodulator::new(sample_rate_hz),
-            power: [0; WINDOW],
+            power,
             carried: 0,
             span: frame_samples(sample_rate_hz as f32 / 1_000_000.0),
         }
@@ -72,24 +109,26 @@ impl Receiver {
     pub async fn process(&mut self, iq: &[u8], now_ms: u64) {
         // The tail of the previous buffer sits at the front, so a frame that
         // began there is still complete here.
+        //
+        // Written straight into place. An earlier version computed powers into
+        // an eight-kilobyte local and copied them across, which cost a copy of
+        // every sample and was half of what overflowed the stack.
         let carried = self.carried;
-        let produced = {
-            let room = WINDOW - carried;
-            let mut scratch = [0u32; imxrt_usbh::SLOT_LEN / 2];
-            let n = power_buffer(iq, &mut scratch).min(room);
-            self.power[carried..carried + n].copy_from_slice(&scratch[..n]);
-            n
-        };
+        let produced = power_buffer(iq, &mut self.power[carried..]);
         let filled = carried + produced;
 
         let mut frames: [[u8; 14]; 8] = [[0; 14]; 8];
         let mut found = 0usize;
-        let tail = self.demod.scan(&self.power[..filled], |frame| {
+        let scan = self.demod.scan(&self.power[..filled], |frame| {
             if found < frames.len() {
                 frames[found] = *frame;
                 found += 1;
             }
         });
+        let tail = scan.tail;
+        if scan.candidates > 0 {
+            CANDIDATES.fetch_add(scan.candidates, Ordering::Relaxed);
+        }
 
         if found > 0 {
             let mut tracker = TRACKER.lock().await;
@@ -105,6 +144,12 @@ impl Receiver {
         let from = filled.saturating_sub(keep);
         self.power.copy_within(from..filled, 0);
         self.carried = filled - from;
+    }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        POWER_CLAIMED.store(false, Ordering::Release);
     }
 }
 
@@ -125,7 +170,7 @@ pub async fn to_json(out: &mut heapless::String<4096>) {
     let (accepted, rejected) = counters();
     let _ = write!(
         out,
-        r#"{{"accepted":{accepted},"rejected":{rejected},"count":{},"aircraft":["#,
+        r#"{{"accepted":{accepted},"candidates":{rejected},"count":{},"aircraft":["#,
         tracker.count()
     );
 

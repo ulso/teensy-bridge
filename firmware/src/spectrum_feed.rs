@@ -53,6 +53,19 @@ static LATEST: Mutex<CriticalSectionRawMutex, Frame> = Mutex::new(Frame::new());
 /// passed through.
 pub static TUNE_REQUEST: Signal<CriticalSectionRawMutex, u32> = Signal::new();
 
+/// A gain change asked for by a browser client, in tenths of a dB.
+///
+/// A negative value means automatic.
+pub static GAIN_REQUEST: Signal<CriticalSectionRawMutex, i16> = Signal::new();
+
+pub fn request_gain(tenth_db: i16) {
+    GAIN_REQUEST.signal(tenth_db);
+}
+
+pub fn take_gain_request() -> Option<i16> {
+    GAIN_REQUEST.try_take()
+}
+
 /// Asks the sample loop to retune.
 pub fn request_tune(hz: u32) {
     TUNE_REQUEST.signal(hz);
