@@ -30,6 +30,33 @@ being open.
 Headroom: `.text` 215 KiB of the 224 KiB ITCM region, stack high water 38% of
 48 KiB, and ~23% of a core with the spectrum running.
 
+### Verified across four host platforms
+
+macOS, iOS, Windows 11 Pro and Linux (Raspberry Pi 5), each bringing the link
+up in about half a second, with the spectrum page, WFM stereo, retuning and
+ADS-B all exercised. Three of those are independent CDC-NCM implementations,
+which is the real significance: the link failure this project carried for
+months was blamed on macOS for most of its life, and the same descriptor now
+works everywhere. A protocol bug, not a host quirk.
+
+They do not drive the interface the same way, and the differences are worth
+knowing when reading a capture:
+
+- One host activates the data interface, deactivates it, and reactivates it
+  again about 20 ms later. That is legal, and it is the sequence
+  `Ep::wait_complete` had no way back from -- caught here in the wild, and
+  recovered from in 551 ms.
+- Linux binds `cdc_ncm` and activates once, with no such churn; link up in
+  614 ms.
+- Windows sends no control traffic at all after enumerating -- `setups` sat
+  unchanged for minutes -- where macOS keeps nudging.
+- The host-side MAC is locally administered, so `systemd` will not name the
+  interface from it. On Linux expect `usb0`, not `enx8a4276010002`.
+- Linux takes the interface's carrier state straight from the
+  NETWORK_CONNECTION notification, so `LOWER_UP` there is a direct check on
+  the `bInterval` fix. `NO-CARRIER` with an address configured would be the
+  old bug's fingerprint.
+
 ## Known issues
 
 1. **A second client on port 7000 within ~100 ms of the first disconnecting
