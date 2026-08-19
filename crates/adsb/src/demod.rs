@@ -32,6 +32,31 @@ pub fn frame_samples(samples_per_us: f32) -> usize {
     ceilf((PREAMBLE_US + LONG_BITS as f32) * samples_per_us) as usize + 2
 }
 
+/// First sample at or after the start of chip `k`, which begins at k/2
+/// microseconds.
+///
+/// Integer arithmetic throughout, and that is the point rather than an
+/// optimisation. Chip boundaries are exact multiples of half a microsecond,
+/// and at 2.048 Msps chip 125 starts at sample 128.000000 -- precisely on a
+/// boundary, where floating point rounding decides which side of the chip the
+/// probe lands on. One bit in a frame read from the wrong half, the parity
+/// failed, and nothing decoded.
+///
+/// Truncation is wrong for a different reason: at any rate that is not a whole
+/// number of samples per microsecond, the truncated start index lands in the
+/// *previous* chip. At 2.4 Msps the pulse at 4.5 us begins at sample 10.8 and
+/// truncation reads sample 10, still the gap before it. Only 2.0 Msps escapes
+/// that, which is how a decoder looks correct at one rate and decodes nothing
+/// at another.
+///
+/// A chip is at least one sample wide at every supported rate, so the first
+/// sample at or after its start is always inside it.
+pub const fn chip_sample(k: u32, sample_rate_hz: u32) -> usize {
+    let numerator = k as u64 * sample_rate_hz as u64;
+    // Ceiling division by two million: k/2 microseconds in samples.
+    ((numerator + 1_999_999) / 2_000_000) as usize
+}
+
 /// Squared magnitude of one I/Q pair.
 ///
 /// Squared rather than the magnitude itself: the comparisons that follow are
@@ -82,7 +107,11 @@ pub struct Demodulator {
 impl Demodulator {
     pub fn new(sample_rate_hz: u32) -> Self {
         let per_us = sample_rate_hz as f32 / 1_000_000.0;
-        let at = |us: f32| (us * per_us) as usize;
+
+        // Chip `k` begins at k/2 microseconds, so every boundary is exact in
+        // integers and none of this needs floating point.
+        let chip = |k: u32| chip_sample(k, sample_rate_hz);
+        let at = chip;
 
         // Precomputed once. These offsets depend only on the sample rate, and
         // recomputing them per candidate meant a floating-point multiply and
@@ -92,15 +121,17 @@ impl Demodulator {
         let mut early = [0u16; LONG_BITS];
         let mut late = [0u16; LONG_BITS];
         for bit in 0..LONG_BITS {
-            let us = PREAMBLE_US + bit as f32;
-            early[bit] = at(us) as u16;
-            late[bit] = at(us + 0.5) as u16;
+            // Data begins after the 8 us preamble: chip 16, then two per bit.
+            let k = 16 + 2 * bit as u32;
+            early[bit] = chip(k) as u16;
+            late[bit] = chip(k + 1) as u16;
         }
 
         Self {
             samples_per_us: per_us,
-            high: [at(0.0), at(1.0), at(3.5), at(4.5)],
-            low: [at(0.5), at(1.5), at(2.0), at(2.5), at(3.0), at(4.0), at(5.0)],
+            // Pulses at 0, 1.0, 3.5 and 4.5 us; gaps between them.
+            high: [at(0), at(2), at(7), at(9)],
+            low: [at(1), at(3), at(4), at(5), at(6), at(8), at(10)],
             early,
             late,
             span: frame_samples(per_us),
@@ -124,7 +155,7 @@ impl Demodulator {
         // gap that follows, and that one comparison discards nearly all of
         // the band.
         let first = power[start + self.high[0]];
-        if first == 0 || power[start + self.low[0]] * 2 >= first {
+        if first == 0 || power[start + self.low[0]] >= first {
             return false;
         }
 
@@ -139,12 +170,19 @@ impl Demodulator {
             return false;
         }
 
-        // Every quiet slot must sit clearly below the weakest pulse. Checking
-        // the gaps matters as much as the pulses: a steady carrier passes a
-        // pulses-only test everywhere, and the band is full of those.
+        // Every quiet slot must sit below the weakest pulse. Checking the gaps
+        // matters as much as the pulses: a steady carrier passes a pulses-only
+        // test everywhere, and the band is full of those.
+        //
+        // Strictly below, rather than by a margin. Requiring the gaps to be
+        // 6 dB down looks safer and is not: the receiver passes about 1.2 MHz
+        // while a pulse is half a microsecond, so the filter spreads each
+        // pulse's edges into the gap beside it. A real signal fails a margin
+        // test that noise-free arithmetic suggests it should pass, and the
+        // parity check is what separates signal from coincidence anyway.
         self.low
             .iter()
-            .all(|offset| power[start + offset] * 2 < weakest)
+            .all(|offset| power[start + offset] < weakest)
     }
 
     /// Slices the bits following a preamble at `start`.
@@ -231,29 +269,96 @@ mod tests {
 
     const IDENT: [u8; 14] = hex(b"8D4840D6202CC371C32CE0576098");
 
-    /// Builds the power waveform a transmitter would produce for a frame,
-    /// which is what lets the demodulator be tested without an aeroplane.
+    /// Builds the power waveform a transmitter would produce for a frame.
+    ///
+    /// Stated as the physical condition rather than as sample arithmetic: a
+    /// sample at index `i` represents time `i / rate`, and is high when that
+    /// instant falls inside a pulse. Nothing here mirrors how the demodulator
+    /// picks its sample indices, so agreement between the two means both are
+    /// right rather than that they share a convention.
+    ///
+    /// An earlier version derived pulse edges the same way the decoder derived
+    /// its probes. They agreed on a convention that was wrong, the round trip
+    /// passed at every rate, and real signals decoded to nothing.
     fn transmit(message: &[u8; 14], rate: u32, lead: usize, amplitude: u32) -> Vec<u32> {
         let per_us = rate as f32 / 1_000_000.0;
-        let total = lead + frame_samples(per_us) + 64;
-        let mut out = vec![0u32; total];
 
-        let mut pulse = |us: f32| {
-            let from = lead + (us * per_us) as usize;
-            let to = lead + ((us + 0.5) * per_us) as usize;
-            for s in out.iter_mut().take(to.max(from + 1)).skip(from) {
-                *s = amplitude;
-            }
-        };
-
-        for us in [0.0, 1.0, 3.5, 4.5] {
-            pulse(us);
-        }
+        // Chip index of every pulse, counting half microseconds.
+        let mut pulses: Vec<u32> = std::vec![0, 2, 7, 9];
         for bit in 0..LONG_BITS {
             let one = message[bit / 8] & (1 << (7 - bit % 8)) != 0;
-            pulse(PREAMBLE_US + bit as f32 + if one { 0.0 } else { 0.5 });
+            pulses.push(16 + 2 * bit as u32 + if one { 0 } else { 1 });
+        }
+
+        let total = lead + frame_samples(per_us) + 64;
+        let mut out = std::vec![0u32; total];
+        for (index, sample) in out.iter_mut().enumerate() {
+            if index < lead {
+                continue;
+            }
+            // Sample `i` sits at time i/rate, and is inside chip k when
+            // k/2 <= i/rate < (k+1)/2. Cross-multiplied, that is exact.
+            let i = (index - lead) as u64;
+            let lhs = 2 * i * 1_000_000;
+            if pulses
+                .iter()
+                .any(|k| lhs >= *k as u64 * rate as u64 && lhs < (*k as u64 + 1) * rate as u64)
+            {
+                *sample = amplitude;
+            }
         }
         out
+    }
+
+    #[test]
+    fn every_probe_lands_inside_its_chip() {
+        // The check that would have caught both timing faults: truncating the
+        // chip start, which reads the previous chip, and floating point on an
+        // exact boundary, which reads either side depending on rounding.
+        //
+        // Stated in integers for the same reason the decoder computes them
+        // that way -- a float version of this test cannot judge the boundary
+        // case it exists to catch.
+        for rate in [2_000_000u32, 2_048_000, 2_400_000, 3_200_000] {
+            let demod = Demodulator::new(rate);
+            let inside = |index: usize, k: u32| {
+                let lhs = 2 * index as u64 * 1_000_000;
+                lhs >= k as u64 * rate as u64 && lhs < (k as u64 + 1) * rate as u64
+            };
+
+            for (offset, k) in demod.high.iter().zip([0u32, 2, 7, 9]) {
+                assert!(inside(*offset, k), "{rate}: pulse chip {k} read at {offset}");
+            }
+            for (offset, k) in demod.low.iter().zip([1u32, 3, 4, 5, 6, 8, 10]) {
+                assert!(inside(*offset, k), "{rate}: gap chip {k} read at {offset}");
+            }
+            for bit in 0..LONG_BITS {
+                let k = 16 + 2 * bit as u32;
+                assert!(
+                    inside(demod.early[bit] as usize, k),
+                    "{rate}: bit {bit} early half read outside its chip"
+                );
+                assert!(
+                    inside(demod.late[bit] as usize, k + 1),
+                    "{rate}: bit {bit} late half read outside its chip"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn it_decodes_at_every_supported_rate() {
+        // The rates the dongle can actually be set to. A decoder can look
+        // correct at 2 Msps, where samples align to whole microseconds, and
+        // decode nothing at 2.048 or 2.4.
+        for rate in [2_000_000u32, 2_048_000, 2_400_000, 3_200_000] {
+            let wave = transmit(&IDENT, rate, 97, 9_000);
+            let demod = Demodulator::new(rate);
+            let mut seen = Vec::new();
+            demod.scan(&wave, |f| seen.push(*f));
+            assert_eq!(seen.len(), 1, "{rate} Msps found {} frames", seen.len());
+            assert_eq!(&seen[0], &IDENT, "{rate} Msps decoded wrongly");
+        }
     }
 
     #[test]
@@ -368,3 +473,4 @@ mod tests {
         assert_eq!(scan.candidates, 0);
     }
 }
+

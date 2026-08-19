@@ -294,6 +294,13 @@ async fn clock_check(_spawner: Spawner) {
                 accepted,
                 rejected,
             );
+            let (peak, mean) = adsb_rx::power_levels();
+            defmt::info!(
+                "adsb signal: peak {=u32}, mean {=u32}, ratio {=u32}x",
+                peak,
+                mean,
+                if mean > 0 { peak / mean } else { 0 },
+            );
         }
 
         let (audio_cycles, audio_calls) = cycles::AUDIO.take();

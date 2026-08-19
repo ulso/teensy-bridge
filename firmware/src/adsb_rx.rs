@@ -37,6 +37,11 @@ static ACCEPTED: AtomicU32 = AtomicU32::new(0);
 /// number that distinguishes "hearing nothing" from "hearing something and
 /// decoding it wrongly".
 static CANDIDATES: AtomicU32 = AtomicU32::new(0);
+/// Strongest and typical sample power seen, for judging whether anything is
+/// arriving at all. A detector that is too strict and an antenna that hears
+/// nothing both produce zero frames; these tell them apart.
+static PEAK_POWER: AtomicU32 = AtomicU32::new(0);
+static MEAN_POWER: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Release);
@@ -44,6 +49,14 @@ pub fn set_enabled(on: bool) {
 
 pub fn is_enabled() -> bool {
     ENABLED.load(Ordering::Acquire)
+}
+
+/// Strongest sample power since the last call, and a recent mean.
+pub fn power_levels() -> (u32, u32) {
+    (
+        PEAK_POWER.swap(0, Ordering::Relaxed),
+        MEAN_POWER.load(Ordering::Relaxed),
+    )
 }
 
 pub fn counters() -> (u32, u32) {
@@ -116,6 +129,26 @@ impl Receiver {
         let carried = self.carried;
         let produced = power_buffer(iq, &mut self.power[carried..]);
         let filled = carried + produced;
+
+        // Cheap survey of the buffer: the strongest sample, and the mean.
+        // A real pulse stands far above the noise, so if the peak sits close
+        // to the mean there is nothing to decode however permissive the
+        // detector is made.
+        {
+            let window = &self.power[carried..filled];
+            let mut peak = 0u32;
+            let mut total = 0u64;
+            for v in window {
+                if *v > peak {
+                    peak = *v;
+                }
+                total += *v as u64;
+            }
+            PEAK_POWER.fetch_max(peak, Ordering::Relaxed);
+            if !window.is_empty() {
+                MEAN_POWER.store((total / window.len() as u64) as u32, Ordering::Relaxed);
+            }
+        }
 
         let mut frames: [[u8; 14]; 8] = [[0; 14]; 8];
         let mut found = 0usize;

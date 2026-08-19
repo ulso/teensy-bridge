@@ -803,3 +803,52 @@ repaired, re-check in this order:
    untested and audio is the most timing-sensitive path.
 3. Then ADS-B: tune 1090 MHz, send `a1`, and read `/api/aircraft`. Expect
    nothing without a suitable antenna; a quarter wave is about 6.5 cm.
+
+## ADS-B: a real timing bug, then self-interference
+
+### The bug the tests were complicit in
+
+Chip probe positions were computed by truncating `us * samples_per_us`. At any
+rate that is not a whole number of samples per microsecond -- 2.048 and 2.4
+among them -- that lands in the *previous* chip. At 2.4 Msps the pulse at
+4.5 us begins at sample 10.8 and truncation read sample 10, still the gap.
+
+The round-trip test passed anyway, at every rate, because `transmit()` built
+its waveform with the same truncation. Test and decoder agreed on a convention
+that was wrong. The test now states the physical condition -- a sample at index
+`i` is high when `i / rate` falls inside a pulse -- so agreement means both are
+right rather than that they share a mistake.
+
+Ceiling was not enough either. At 2.048 Msps chip 125 begins at sample
+128.000000, exactly on a boundary, where floating point rounding decides which
+side the probe lands on. One bit read from the wrong half, parity failed,
+nothing decoded. Chip boundaries are exact multiples of half a microsecond, so
+they are now computed in integer arithmetic and the ambiguity does not exist.
+
+`every_probe_lands_inside_its_chip` checks all four supported rates, and is
+itself stated in integers -- a float version cannot judge the boundary case it
+exists to catch.
+
+### Why there are still no aircraft
+
+Not the decoder. An independent Python implementation, run over the same raw
+I/Q captured through this board's own `rtl_tcp` server, also finds zero frames
+from 8350 candidates. Two implementations agreeing is what rules the software
+out.
+
+Analysing those captured pulses says what is actually arriving:
+
+- **Width is one sample.** Median 0.42 us at 2.4 Msps, with the 10th and 90th
+  percentiles also 0.42. A real 0.5 us pulse through this receiver's ~1.2 MHz
+  passband is *smeared wider*, never narrower.
+- **2341 per second**, far above any plausible aircraft message rate.
+- **No gaps near 20.3 us**, so not Mode A/C transponder replies either.
+
+Single-sample spikes at that rate are impulse noise. A bare wire beside a
+600 MHz processor streaming several megabytes a second over USB is an efficient
+antenna for the board's own switching noise, and being resonant at 1090 MHz it
+couples more of everything there -- which explains the higher mean at 1090 than
+at 1000 without any aircraft being involved.
+
+**Next: get the antenna away from the board on a length of coax, at or outside
+the window.** Nothing in the decoder is worth touching until the input changes.
