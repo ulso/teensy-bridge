@@ -850,5 +850,21 @@ antenna for the board's own switching noise, and being resonant at 1090 MHz it
 couples more of everything there -- which explains the higher mean at 1090 than
 at 1000 without any aircraft being involved.
 
-**Next: get the antenna away from the board on a length of coax, at or outside
-the window.** Nothing in the decoder is worth touching until the input changes.
+**That was the whole problem.** Moving to a mag-mount whip by the window, on
+coax away from the board, produced aircraft immediately:
+
+```
+4CA84B RYR4SE   5600 ft  59.736 N 18.191 E  247 kt  hdg 004  -576 fpm
+4ACA86 NSZ4505 17900 ft  59.327 N 18.553 E  353 kt  hdg 177
+4CAD95          5075 ft  59.567 N 17.891 E  221 kt  hdg 245
+4CAF24 SAS96X  10325 ft  59.554 N 17.539 E  320 kt  hdg 274
+```
+
+Positions cluster around Arlanda, and RYR4SE descending at 5600 ft north-east
+of the field is an approach. Real callsigns, plausible geometry, CPR positions
+resolving from message pairs -- the chain works end to end.
+
+About one frame a second, which is modest: the antenna is a coil-loaded
+2 m/70 cm mobile whip rather than anything cut for 1090 MHz, and it is indoors.
+A purpose-built antenna outdoors would give orders of magnitude more. But the
+receiver is no longer the limit.
