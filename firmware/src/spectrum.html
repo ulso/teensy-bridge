@@ -305,6 +305,7 @@ function tune(target) {
   if (value < 24e6 || value > 1800e6) { el('note').textContent = 'out of range (24 MHz – 1.8 GHz)'; return; }
   socket.send('f' + value);
   el('freq').value = (value / 1e6).toFixed(3).replace(/0+$/,'').replace(/\.$/,'');
+  adsbCheck(value);
 
   // Suggest the mode this band normally uses. Wrong mode is the easiest
   // mistake to make here and the hardest to diagnose by ear.
@@ -406,6 +407,7 @@ let didDrag = false;
       // Settle on wherever the drag ended.
       if (panPending !== null && socket && socket.readyState === 1) {
         socket.send('f' + Math.round(panPending));
+        adsbCheck(panPending);
       }
     }
   });
@@ -436,6 +438,7 @@ let didDrag = false;
       touchX = null;
       if (panPending !== null && socket && socket.readyState === 1) {
         socket.send('f' + Math.round(panPending));
+        adsbCheck(panPending);
       }
     }
   });
@@ -586,6 +589,22 @@ el('listen').onclick = () => audioWs ? stopAudio() : startAudio();
 // ── ADS-B ──────────────────────────────────────────────────────────────────
 
 let adsbOn = false, adsbTimer = null;
+
+// ADS-B only means anything at 1090 MHz, and decoding costs about two thirds
+// of the board's processor. Tuning away therefore switches it off rather than
+// leaving a stale panel and a large amount of wasted work behind. The
+// tolerance keeps it on while panning around the band, since the span itself
+// is a couple of megahertz.
+const ADSB_HZ = 1090e6, ADSB_TOLERANCE = 1.5e6;
+
+function adsbStillRelevant(hz) {
+  return Math.abs(hz - ADSB_HZ) <= ADSB_TOLERANCE;
+}
+
+/// Turns ADS-B off if the given frequency has left its band.
+function adsbCheck(hz) {
+  if (adsbOn && !adsbStillRelevant(hz)) setAdsb(false);
+}
 const plan = el('plan'), pctx = plan.getContext('2d');
 
 function setAdsb(on) {
@@ -597,8 +616,14 @@ function setAdsb(on) {
     tune(1090e6);
     poll();
     adsbTimer = setInterval(poll, 1000);
-  } else if (adsbTimer) {
-    clearInterval(adsbTimer); adsbTimer = null;
+  } else {
+    if (adsbTimer) { clearInterval(adsbTimer); adsbTimer = null; }
+    // Cleared rather than frozen: aircraft left on screen after decoding
+    // stops look current and are not.
+    el('atable').querySelector('tbody').innerHTML = '';
+    el('atable').hidden = true;
+    el('none').hidden = false;
+    pctx.clearRect(0, 0, plan.width, plan.height);
   }
 }
 el('adsbtoggle').onclick = () => setAdsb(!adsbOn);
