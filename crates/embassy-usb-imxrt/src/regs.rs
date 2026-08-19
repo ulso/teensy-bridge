@@ -151,3 +151,76 @@ mod tests {
         assert_eq!(transfer_type(EndpointType::Interrupt), 0b11);
     }
 }
+
+/// Iterations to spin before giving up on a hardware handshake.
+///
+/// These waits normally clear in microseconds. The bound only has to be far
+/// enough above that to never trip in ordinary use: each pass is an
+/// uncached MMIO read, tens of cycles, so this is milliseconds of grace at
+/// 600 MHz.
+const SPIN_LIMIT: u32 = 200_000;
+
+/// Waits for `mask` to clear in `reg`, giving up rather than spinning forever.
+///
+/// Returns false if it gave up.
+///
+/// Every one of these waits is on the controller acting. If it is halted,
+/// suspended, or reset midway, the bit never clears -- and an unbounded spin
+/// in a task takes the whole executor with it, because the executor is
+/// cooperative and this loop never yields. That failure is silent and total:
+/// no logging, no fault handler, no watchdog, and the LED frozen wherever it
+/// happened to be. Giving up instead leaves one endpoint stalled, which the
+/// class layer above is built to recover from.
+#[must_use]
+pub fn spin_until_clear(reg: &imxrt_ral::RWRegister<u32>, mask: u32) -> bool {
+    spin_until(|| reg.read() & mask == 0)
+}
+
+/// The bounded-spin policy on its own, so it can be tested without hardware.
+#[must_use]
+pub fn spin_until(mut done: impl FnMut() -> bool) -> bool {
+    for _ in 0..SPIN_LIMIT {
+        if done() {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+#[cfg(test)]
+mod spin_tests {
+    use super::*;
+
+    #[test]
+    fn a_condition_that_comes_true_is_reported_as_success() {
+        let mut polls = 0;
+        assert!(spin_until(|| {
+            polls += 1;
+            polls == 5
+        }));
+        assert_eq!(polls, 5, "should stop as soon as the condition holds");
+    }
+
+    #[test]
+    fn an_already_true_condition_costs_one_poll() {
+        let mut polls = 0;
+        assert!(spin_until(|| {
+            polls += 1;
+            true
+        }));
+        assert_eq!(polls, 1);
+    }
+
+    #[test]
+    fn a_condition_that_never_holds_gives_up_rather_than_hanging() {
+        // The whole point: hardware that never acts must not take the
+        // executor with it. If this test hangs, the bug is back.
+        let mut polls = 0u32;
+        assert!(!spin_until(|| {
+            polls += 1;
+            false
+        }));
+        assert_eq!(polls, SPIN_LIMIT, "gave up early or late");
+    }
+}

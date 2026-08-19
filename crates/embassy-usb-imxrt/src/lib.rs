@@ -422,7 +422,12 @@ impl<'d, const N: u8> Driver<'d, N> {
         // Controller reset. This clears the endpoint list pointer, so it must
         // happen before ASYNCLISTADDR is written.
         usb.USBCMD.write(usbcmd::RST);
-        while usb.USBCMD.read() & usbcmd::RST != 0 {}
+        if !regs::spin_until_clear(&usb.USBCMD, usbcmd::RST) {
+            // Nothing useful can follow a controller that will not reset, but
+            // carrying on and failing visibly beats hanging here forever.
+            #[cfg(feature = "defmt")]
+            defmt::error!("usb{=u8}: controller reset never completed", N);
+        }
 
         // The interrupt threshold resets to a value that batches completions
         // over several microframes. Zero means "interrupt immediately", which
@@ -585,9 +590,19 @@ impl<const N: u8> Bus<N> {
         usb.ENDPTNAK.write(usb.ENDPTNAK.read());
         usb.ENDPTNAKEN.write(0);
 
-        while usb.ENDPTPRIME.read() != 0 {}
+        // Both of these are the controller finishing with the endpoint list.
+        // A bus reset can arrive while a transfer is primed, which is exactly
+        // when they are slowest to clear -- and exactly when hanging would be
+        // worst, since the host is waiting for the device to come back.
+        if !regs::spin_until_clear(&usb.ENDPTPRIME, u32::MAX) {
+            #[cfg(feature = "defmt")]
+            defmt::warn!("usb{=u8}: primes outstanding through a bus reset", N);
+        }
         usb.ENDPTFLUSH.write(u32::MAX);
-        while usb.ENDPTFLUSH.read() != 0 {}
+        if !regs::spin_until_clear(&usb.ENDPTFLUSH, u32::MAX) {
+            #[cfg(feature = "defmt")]
+            defmt::warn!("usb{=u8}: flush outstanding through a bus reset", N);
+        }
 
         // Disable every data endpoint; the host will re-configure us.
         for index in 1..MAX_ENDPOINTS {
