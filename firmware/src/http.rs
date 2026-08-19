@@ -32,11 +32,14 @@ const CAPABILITIES: &str = concat!(
 
 /// Concurrent listeners.
 ///
-/// A WebSocket occupies its socket until the client goes away, so a single
-/// listener means the spectrum stream locks out every other request -- the
-/// page cannot be reloaded and a second tab cannot connect. Three allows one
-/// live stream plus ordinary page and API traffic.
-pub const LISTENERS: usize = 3;
+/// A WebSocket holds its socket for the life of the connection, so listeners
+/// are consumed by streams rather than by requests. One browser tab already
+/// wants three -- the page, the spectrum socket and the audio socket -- and a
+/// reload leaves the previous sockets lingering until they time out, so three
+/// means a reload is refused and the page sits waiting to connect.
+///
+/// Six leaves room for a tab, a reload in flight, and a second viewer.
+pub const LISTENERS: usize = 6;
 
 #[embassy_executor::task(pool_size = LISTENERS)]
 pub async fn run(stack: Stack<'static>) -> ! {
