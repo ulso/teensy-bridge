@@ -14,20 +14,49 @@ being open.
   transfers, enumeration, configuration parsing, bulk in/out.
 - **CDC-ACM bridge** on TCP 7000. Verified with a BleuIO: 276 bytes of AT
   traffic in one session, no transfer errors, link stable.
+- **RTL-SDR (RTL2832U + R828D)**: tuner PLL locks from the 40 m band to
+  1090 MHz, gain control, streaming ring with zero overruns at every rate.
+- **`rtl_tcp` server** on 1234. 65 MB with zero overruns, driven by SDR++ on
+  macOS and CoronaSDR on iPad and iPhone.
+- **Browser spectrum analyser**: FFT waterfall, click-to-tune, drag panning,
+  hover readout, passband overlay. Served from the board itself.
+- **Demodulation**: WFM, NFM, AM, USB, LSB, CW, with 50 us de-emphasis.
+  **FM stereo** confirmed by ear on a real broadcast.
+- **ADS-B**: DF17 decoded with CRC and CPR position, aircraft plotted with
+  callsigns. Verified against real traffic over Stockholm.
 - Services advertised: `_rtl_tcp._tcp` (1234) and `_usbserial._tcp` (7000,
   only while a device is attached).
 
+Headroom: `.text` 215 KiB of the 224 KiB ITCM region, stack high water 38% of
+48 KiB, and ~23% of a core with the spectrum running.
+
 ## Known issues
 
-1. **`_rtl_tcp._tcp` is advertised with nothing listening.** Either implement
-   the server or stop advertising it.
+1. **A second client on port 7000 within ~100 ms of the first disconnecting
+   can be refused.** The socket is closed and re-accepted with a short settle
+   delay; a reconnect inside that window meets a socket still tearing down.
+   Retrying connects. Not diagnosed further.
 
-2. **`AUTO_RESET_ON_LINK_FAILURE` in `main.rs` is a debugging harness**, not a
-   feature. It reboots if the link does not come up within 12s. It was built
-   for a misdiagnosis (the link comes up fine and used to die later) and
-   should be removed or reconsidered.
+2. **`opt-level = "s"` triggers an imprecise bus fault.** With `"s"` the board
+   takes a bus fault (CFSR `IMPRECISERR`) about two seconds after the radio
+   starts streaming, but only when the network link is also up, and resets. At
+   `"z"` it runs indefinitely. **`"z"` masks it; it is not fixed.** There is a
+   latent bug that different inlining exposes, and it deserves a real hunt.
 
-3. **Bulk transfers are polled with a single 512-byte bounce buffer.** Fine
+   Ruled out by measurement, not argument: stack overflow (high water 38% of
+   48 KiB), OCRAM backing (all 512 KiB reads and writes), the TCM address
+   windows, the FlexRAM bank split (including a power-of-two DTCM), watchdogs,
+   and the allocator (there isn't one). The fault record puts it in the USB
+   host interrupt, but an imprecise fault reports whichever context happens to
+   be running when the buffered write drains, and that interrupt fires
+   constantly during streaming -- so it may only be the likeliest bystander.
+
+3. **`AUTO_RESET_ON_LINK_FAILURE` in `main.rs` is a debugging harness**, not a
+   feature. It reboots if the link does not come up within 12s. With both link
+   faults above fixed it should now be redundant; it is kept for the moment on
+   the owner's call, as insurance while the fixes get airtime.
+
+4. **Bulk transfers are polled with a single 512-byte bounce buffer.** Fine
    for a serial console, nowhere near enough for the SDR. See below.
 
 ## Corrected diagnosis: the "second session" bug
@@ -125,10 +154,18 @@ the tuner driver being right.
 
 ### Debugging note
 
-The boot log takes ~26 s to fully emit, because the CDC-NCM link with the host
-takes many seconds to establish. A capture window shorter than that shows the
-first few messages and then apparent silence, which looks exactly like a hang
-and is not one. Capture for 45 s or more before concluding anything about boot.
+Boot now reaches a configured link in about 0.6 s. This note used to say ~26 s
+and blamed the CDC-NCM link; both halves were wrong. The 22 seconds were the
+`diag::stage` blink codes busy-waiting (now off), and the link took 4 s because
+of the `bInterval` bug, not because links are slow.
+
+The reason it took so long to see that is worth keeping: **`defmt-print` output
+through a pipe arrives in bursts**, so timestamps taken on the host measure
+when the pipe flushed, not when the board logged. Every log line now carries
+board time -- trust that, and nothing else, for anything finer than seconds.
+The FTDI also holds a surprising amount of backlog, so the first screenful
+after connecting is usually stale: reset the board with `r` and read forward,
+rather than drawing conclusions from the tail of a buffer.
 
 `b` on the log UART enters the HalfKay bootloader via `bkpt #251`, so
 reflashing no longer needs the program button.
@@ -291,23 +328,50 @@ resets the FIFO before every capture and now so does this.
 read 2551 then 1275 then 850 kB/s while the byte count sat frozen: a dead
 stream presented as a gently declining rate. It now measures over the reporting
 window, so a stall reads as zero.
-- The intermittent CDC-NCM link failure at boot, which the auto-reset harness
-  papers over. Seen several times per session.
+- ~~The intermittent CDC-NCM link failure at boot.~~ **Solved.** It was two
+  separate faults, both on our side, both found with a Beagle 480 capture.
 
-  **It is probably not our driver.** The same symptom appears on the
-  pico-io-bridge (RP2040, Rust) and on RP2040 under Zephyr's new USB stack.
-  Three independent device stacks across two MCU families cannot share a bug in
-  this ChipIdea driver, so the common factor is the host: macOS's CDC-NCM
-  support.
+  The guess recorded here previously -- that the NETWORK_CONNECTION
+  notification was involved -- was the right neighbourhood and the wrong
+  mechanism, and blaming macOS was wrong.
 
-  Worth investigating when it comes up the list: macOS needs the interrupt
-  notification endpoint to report the link, and the plausible race is the
-  device sending NETWORK_CONNECTION before the host has selected data-interface
-  alt setting 1, so the notification lands nowhere and macOS never learns the
-  link is up. That would be timing-dependent and host-specific, matching all
-  three observations. `AUTO_RESET_ON_LINK_FAILURE` currently hides it -- and
-  note that harness was built for a different bug that turned out to be a
-  misdiagnosis, so it should not be taken as evidence of anything.
+  **Fault one: an illegal `bInterval` at high speed.** `embassy-usb`'s CDC-NCM
+  class asks for `bInterval = 255` and the field is written into the descriptor
+  unchanged. At full speed that means 255 ms and is legal. At high speed the
+  field is an *exponent*: the period is `2^(bInterval - 1)` microframes, legal
+  range 1..=16. The host clamps 255 to 16, giving 2^15 microframes. Measured on
+  the wire, the host polled the notification endpoint every **4096.405 ms**,
+  and the device's NETWORK_CONNECTION arrived 4.06 s after the host activated
+  the data interface -- by which time macOS had given up and put the interface
+  back to alternate setting 0.
+
+  Fixed in `embassy-usb-imxrt`, not by patching `embassy-usb`: the descriptor
+  takes `bInterval` from the `EndpointInfo` the *driver* returns, and the
+  driver is the only component that knows the bus speed. See
+  `polling_interval`, and the tests that hold it to never encoding a period
+  slower than was asked for. Link-up went from ~4 s to 7 ms.
+
+  **Fault two: no way back once the host deactivated us.** Hosts routinely take
+  an interface's endpoints away by selecting alternate setting 0, including
+  between enumerating a device and deciding to use it. `Ep::wait_complete`
+  resolved only on a transfer completion, so a read parked across that waited
+  for a completion a disabled endpoint can never produce, and never returned.
+  `embassy-usb`'s NCM runner is built to recover -- an error out of
+  `read_packet` drops the link, re-enters `wait_connection`, and re-announces
+  when the endpoint comes back -- but that path needs an error, and the driver
+  produced none. The entry check for a disabled endpoint was there; it was
+  useless once already awaiting.
+
+  Symptom: the board reports its link up while the host holds an interface that
+  enumerated and then went silent forever. Fixed by resolving the wait on
+  disable as well as completion. Note that endpoint zero is exempt --
+  `Bus::endpoint_set_enabled` ignores it, so its enabled bit is never set and
+  checking it blindly fails every control transfer.
+
+  The RP2040/Zephyr correlation that made this look host-side remains
+  unexplained, and is now suspect: the RP2040 is full-speed only, where
+  `bInterval = 255` is legal and means 255 ms. If that board shows the same
+  symptom it is a different cause wearing the same face.
 
 ## Gain slider killed the stream (fixed)
 
@@ -777,32 +841,142 @@ is the price of scanning every sample at full rate.
 
 ## Instruction memory is nearly full
 
-`.text` is 195068 bytes against an ITCM region of 196608 -- **1540 bytes
-spare**. The next feature will not fit.
+`.text` was 195068 bytes against an ITCM region of 196608 -- 1540 bytes spare,
+and the next feature would not have fit.
 
-Two things were done to get there, both of which should be revisited:
+**Both parts of this are now resolved.**
 
-- `opt-level` moved from `"s"` to `"z"`. This has **not** been measured against
-  the DSP, and the audio chain was already the most expensive thing on the
-  board at 23% of a core.
-- The proper fix was attempted and abandoned: `teensy4-bsp` hard-codes the
-  FlexRAM split at six 32 KiB banks of instruction memory and ten of data,
-  while this firmware leaves over a hundred kilobytes of data memory unused.
-  Overriding it means dropping the BSP's `rt` feature and supplying our own
-  `RuntimeBuilder`, but that feature is what provides `cortex-m-rt`, and the
-  build fails to link. Worth solving properly before adding anything else.
+- The FlexRAM split was the real fix and it works. `firmware/build.rs` supplies
+  the linker script through `RuntimeBuilder`, moving one 32 KiB bank from data
+  to instruction memory: seven banks of ITCM (224 KiB) and nine of DTCM
+  (288 KiB). The blocker was never `cortex-m-rt` itself -- it was that
+  `imxrt-rt` needs its `device` feature, without which `device.x` is missing
+  and every interrupt vector is an undefined symbol. `teensy4-bsp`'s `rt`
+  feature turns out to do nothing but pull in `imxrt-rt`, so dropping it costs
+  nothing.
+- Data pressure was relieved separately by moving the six HTTP listeners'
+  socket buffers (9 KiB each) out of DTCM into an OCRAM `.uninit` pool, the
+  same pattern `rtl_tcp` uses. Socket scratch is touched at network rates, not
+  DSP rates, and has no business in tightly-coupled memory. That freed ~55 KiB
+  of DTCM as headroom for further demodulators rather than as a one-time patch.
+- `opt-level` is back at `"z"`, but **not for size** -- see known issue 2. It
+  is masking a bus fault.
 
 ## Resuming
 
-The board currently holds an **unverified** build: ADS-B included, `opt-level`
-changed, and no hardware confirmation of any of it. When the host connector is
-repaired, re-check in this order:
+The board is verified on hardware: link up in ~0.6 s from reset, DHCP, mDNS,
+dongle enumerated, streaming, FM stereo confirmed by ear on a real broadcast,
+and 23% of a core with the spectrum running.
 
-1. That the dongle enumerates and the spectrum returns at all.
-2. That the previously working modes still behave -- `opt-level="z"` is
-   untested and audio is the most timing-sensitive path.
-3. Then ADS-B: tune 1090 MHz, send `a1`, and read `/api/aircraft`. Expect
-   nothing without a suitable antenna; a quarter wave is about 6.5 cm.
+Diagnostics added while solving the link failure, all worth keeping:
+
+- **Board-side timestamps on every log line** (`defmt::timestamp!`). Host-side
+  timestamps cannot measure anything finer than seconds -- the log crosses a
+  UART, an FTDI latency timer and a pipe, so lines arrive in bursts. Two wrong
+  conclusions in one session came from reading those gaps as board time.
+- **Reset cause** from `SRC.SRSR` at boot, which distinguishes a watchdog from
+  a software reset or lockup. A silent restart is otherwise indistinguishable
+  from a hang.
+- **A fault record in `.uninit` that survives the reset**, with a breadcrumb for
+  faults that have no usable PC, plus separate Bus/Usage/MemManage handlers so
+  a fault no longer escalates to `HardFault` at priority -1 and lock the core
+  up reporting nothing.
+- **Stack high-water measurement** by painting the unused stack at boot.
+- **`SEI` unmasked on the host controller.** It was masked, so a controller
+  being refused its own memory accesses reported nothing at all.
+- **`tools/enter_bootloader.py`**, which sends the firmware's `b` command so
+  flashing needs no button press. Run it *before* the loader, never alongside:
+  a sender still running when the new firmware boots knocks it straight back
+  into the bootloader, which looks exactly like a board that failed to start.
+
+The boot blink codes in `diag::stage` are now off by default
+(`BOOT_BLINK_CODES`). They are busy-waits totalling **22 seconds** across the
+eight checkpoints in `main`, which also delayed the USB device appearing to the
+host by the same 22 seconds. They earned that while the board was dying partway
+through bring-up; they are left in place, numbering unchanged, for next time.
+
+## Switching WFM to ADS-B froze the board (fixed)
+
+Changing mode stopped the stream, then dropped the link, then nothing: no
+ping, no HTTP, no serial, no response to the `r` reboot command, no reset, and
+the LED dark. The board had to be recovered with the program button.
+
+The LED is what identified it. Both fault handlers blink distinctive patterns
+and neither was running, and a genuine core lockup resets this chip through
+`LOCKUP_SYSRESETREQ` -- which had not happened either. So no fault had
+occurred: the CPU was simply somewhere it would never leave.
+
+**Five unbounded hardware waits in `embassy-usb-imxrt`**, of the form
+
+    while usb.ENDPTPRIME.read() & bit != 0 {}
+
+The controller clears `ENDPTPRIME` once it has read the queue head. If it is
+not running, or a bus reset or suspend arrives mid-prime, the bit never
+clears. No timeout, no yield -- and the executor is cooperative, so one task
+spinning there stops every other task on the board. That is why the stream
+stopped first and the link followed: nothing was being serviced, so the host
+saw a device that had gone silent.
+
+Switching to ADS-B changes the sample rate, which tears the stream down and
+rebuilds it while retuning, so the controller is busy exactly when something
+re-primes.
+
+Worth noting for contrast: every equivalent wait in `imxrt-usbh` was already
+bounded, yielding with `Timer::after` and returning a real error. The two
+crates had different standards for the same hazard, and only one of them was
+written after being bitten by it.
+
+All five now spin a bounded number of times and give up with a warning. A
+timed-out prime leaves one endpoint stalled, which the class layer recovers
+from -- see the `wait_complete` change above. `regs::spin_until` carries the
+policy so it can be tested without hardware, including a test whose condition
+never holds: if the bound is ever removed, that test hangs instead of the
+board.
+
+Verified by driving the switch six times over `tools/ws_command.py`: no
+warnings, no faults, 200 s of unbroken uptime, and ADS-B decoding real traffic
+(SAS084 at 7525 ft) either side of the change.
+
+**A general rule this earned:** in cooperative firmware, a spin on hardware is
+a spin on the whole system. Every one needs a bound, and the bound needs a
+test, because the failure mode is a board that cannot even tell you it died.
+
+## FM stereo: the same complicit-test trap, again
+
+The pilot loop locked and the tests passed at 20 dB of channel separation. On
+air it added noise and no width at all.
+
+The regenerated 38 kHz carrier was `cos(2*phi)` where it had to be
+`sin(2*phi)`. The loop locks with `osc.im` in phase with the 19 kHz pilot, and
+the difference channel rides on the pilot's second harmonic *in that same
+phase*, so a cosine is 90 degrees out. In quadrature the product with L-R
+averages to zero: no difference signal is recovered, and the only thing that
+survives into the audio is the noise around 38 kHz -- added to one channel and
+subtracted from the other.
+
+**The test's own multiplex generator put the difference channel on a cosine
+while the pilot was a sine.** Generator and demodulator shared the same
+misunderstanding, agreed perfectly, and the separation assertion sailed
+through. This is the second time in this project that a test manufacturing its
+own input has confirmed only that the author was self-consistent -- the ADS-B
+chip-timing bug below was the first.
+
+Fixed in the order that proves it: the generator was corrected first and the
+existing code confirmed to fail against it, and only then the demodulator. The
+lock test was correlating against a cosine too, which would have accepted a
+quadrature carrier as perfect; it now correlates against the true subcarrier.
+Both tests carry a comment saying why sine and not cosine, because the mistake
+is invisible once written.
+
+Found by listening, not by testing. Worth remembering for the next DSP test:
+derive the reference from the standard, never from the implementation.
+
+There is also a bandpass in front of the phase detector now. Without it the
+detector sees the raw composite, where programme audio is ten times the pilot,
+and the loop tracks the music: a mono station read 0.018 against a stereo
+station's 0.028. With a Q-20 resonator at 19 kHz the mono floor is 0.0000029
+against 0.050 for a nominal pilot -- four orders of magnitude, and the 0.004
+threshold has room on both sides.
 
 ## ADS-B: a real timing bug, then self-interference
 
