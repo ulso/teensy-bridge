@@ -93,6 +93,8 @@
     <option value="lsb">LSB</option>
     <option value="cw">CW</option>
   </select>
+  <label><input type="checkbox" id="stereo" checked> stereo</label>
+  <span class="tag" id="stereostate">—</span>
   <label for="vol">vol</label>
   <input id="vol" type="range" min="0" max="100" value="70" style="width:110px">
   <span class="tag">offset <b id="offset">0 Hz</b></span>
@@ -539,6 +541,11 @@ function sendMode() {
 }
 el('mode').onchange = sendMode;
 el('vol').oninput = () => { if (gain) gain.gain.value = el('vol').value / 100; };
+el('stereo').onchange = () => {
+  const on = el('stereo').checked;
+  if (audioWs && audioWs.readyState === 1) audioWs.send('s' + (on ? 1 : 0));
+  if (socket && socket.readyState === 1) socket.send('s' + (on ? 1 : 0));
+};
 
 function startAudio() {
   // Created on a click: browsers refuse to start audio without one.
@@ -553,15 +560,23 @@ function startAudio() {
   audioWs.onopen = () => {
     el('listen').textContent = '■ Stop';
     sendMode();
+    audioWs.send('s' + (el('stereo').checked ? 1 : 0));
     el('note').textContent = 'listening';
   };
   audioWs.onmessage = ev => {
     const view = new DataView(ev.data);
     const rate = view.getUint32(0, true);
-    const n = (ev.data.byteLength - 4) / 2;
-    const buf = audioCtx.createBuffer(1, n, rate);
-    const ch = buf.getChannelData(0);
-    for (let i = 0; i < n; i++) ch[i] = view.getInt16(4 + i * 2, true) / 32768;
+    const locked = view.getUint32(4, true) !== 0;
+    // Always two interleaved channels; a mono source sends the same value to
+    // both, so the format never changes mid-stream.
+    const n = (ev.data.byteLength - 8) / 4;
+    const buf = audioCtx.createBuffer(2, n, rate);
+    const l = buf.getChannelData(0), r = buf.getChannelData(1);
+    for (let i = 0; i < n; i++) {
+      l[i] = view.getInt16(8 + i * 4, true) / 32768;
+      r[i] = view.getInt16(10 + i * 4, true) / 32768;
+    }
+    el('stereostate').textContent = locked ? 'stereo' : 'mono';
 
     const src = audioCtx.createBufferSource();
     src.buffer = buf;
@@ -582,6 +597,7 @@ function stopAudio() {
   if (audioWs) { const w = audioWs; audioWs = null; w.close(); }
   if (audioCtx) { audioCtx.close(); audioCtx = null; }
   el('listen').textContent = '▶ Listen';
+  el('stereostate').textContent = '—';
 }
 
 el('listen').onclick = () => audioWs ? stopAudio() : startAudio();

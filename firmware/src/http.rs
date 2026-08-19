@@ -25,7 +25,7 @@ const CAPABILITIES: &str = concat!(
     r#""usbSerial":{"protocol":"RAW","port":7000,"service":"_usbserial._tcp"},"#,
     r#""rtlTcp":{"protocol":"RTL-TCP","port":1234,"service":"_rtl_tcp._tcp"},"#,
     r#""spectrum":{"websocket":"/spectrum","bins":1024,"format":"u8-db"},"#,
-    r#""audio":{"websocket":"/audio","format":"PCM_S16LE","modes":["nfm","wfm","am","usb","lsb","cw"]},"#,
+    r#""audio":{"websocket":"/audio","format":"PCM_S16LE","channels":2,"modes":["nfm","wfm","am","usb","lsb","cw"]},"#,
     r#""adsb":{"api":"/api/aircraft","frequencyHz":1090000000},"#,
     r#""pages":{"spectrum":"/"}"#
 );
@@ -445,15 +445,19 @@ async fn stream_audio(
         //
         // The rate is carried per block because it follows the dongle's sample
         // rate through the decimation and rarely lands on exactly 48 kHz.
-        let payload = 4 + block.samples.len() * 2;
-        let mut out = [0u8; 8 + crate::audio::BLOCK * 2];
+        // Header carries the rate and whether the pilot is locked, so the
+        // page can say "stereo" truthfully rather than reporting what was
+        // asked for.
+        let payload = 8 + block.samples.len() * 2;
+        let mut out = [0u8; 12 + crate::audio::BLOCK * 4];
         out[0] = 0x82;
         out[1] = 126;
         out[2] = (payload >> 8) as u8;
         out[3] = payload as u8;
         out[4..8].copy_from_slice(&block.rate_hz.to_le_bytes());
+        out[8..12].copy_from_slice(&(block.stereo as u32).to_le_bytes());
         for (i, sample) in block.samples.iter().enumerate() {
-            let at = 8 + i * 2;
+            let at = 12 + i * 2;
             out[at..at + 2].copy_from_slice(&sample.to_le_bytes());
         }
         if socket.write_all(&out).await.is_err() {
@@ -580,6 +584,10 @@ fn handle_command(payload: &[u8]) {
         if let Ok(tenth) = value.trim().parse::<i16>() {
             crate::spectrum_feed::request_gain(tenth);
         }
+        return;
+    }
+    if let Some(value) = text.strip_prefix('s') {
+        crate::audio::set_stereo(value.trim() != "0");
         return;
     }
     if let Some(name) = text.strip_prefix('m') {

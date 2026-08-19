@@ -16,7 +16,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub use demod::Mode;
-use demod::{Am, Deemphasis, FirDecimator, Fm, Nco, RealFirDecimator, Ssb, TARGET_RATE};
+use demod::{Am, Deemphasis, FirDecimator, Fm, Nco, RealFirDecimator, Ssb, StereoPilot, TARGET_RATE};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 
@@ -33,11 +33,20 @@ const AUDIO_TAPS: usize = 32;
 /// North America uses 75.
 const DEEMPHASIS_TAU: f32 = 50e-6;
 
+/// Pilot level above which a station is treated as stereo.
+const PILOT_THRESHOLD: f32 = 0.004;
+
 /// One block of audio, with the rate needed to play it.
+///
+/// Always two channels. A mono source writes the same value to both rather
+/// than the format changing underneath a listener, which would mean
+/// renegotiating with the browser every time a station changes.
 #[derive(Clone, Copy)]
 pub struct Block {
     pub rate_hz: u32,
-    pub samples: [i16; BLOCK],
+    pub stereo: bool,
+    /// Interleaved left and right.
+    pub samples: [i16; BLOCK * 2],
 }
 
 /// Blocks waiting for the network. Four is 40 ms: enough to ride out a pause
@@ -45,6 +54,10 @@ pub struct Block {
 static BLOCKS: Channel<CriticalSectionRawMutex, Block, 4> = Channel::new();
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Whether the listener wants stereo where a station offers it.
+static STEREO_WANTED: AtomicBool = AtomicBool::new(true);
+/// Whether a pilot is currently being tracked.
+static STEREO_LOCKED: AtomicBool = AtomicBool::new(false);
 static MODE: AtomicU32 = AtomicU32::new(0);
 static OFFSET_HZ: AtomicU32 = AtomicU32::new(0);
 static DIRTY: AtomicBool = AtomicBool::new(true);
@@ -56,6 +69,20 @@ pub fn set_listening(on: bool) {
 
 pub fn is_listening() -> bool {
     ENABLED.load(Ordering::Acquire)
+}
+
+pub fn set_stereo(on: bool) {
+    STEREO_WANTED.store(on, Ordering::Release);
+    DIRTY.store(true, Ordering::Release);
+}
+
+pub fn stereo_wanted() -> bool {
+    STEREO_WANTED.load(Ordering::Acquire)
+}
+
+/// Whether a stereo pilot is actually present on the current station.
+pub fn stereo_locked() -> bool {
+    STEREO_LOCKED.load(Ordering::Acquire)
 }
 
 pub fn set_mode(mode: Mode) {
@@ -92,7 +119,11 @@ pub struct Chain {
     stage1: FirDecimator<STAGE1_TAPS>,
     stage2: FirDecimator<STAGE2_TAPS>,
     audio: RealFirDecimator<AUDIO_TAPS>,
+    /// Difference channel, decimated alongside the sum.
+    audio_diff: RealFirDecimator<AUDIO_TAPS>,
+    pilot: StereoPilot,
     deemphasis: Deemphasis,
+    deemphasis_right: Deemphasis,
     am: Am,
     fm: Fm,
     ssb: Ssb,
@@ -100,7 +131,7 @@ pub struct Chain {
     input_rate: u32,
     if_rate: u32,
     output_rate: u32,
-    pending: [i16; BLOCK],
+    pending: [i16; BLOCK * 2],
     filled: usize,
 }
 
@@ -111,7 +142,10 @@ impl Chain {
             stage1: FirDecimator::new(1, 0.25),
             stage2: FirDecimator::new(1, 0.25),
             audio: RealFirDecimator::new(1, 0.25),
+            audio_diff: RealFirDecimator::new(1, 0.25),
+            pilot: StereoPilot::new(TARGET_RATE as f32),
             deemphasis: Deemphasis::new(DEEMPHASIS_TAU, TARGET_RATE as f32),
+            deemphasis_right: Deemphasis::new(DEEMPHASIS_TAU, TARGET_RATE as f32),
             am: Am::new(),
             fm: Fm::new(5_000.0, TARGET_RATE as f32),
             ssb: Ssb::new(2_700.0, TARGET_RATE as f32),
@@ -119,7 +153,7 @@ impl Chain {
             input_rate,
             if_rate: TARGET_RATE,
             output_rate: TARGET_RATE,
-            pending: [0; BLOCK],
+            pending: [0; BLOCK * 2],
             filled: 0,
         };
         chain.reconfigure(input_rate);
@@ -166,7 +200,11 @@ impl Chain {
         let audio_cutoff = (15_000.0 / self.if_rate as f32).min(0.45);
         self.audio = RealFirDecimator::new(audio_factor, audio_cutoff);
 
+        self.audio_diff = RealFirDecimator::new(audio_factor, audio_cutoff);
+        self.pilot = StereoPilot::new(self.if_rate as f32);
         self.deemphasis = Deemphasis::new(DEEMPHASIS_TAU, self.output_rate as f32);
+        self.deemphasis_right = Deemphasis::new(DEEMPHASIS_TAU, self.output_rate as f32);
+        STEREO_LOCKED.store(false, Ordering::Release);
         self.fm = Fm::new(self.mode.deviation_hz(), self.if_rate as f32);
         self.am = Am::new();
         self.ssb = Ssb::new(self.mode.bandwidth_hz(), self.if_rate as f32);
@@ -228,28 +266,52 @@ impl Chain {
                 Mode::Nfm | Mode::Wfm => self.fm.demodulate(second),
                 Mode::Usb | Mode::Lsb | Mode::Cw => self.ssb.demodulate(second),
             };
-            let Some(mut audio) = self.audio.push(discriminated) else {
+            // Only wide FM carries a stereo multiplex, and only it runs at an
+            // intermediate rate high enough to contain the 38 kHz subcarrier.
+            let stereo = self.mode == Mode::Wfm && stereo_wanted();
+            let difference = if stereo {
+                // The regenerated carrier brings the difference channel down
+                // to baseband; doubling restores what the modulation halved.
+                let carrier = self.pilot.advance(discriminated);
+                self.audio_diff.push(discriminated * carrier * 2.0)
+            } else {
+                None
+            };
+
+            let Some(audio) = self.audio.push(discriminated) else {
                 continue;
             };
 
+            let locked = stereo && self.pilot.lock_level() > PILOT_THRESHOLD;
+            STEREO_LOCKED.store(locked, Ordering::Relaxed);
+
+            let (mut left, mut right) = match (locked, difference) {
+                (true, Some(diff)) => (audio + diff, audio - diff),
+                _ => (audio, audio),
+            };
+
             // Broadcasters pre-emphasise treble before transmission and the
-            // receiver must undo it. Without this the result is bright and
-            // hissy -- the rising noise the pre-emphasis existed to hide.
-            // Frequency modulation only; it has no meaning for AM or sideband.
+            // receiver must undo it, or the result is bright and hissy -- the
+            // rising noise the pre-emphasis existed to hide. Frequency
+            // modulation only; it has no meaning for AM or sideband.
             if matches!(self.mode, Mode::Wfm | Mode::Nfm) {
-                audio = self.deemphasis.process(audio);
+                left = self.deemphasis.process(left);
+                right = self.deemphasis_right.process(right);
             }
 
             // Clipped rather than wrapped: a loud signal should distort, not
             // invert, which is the difference between "too loud" and "broken".
-            let scaled = (audio * self.mode.gain()).clamp(-32_767.0, 32_767.0) as i16;
-            self.pending[self.filled] = scaled;
+            let gain = self.mode.gain();
+            let at = self.filled * 2;
+            self.pending[at] = (left * gain).clamp(-32_767.0, 32_767.0) as i16;
+            self.pending[at + 1] = (right * gain).clamp(-32_767.0, 32_767.0) as i16;
             self.filled += 1;
 
             if self.filled == BLOCK {
                 self.filled = 0;
                 let block = Block {
                     rate_hz: self.output_rate,
+                    stereo: stereo_locked(),
                     samples: self.pending,
                 };
                 // Dropped rather than awaited: blocking here would stall the

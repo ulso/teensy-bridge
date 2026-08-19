@@ -402,8 +402,60 @@ impl Deemphasis {
 /// in the regenerated carrier leaks one channel into the other, and a fixed
 /// filter's phase shifts with the smallest frequency error. A phase-locked
 /// loop tracks the pilot instead, so the carrier stays in phase with it.
+/// A two-pole resonator, used to isolate the pilot before the loop sees it.
+///
+/// Without it the phase detector is driven by the programme audio, which is
+/// ten times the pilot's amplitude and swamps it: the loop is dragged around
+/// by the music and a mono station reads almost the same as a stereo one.
+struct Bandpass {
+    b0: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl Bandpass {
+    fn new(centre: f32, q: f32, sample_rate: f32) -> Self {
+        let w0 = 2.0 * core::f32::consts::PI * centre / sample_rate;
+        let (sin_w0, cos_w0) = (libm::sinf(w0), libm::cosf(w0));
+        let alpha = sin_w0 / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: alpha / a0,
+            b2: -alpha / a0,
+            a1: -2.0 * cos_w0 / a0,
+            a2: (1.0 - alpha) / a0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    #[inline(always)]
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+}
+
 pub struct StereoPilot {
-    phase: f32,
+    /// Isolates the pilot from the programme audio and the difference channel.
+    filter: Bandpass,
+    /// Table-driven oscillator. Calling `sinf` and `cosf` per sample instead
+    /// costs about nine hundred cycles each once argument reduction is
+    /// included, and at a 256 kHz intermediate rate that is more processor
+    /// than the whole board has: it measured 141% of a core and left the
+    /// executor twelve seconds behind.
+    nco: Nco,
     frequency: f32,
     nominal: f32,
     sample_rate: f32,
@@ -413,8 +465,14 @@ pub struct StereoPilot {
 
 impl StereoPilot {
     pub fn new(sample_rate: f32) -> Self {
+        let mut nco = Nco::new();
+        nco.set_frequency(19_000.0, sample_rate);
         Self {
-            phase: 0.0,
+            // Q of 20 is about 950 Hz wide at 19 kHz: narrow enough to reject
+            // the audio below 15 kHz and the difference channel above 23, wide
+            // enough that a transmitter slightly off frequency still passes.
+            filter: Bandpass::new(19_000.0, 20.0, sample_rate),
+            nco,
             frequency: 19_000.0,
             nominal: 19_000.0,
             sample_rate,
@@ -426,43 +484,37 @@ impl StereoPilot {
     /// regenerated 38 kHz carrier.
     #[inline]
     pub fn advance(&mut self, composite: f32) -> f32 {
-        let (sin, cos) = (libm::sinf(self.phase), libm::cosf(self.phase));
+        let pilot = self.filter.process(composite);
+        let osc = self.nco.next();
 
         // Which of these is the error and which the lock signal is not
         // arbitrary. Against a pilot sin(theta) with local phase phi, the
         // product with cos(phi) has a mean of sin(theta - phi) -- zero at lock
         // and signed by which way to move. The product with sin(phi) has a
-        // mean of cos(theta - phi), which is *maximum* at lock and so tells
-        // you nothing about direction. Swapping them locks the loop in
-        // quadrature, and the doubled carrier comes out inverted: left and
-        // right change places.
-        let error = composite * cos;
-        let inphase = composite * sin;
+        // mean of cos(theta - phi), which is *maximum* at lock and so says
+        // nothing about direction. Swapping them locks the loop in quadrature
+        // and the doubled carrier comes out inverted: left and right change
+        // places.
+        let error = pilot * osc.re;
+        let inphase = pilot * osc.im;
 
         // Proportional and integral terms for a loop bandwidth of roughly
-        // 50 Hz: wide enough to acquire in a fraction of a second, narrow
-        // enough that noise does not drag the carrier off the pilot.
-        //
-        // The size of these follows from the detector's gain, which is half
+        // 50 Hz. Their size follows from the detector's gain, which is half
         // the pilot amplitude -- about 0.05, since the pilot is a tenth of the
-        // composite. Constants of order ten leave the loop far too slack to
-        // converge: it settles tens of degrees off, and at twice the frequency
-        // that is a carrier well out of phase and channels that bleed into
-        // each other.
+        // composite. Constants of order ten leave the loop far too slack: it
+        // settles tens of degrees off, and at twice the frequency that is a
+        // carrier well out of phase and channels that bleed into each other.
         const PROPORTIONAL: f32 = 2_000.0;
         const INTEGRAL: f32 = 300_000.0;
-        let dt = 1.0 / self.sample_rate;
-        self.frequency += INTEGRAL * error * dt;
+
+        self.frequency += INTEGRAL * error / self.sample_rate;
         // Held near the pilot: without a clamp, noise on a mono station walks
         // the oscillator away and it never reacquires when stereo returns.
-        self.frequency = self.frequency.clamp(self.nominal - 100.0, self.nominal + 100.0);
-
-        self.phase += 2.0 * core::f32::consts::PI * (self.frequency + PROPORTIONAL * error) * dt;
-        if self.phase > core::f32::consts::PI {
-            self.phase -= 2.0 * core::f32::consts::PI;
-        } else if self.phase < -core::f32::consts::PI {
-            self.phase += 2.0 * core::f32::consts::PI;
-        }
+        self.frequency = self
+            .frequency
+            .clamp(self.nominal - 100.0, self.nominal + 100.0);
+        self.nco
+            .set_frequency(self.frequency + PROPORTIONAL * error, self.sample_rate);
 
         // Averaged, not rectified. Rectifying measures how loud the signal is
         // rather than whether it contains a pilot: a strong mono station reads
@@ -470,8 +522,20 @@ impl StereoPilot {
         // everything that is not at the oscillator's frequency.
         self.lock += 0.0005 * (inphase - self.lock);
 
-        // Doubling the phase gives 38 kHz locked to the pilot.
-        libm::cosf(2.0 * self.phase)
+        // sin(2phi) by the double-angle identity, which costs two multiplies
+        // rather than another table lookup or -- far worse -- another call to
+        // the library.
+        //
+        // Sine, not cosine. The loop above locks so that `osc.im` is in phase
+        // with the pilot; the difference channel rides on the pilot's second
+        // harmonic in that same phase, so the carrier to multiply by is
+        // sin(2phi) = 2 sin(phi) cos(phi). Regenerating cos(2phi) instead is
+        // 90 degrees out: the product with the difference channel averages to
+        // nothing, and all that survives into the audio is the noise around
+        // 38 kHz. It sounds like stereo costs noise and delivers no width,
+        // which is precisely how this was found -- by listening, after a test
+        // that generated its own multiplex with the same mistake had passed.
+        2.0 * osc.im * osc.re
     }
 
     /// Whether a pilot is present, and so whether the station is in stereo.
@@ -484,8 +548,9 @@ impl StereoPilot {
     }
 
     pub fn reset(&mut self) {
-        self.phase = 0.0;
+        self.filter = Bandpass::new(19_000.0, 20.0, self.sample_rate);
         self.frequency = self.nominal;
+        self.nco.set_frequency(self.nominal, self.sample_rate);
         self.lock = 0.0;
     }
 }
@@ -1078,8 +1143,15 @@ mod tests {
                 let diff = (l - r) * 0.5;
                 // Sum at baseband, pilot at 19 kHz, difference on a suppressed
                 // carrier at 38 kHz.
+                //
+                // Both are sines, and that matters: the broadcast subcarrier
+                // is the pilot's second harmonic *in phase*, so a receiver
+                // that regenerates cos(2 theta) instead of sin(2 theta) is in
+                // quadrature and recovers no difference signal at all -- only
+                // the noise in that band. Generating this with a cosine hides
+                // exactly that mistake, because the test then shares it.
                 sum + 0.1 * libm::sinf(2.0 * PI * 19_000.0 * t)
-                    + diff * libm::cosf(2.0 * PI * 38_000.0 * t)
+                    + diff * libm::sinf(2.0 * PI * 38_000.0 * t)
             })
             .collect()
     }
@@ -1097,9 +1169,13 @@ mod tests {
         for (i, sample) in mpx.iter().enumerate() {
             let carrier = pll.advance(*sample);
             if i > 120_000 {
-                // The true carrier the transmitter used.
+                // The true carrier the transmitter used -- the same sine the
+                // multiplex above modulates the difference channel onto, not
+                // merely something at 38 kHz. Correlating against a cosine
+                // would accept a carrier in quadrature, which carries no
+                // difference signal at all.
                 let t = i as f32 / RATE_HZ;
-                let truth = libm::cosf(2.0 * PI * 38_000.0 * t);
+                let truth = libm::sinf(2.0 * PI * 38_000.0 * t);
                 correlation += carrier * truth;
                 reference_power += truth * truth;
             }
@@ -1216,3 +1292,4 @@ mod tests {
         assert!(from_iq(0, 0).re < -0.99);
     }
 }
+
