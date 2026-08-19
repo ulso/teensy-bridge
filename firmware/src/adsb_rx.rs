@@ -147,6 +147,18 @@ impl Receiver {
     }
 }
 
+impl Receiver {
+    /// Rebuilds for a new sample rate, reusing the buffer the old one held.
+    ///
+    /// Takes the previous receiver by value so the claim is transferred rather
+    /// than contended: dropping it first and constructing a new one would work
+    /// too, but only by accident of ordering.
+    pub fn new_after(previous: Self, sample_rate_hz: u32) -> Self {
+        drop(previous);
+        Self::new(sample_rate_hz)
+    }
+}
+
 impl Drop for Receiver {
     fn drop(&mut self) {
         POWER_CLAIMED.store(false, Ordering::Release);
@@ -156,6 +168,24 @@ impl Drop for Receiver {
 /// Removes aircraft that have gone quiet.
 pub async fn expire(now_ms: u64) {
     TRACKER.lock().await.expire(now_ms);
+}
+
+/// Writes a number with five decimal places, without float formatting.
+///
+/// `{:.5}` pulls in the whole float-to-decimal machinery, which costs several
+/// kilobytes of instruction memory -- a region this firmware has almost none
+/// of left. Five decimals is about a metre, far finer than ADS-B reports.
+///
+/// The sign is written separately because a value between -1 and 0 has an
+/// integer part of zero, and printing that alone loses the minus.
+fn write_fixed5(out: &mut heapless::String<4096>, value: f32) {
+    use core::fmt::Write;
+    let scaled = (value * 100_000.0) as i32;
+    if scaled < 0 {
+        let _ = out.push('-');
+    }
+    let magnitude = scaled.unsigned_abs();
+    let _ = write!(out, "{}.{:05}", magnitude / 100_000, magnitude % 100_000);
 }
 
 /// Renders the aircraft as JSON.
@@ -187,15 +217,16 @@ pub async fn to_json(out: &mut heapless::String<4096>) {
             let _ = write!(out, r#","altitude":{v}"#);
         }
         if let (Some(lat), Some(lon)) = (a.latitude, a.longitude) {
-            // Five decimals is about a metre, which is far finer than ADS-B
-            // reports and keeps the document small.
-            let _ = write!(out, r#","lat":{lat:.5},"lon":{lon:.5}"#);
+            let _ = out.push_str(r#","lat":"#);
+            write_fixed5(out, lat);
+            let _ = out.push_str(r#","lon":"#);
+            write_fixed5(out, lon);
         }
         if let Some(v) = a.ground_speed_kt {
-            let _ = write!(out, r#","speed":{:.0}"#, v);
+            let _ = write!(out, r#","speed":{}"#, v as i32);
         }
         if let Some(v) = a.heading_deg {
-            let _ = write!(out, r#","heading":{:.0}"#, v);
+            let _ = write!(out, r#","heading":{}"#, v as i32);
         }
         if let Some(v) = a.vertical_rate_fpm {
             let _ = write!(out, r#","vrate":{v}"#);

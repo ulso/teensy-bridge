@@ -53,6 +53,17 @@ static LATEST: Mutex<CriticalSectionRawMutex, Frame> = Mutex::new(Frame::new());
 /// passed through.
 pub static TUNE_REQUEST: Signal<CriticalSectionRawMutex, u32> = Signal::new();
 
+/// A sample-rate change asked for by a browser client.
+pub static RATE_REQUEST: Signal<CriticalSectionRawMutex, u32> = Signal::new();
+
+pub fn request_rate(hz: u32) {
+    RATE_REQUEST.signal(hz);
+}
+
+pub fn take_rate_request() -> Option<u32> {
+    RATE_REQUEST.try_take()
+}
+
 /// A gain change asked for by a browser client, in tenths of a dB.
 ///
 /// A negative value means automatic.

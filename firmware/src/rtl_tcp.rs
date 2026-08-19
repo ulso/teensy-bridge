@@ -255,6 +255,13 @@ async fn idle_pump(
     while is_attached() {
         apply_tune_request(pipe, ep, tuner).await;
         apply_gain_request(pipe, ep, tuner).await;
+        if apply_rate_request(pipe, ep).await {
+            // Changing the rate resets the demodulator and the endpoint FIFO,
+            // so the ring and everything derived from the rate is rebuilt.
+            let rate = rtlsdr::CURRENT_RATE.load(core::sync::atomic::Ordering::Relaxed);
+            stream.start(ep, 1, max_packet_size);
+            chain = crate::audio::Chain::new(rate);
+        }
 
         let inverted = tuner.as_ref().is_some_and(|t| t.spectrum_inverted());
         match rtlsdr::read_samples(stream, &mut buf, SAMPLE_TIMEOUT, inverted).await {
@@ -326,6 +333,26 @@ async fn recover_if_stalled(
     }
     stream.start(ep, 1, max_packet_size);
     true
+}
+
+/// Applies a sample-rate change asked for by a browser client.
+///
+/// Returns true when the rate changed, since everything downstream -- the
+/// audio chain, the ADS-B receiver, the ring itself -- is built around it.
+async fn apply_rate_request(pipe: &mut ControlPipe<2>, ep: Endpoint) -> bool {
+    let Some(hz) = crate::spectrum_feed::take_rate_request() else {
+        return false;
+    };
+    match rtlsdr::set_sample_rate(pipe, ep, hz).await {
+        Ok(actual) => {
+            defmt::info!("web: sample rate {=u32} Hz", actual);
+            true
+        }
+        Err(e) => {
+            defmt::warn!("web: sample rate {=u32} rejected: {}", hz, e);
+            false
+        }
+    }
 }
 
 /// Applies a gain change asked for by a browser client, if one is pending.
@@ -464,6 +491,13 @@ async fn serve(
         }
         apply_tune_request(pipe, ep, tuner).await;
         apply_gain_request(pipe, ep, tuner).await;
+        if apply_rate_request(pipe, ep).await {
+            // Changing the rate resets the demodulator and the endpoint FIFO,
+            // so the ring and everything derived from the rate is rebuilt.
+            let rate = rtlsdr::CURRENT_RATE.load(core::sync::atomic::Ordering::Relaxed);
+            stream.start(ep, 1, max_packet_size);
+            chain = crate::audio::Chain::new(rate);
+        }
 
         let inverted = tuner.as_ref().is_some_and(|t| t.spectrum_inverted());
         match rtlsdr::read_samples(stream, &mut samples, SAMPLE_TIMEOUT, inverted).await {

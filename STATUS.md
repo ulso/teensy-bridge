@@ -711,7 +711,13 @@ candidates are noise rather than signal decoded wrongly. The spectrum at
 1090 MHz is also indistinguishable from noise -- 21 dB peak-to-floor, which is
 what a 1024-point transform of noise gives unaided. Nothing is arriving.
 
-That makes it an antenna question rather than a software one. Maximum gain is
+ADS-B also now requests 2.4 Msps when enabled. At 2.048 there is barely one
+sample per half-chip and half a sample of timing error flips bits; 2.4 gives
+1.2, which is what established decoders ask for. It measurably helps the
+detector -- false candidates fell from 175/s to 99/s -- but produced no frames,
+which is consistent with there being nothing to decode.
+
+That makes it an antenna or location question rather than a software one. Maximum gain is
 now applied automatically when ADS-B is switched on, which is what dedicated
 receivers do: the mode is a short burst from a distant aircraft with only a
 parity check, so sensitivity matters more than avoiding overload, and automatic

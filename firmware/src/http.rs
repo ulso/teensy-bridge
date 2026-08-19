@@ -508,6 +508,11 @@ fn handle_command(payload: &[u8]) {
         let on = value.trim() != "0";
         crate::adsb_rx::set_enabled(on);
         if on {
+            // 2.4 Msps rather than the usual 2.048. Each half-chip is half a
+            // microsecond, so 2.048 gives barely one sample per chip and half
+            // a sample of timing error flips bits; 2.4 gives 1.2 and is what
+            // established decoders ask for.
+            crate::spectrum_feed::request_rate(2_400_000);
             // Maximum gain. ADS-B is a short burst from a distant aircraft
             // with no error correction beyond a parity check, so sensitivity
             // matters more than avoiding overload -- which is why dedicated
