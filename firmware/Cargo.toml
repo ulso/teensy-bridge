@@ -6,6 +6,15 @@ license.workspace = true
 
 [dependencies]
 teensy4-bsp.workspace = true
+# Boot code, __pre_init and the FlexRAM configuration, which teensy4-bsp's
+# "rt" feature would otherwise supply. build.rs generates the linker script
+# here instead, so the memory split can suit this firmware.
+#
+# The "device" feature is not optional in practice: it turns on
+# cortex-m-rt/device, which is what makes the vector table come from the
+# device crate and pulls in its `device.x`. Without it every interrupt handler
+# is an undefined symbol at link time.
+imxrt-rt = { version = "0.1.4", features = ["device"] }
 imxrt-hal.workspace = true
 imxrt-ral.workspace = true
 
@@ -46,3 +55,6 @@ embedded-io-async.workspace = true
 default = ["board-t41"]
 board-t41 = []
 board-t40 = []
+
+[build-dependencies]
+imxrt-rt = { version = "0.1.4", features = ["device"] }

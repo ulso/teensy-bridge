@@ -40,6 +40,11 @@ extern "C" fn USB_OTG2() {
     imxrt_usbh::on_interrupt::<2>();
 }
 
+// Linked for its side effects: boot code, `__pre_init` and the FlexRAM
+// configuration. Nothing calls into it, so without this reference the linker
+// discards it and the reset vector has nothing to jump through.
+use imxrt_rt as _;
+
 use embassy_executor::{Executor, Spawner};
 use embassy_time::{Duration, Instant, Timer};
 use static_cell::StaticCell;

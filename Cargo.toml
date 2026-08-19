@@ -19,7 +19,7 @@ repository = "https://github.com/ulso/teensy-bridge"
 
 [workspace.dependencies]
 # --- Chip / board ---
-teensy4-bsp = { version = "0.6", features = ["rt"] }
+teensy4-bsp = { version = "0.6" }
 # Chip features must match what teensy4-bsp selects, or the RAL/HAL will
 # disagree about which registers exist.
 imxrt-hal = { version = "0.6", features = ["imxrt1060"] }
