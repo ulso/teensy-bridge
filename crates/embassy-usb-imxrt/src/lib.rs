@@ -319,6 +319,56 @@ impl<'d, const N: u8> Driver<'d, N> {
         }
     }
 
+
+    /// Converts a polling interval into what `bInterval` must hold on this bus.
+    ///
+    /// `embassy-usb` names this field `interval_ms` and writes it into the
+    /// endpoint descriptor unchanged, which is only right at full speed. At
+    /// high speed `bInterval` is an exponent: the period is
+    /// `2^(bInterval - 1)` microframes of 125 us, and only 1..=16 is legal.
+    ///
+    /// Passing a millisecond count straight through is not a small error. The
+    /// CDC-NCM class asks for 255, which a host clamps to 16 -- a period of
+    /// 2^15 microframes, or 4.096 seconds. The class sends its
+    /// NETWORK_CONNECTION notification on that endpoint and the host waits for
+    /// it before bringing the link up, so the link comes up only when the
+    /// host's patience happens to outlast a four-second poll. That was
+    /// measured on the wire: polls exactly 4096.405 ms apart.
+    ///
+    /// Rounding down to a power of two polls slightly more often than asked,
+    /// which is always safe -- an interval is an upper bound on latency, not a
+    /// promise to stay quiet.
+    ///
+    /// The speed used here is the one this driver was configured to advertise,
+    /// because descriptors are built before any reset has negotiated a speed.
+    /// If such a device does end up on a full-speed host, the value reads as
+    /// milliseconds and is merely smaller than requested.
+    fn polling_interval(&self, ep_type: EndpointType, interval_ms: u8) -> u8 {
+        polling_interval(self.speed, ep_type, interval_ms)
+    }
+}
+
+/// See [`Driver::polling_interval`].
+fn polling_interval(speed: Speed, ep_type: EndpointType, interval_ms: u8) -> u8 {
+    if speed != Speed::High {
+        return interval_ms;
+    }
+    match ep_type {
+            EndpointType::Interrupt | EndpointType::Isochronous => {
+                // Microframes in the requested period, at 8 per millisecond.
+                let microframes = (interval_ms as u32).max(1) * 8;
+                // Largest exponent whose period still fits: bInterval is that
+                // exponent plus one, capped at the legal maximum.
+                let exponent = 31 - microframes.leading_zeros();
+                (exponent + 1).clamp(1, 16) as u8
+            }
+        // Ignored for control, and a NAK rate rather than a period for
+        // bulk, where zero means "no limit".
+        _ => interval_ms,
+    }
+}
+
+impl<'d, const N: u8> Driver<'d, N> {
     fn alloc(
         &mut self,
         ep_type: EndpointType,
@@ -345,7 +395,7 @@ impl<'d, const N: u8> Driver<'d, N> {
             addr: EndpointAddress::from_parts(index, dir),
             ep_type,
             max_packet_size,
-            interval_ms,
+            interval_ms: self.polling_interval(ep_type, interval_ms),
         };
 
         let mut endpoint = ep::Ep::<N> {
@@ -792,5 +842,62 @@ pub fn diagnostics<const N: u8>() -> Diagnostics {
         run_stop: usb.USBCMD.read() & usbcmd::RS != 0,
         connected: portsc & portsc::CCS != 0,
         speed: ((portsc & portsc::PSPD_MASK) >> portsc::PSPD_SHIFT) as u8,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A microframe is 125 us, and `bInterval` is the exponent plus one.
+    fn period_ms(b_interval: u8) -> f32 {
+        (1u32 << (b_interval - 1)) as f32 * 0.125
+    }
+
+    #[test]
+    fn full_speed_passes_milliseconds_through() {
+        for ms in [1u8, 10, 255] {
+            let got = polling_interval(Speed::LowFull, EndpointType::Interrupt, ms);
+            assert_eq!(got, ms, "full speed must not re-encode {ms}");
+        }
+    }
+
+    #[test]
+    fn the_cdc_ncm_interval_stops_being_four_seconds() {
+        // The bug: 255 written through unchanged is clamped by the host to 16,
+        // which is 2^15 microframes -- 4.096 s, measured on the wire.
+        let unfixed = period_ms(16);
+        assert!(unfixed > 4000.0, "expected the 4 s failure, got {unfixed}");
+
+        let fixed = polling_interval(Speed::High, EndpointType::Interrupt, 255);
+        assert!(
+            period_ms(fixed) <= 255.0,
+            "bInterval {fixed} polls every {} ms, slower than the 255 ms asked for",
+            period_ms(fixed)
+        );
+        assert!(period_ms(fixed) > 127.0, "needlessly fast: {}", period_ms(fixed));
+    }
+
+    #[test]
+    fn high_speed_intervals_never_exceed_what_was_asked() {
+        for ms in 1u8..=255 {
+            let b = polling_interval(Speed::High, EndpointType::Interrupt, ms);
+            assert!((1..=16).contains(&b), "bInterval {b} out of legal range for {ms} ms");
+            assert!(
+                period_ms(b) <= ms as f32,
+                "{ms} ms became {} ms, which is slower than requested",
+                period_ms(b)
+            );
+        }
+    }
+
+    #[test]
+    fn bulk_and_control_are_left_alone() {
+        // Not a period: zero means "no NAK rate limit" on bulk, and the field
+        // is ignored entirely for control. Re-encoding either would be wrong.
+        for ep_type in [EndpointType::Bulk, EndpointType::Control] {
+            assert_eq!(polling_interval(Speed::High, ep_type, 0), 0);
+            assert_eq!(polling_interval(Speed::High, ep_type, 255), 255);
+        }
     }
 }
