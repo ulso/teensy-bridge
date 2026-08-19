@@ -5,7 +5,7 @@ use core::task::Poll;
 
 use embassy_usb_driver::{
     Endpoint as EndpointTrait, EndpointError, EndpointIn as EndpointInTrait, EndpointInfo,
-    EndpointOut as EndpointOutTrait,
+    EndpointOut as EndpointOutTrait, EndpointType,
 };
 
 use crate::descriptor::{status, Qh, Td};
@@ -105,7 +105,10 @@ impl<'d, const N: u8> Ep<'d, N> {
         let usb = self.usb();
         let bit = self.bit();
         usb.ENDPTFLUSH.write(bit);
-        while usb.ENDPTFLUSH.read() & bit != 0 {}
+        if !regs::spin_until_clear(&usb.ENDPTFLUSH, bit) {
+            #[cfg(feature = "defmt")]
+            defmt::warn!("endpoint {=u8:#04x}: flush never completed", u8::from(self.info.addr));
+        }
         self.shared().take_complete(bit);
     }
 
@@ -133,26 +136,55 @@ impl<'d, const N: u8> Ep<'d, N> {
         let usb = self.usb();
         let bit = self.bit();
         usb.ENDPTPRIME.write(bit);
-        while usb.ENDPTPRIME.read() & bit != 0 {}
+        if !regs::spin_until_clear(&usb.ENDPTPRIME, bit) {
+            // The transfer is simply not queued. The endpoint stalls until the
+            // class layer gives up on it, which beats hanging the executor.
+            #[cfg(feature = "defmt")]
+            defmt::warn!("endpoint {=u8:#04x}: prime never taken", u8::from(self.info.addr));
+        }
     }
 
     /// Waits for the controller to finish the primed transfer.
-    pub(crate) async fn wait_complete(&mut self) {
+    ///
+    /// Gives up if the endpoint is disabled while waiting, because a disabled
+    /// endpoint never produces a completion. The host can take an interface's
+    /// endpoints away whenever it likes -- selecting alternate setting 0 does
+    /// exactly that, and hosts do it routinely between enumerating a device
+    /// and deciding to use it. A transfer parked here through that would wait
+    /// for a completion that can no longer arrive.
+    ///
+    /// The error matters more than the wakeup: the class layer treats it as
+    /// the link going away, drops back to waiting for the endpoint to be
+    /// enabled, and re-announces itself when it is. Without it, a CDC-NCM
+    /// device that is deactivated once stays silent for good, and the host is
+    /// left holding an interface that enumerated and then never came up.
+    pub(crate) async fn wait_complete(&mut self) -> Result<(), EndpointError> {
         let bit = self.bit();
         let shared = self.shared();
         let waker_slot = self.waker_slot();
+        // Endpoint zero is exempt: `Bus::endpoint_set_enabled` ignores it, so
+        // its bit in the enabled mask is never set and treating that as
+        // "disabled" would fail every control transfer immediately.
+        let can_be_disabled = self.info.ep_type != EndpointType::Control;
 
-        poll_fn(|cx| {
+        let completed = poll_fn(|cx| {
             shared.ep_waker[waker_slot].register(cx.waker());
             if shared.take_complete(bit) {
-                Poll::Ready(())
+                Poll::Ready(true)
+            } else if can_be_disabled && !shared.is_enabled(bit) {
+                Poll::Ready(false)
             } else {
                 Poll::Pending
             }
         })
         .await;
 
+        if !completed {
+            return Err(EndpointError::Disabled);
+        }
+
         self.td.invalidate();
+        Ok(())
     }
 
     /// Translates the descriptor's status bits into a driver error.
@@ -277,7 +309,7 @@ impl<const N: u8> EndpointInTrait for EndpointIn<'_, N> {
 
         let size = self.0.write_buffer(buf);
         self.0.prime(size);
-        self.0.wait_complete().await;
+        self.0.wait_complete().await?;
         self.0.check_errors()
     }
 }
@@ -298,7 +330,7 @@ impl<const N: u8> EndpointOutTrait for EndpointOut<'_, N> {
             self.0.prime(max_packet_size);
         }
 
-        self.0.wait_complete().await;
+        self.0.wait_complete().await?;
         self.0.check_errors()?;
 
         let received = self.0.td.bytes_transferred();

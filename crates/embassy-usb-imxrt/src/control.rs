@@ -45,13 +45,15 @@ impl<const N: u8> ControlPipe<'_, N> {
     /// Sends a zero-length IN packet: the status stage of a control write.
     async fn status_in(&mut self) {
         self.ep_in.prime(0);
-        self.ep_in.wait_complete().await;
+        // Endpoint zero is never disabled, so this cannot fail.
+        let _ = self.ep_in.wait_complete().await;
     }
 
     /// Receives a zero-length OUT packet: the status stage of a control read.
     async fn status_out(&mut self) {
         self.ep_out.prime(0);
-        self.ep_out.wait_complete().await;
+        // Endpoint zero is never disabled, so this cannot fail.
+        let _ = self.ep_out.wait_complete().await;
     }
 }
 
@@ -93,7 +95,8 @@ impl<const N: u8> ControlPipeTrait for ControlPipe<'_, N> {
     ) -> Result<usize, EndpointError> {
         let max_packet_size = self.ep_out.max_packet_size();
         self.ep_out.prime(max_packet_size);
-        self.ep_out.wait_complete().await;
+        // Endpoint zero is never disabled, so this cannot fail.
+        let _ = self.ep_out.wait_complete().await;
         self.ep_out.check_errors()?;
 
         let received = self.ep_out.td.bytes_transferred();
@@ -111,7 +114,8 @@ impl<const N: u8> ControlPipeTrait for ControlPipe<'_, N> {
 
         let size = self.ep_in.write_buffer(data);
         self.ep_in.prime(size);
-        self.ep_in.wait_complete().await;
+        // Endpoint zero is never disabled, so this cannot fail.
+        let _ = self.ep_in.wait_complete().await;
         self.ep_in.check_errors()?;
 
         if last {
