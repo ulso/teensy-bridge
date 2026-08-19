@@ -41,19 +41,67 @@ const CAPABILITIES: &str = concat!(
 /// Six leaves room for a tab, a reload in flight, and a second viewer.
 pub const LISTENERS: usize = 6;
 
+const RX_LEN: usize = 1024;
+/// Room for several audio blocks: each is about a kilobyte and they arrive a
+/// hundred times a second, so a buffer that holds only one makes the writer
+/// wait on the peer for every single block.
+const TX_LEN: usize = 8192;
+
+/// Socket buffers for the whole listener pool, in OCRAM.
+///
+/// Nine kilobytes times six listeners is more than the tightly-coupled DTCM
+/// can spare, and socket scratch has no business there: it is touched at
+/// network rates, not at DSP rates. Uninitialised because the TCP stack fills
+/// these before it reads them.
+#[repr(C, align(32))]
+struct Ocram<const N: usize>(core::cell::UnsafeCell<core::mem::MaybeUninit<[[u8; N]; LISTENERS]>>);
+
+// SAFETY: each task claims a distinct index, see `claim_buffers`.
+unsafe impl<const N: usize> Sync for Ocram<N> {}
+
+#[unsafe(link_section = ".uninit")]
+static RX: Ocram<RX_LEN> = Ocram(core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()));
+#[unsafe(link_section = ".uninit")]
+static TX: Ocram<TX_LEN> = Ocram(core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()));
+
+/// Next unclaimed slot.
+static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Hands one listener its own buffer pair.
+///
+/// The listener tasks never return, so a slot is claimed once and held
+/// forever; the counter only has to guarantee that no two tasks get the same
+/// index.
+fn claim_buffers() -> (&'static mut [u8], &'static mut [u8]) {
+    let slot = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    assert!(slot < LISTENERS, "more http listeners than socket buffers");
+    // SAFETY: `slot` is unique to this task and the arrays outlive it. The
+    // memory is zeroed first: `.uninit` is not initialised by startup, and
+    // handing out a `&mut [u8]` over uninitialised bytes is undefined
+    // behaviour even though the socket writes before it reads. Zeroed in
+    // place rather than through a temporary, which would want a stack frame
+    // the size of the buffer.
+    unsafe {
+        let rx = (RX.0.get() as *mut [u8; RX_LEN]).add(slot) as *mut u8;
+        let tx = (TX.0.get() as *mut [u8; TX_LEN]).add(slot) as *mut u8;
+        core::ptr::write_bytes(rx, 0, RX_LEN);
+        core::ptr::write_bytes(tx, 0, TX_LEN);
+        (
+            core::slice::from_raw_parts_mut(rx, RX_LEN),
+            core::slice::from_raw_parts_mut(tx, TX_LEN),
+        )
+    }
+}
+
 #[embassy_executor::task(pool_size = LISTENERS)]
 pub async fn run(stack: Stack<'static>) -> ! {
-    let mut rx = [0u8; 1024];
-    // Room for several audio blocks: each is about a kilobyte and they arrive
-    // a hundred times a second, so a buffer that holds only one makes the
-    // writer wait on the peer for every single block.
-    let mut tx = [0u8; 8192];
+    let (rx, tx) = claim_buffers();
 
     stack.wait_config_up().await;
 
     // One socket, reused: taking a fresh one per connection drains the stack's
     // socket pool and takes every other service down with it.
-    let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
+    let mut socket = TcpSocket::new(stack, rx, tx);
     socket.set_timeout(Some(Duration::from_secs(20)));
 
     defmt::info!("http: listening on port {=u16}", PORT);

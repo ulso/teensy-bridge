@@ -76,11 +76,35 @@ const BENCHMARK_ON_ATTACH: bool = false;
 /// holds pointers into it.
 static HOST_MEMORY: HostMemory = HostMemory::new();
 
-/// Descriptors and buffers for the streaming ring.
+/// Descriptors and buffers for the streaming ring, in OCRAM.
 ///
-/// Separate from `HOST_MEMORY` only because of size: the ring's slots are
-/// pages, and keeping them apart makes the cost obvious at the definition.
+/// Separate from `HOST_MEMORY` partly because of size -- the ring's slots are
+/// pages -- and partly because of where it has to live. The default `.bss`
+/// placement is DTCM, which other bus masters reach only through the Cortex-M7
+/// AHB slave port. That works, but it puts the highest-rate DMA in the
+/// firmware on the same port the core is fetching data through, alongside the
+/// device-side controller doing the same for the network link. NXP's guidance
+/// for this part is to keep DMA in OCRAM, which is on the AXI bus and needs no
+/// such detour.
+///
+/// `.uninit` is not zeroed at startup, so it is cleared once before the
+/// controller is ever pointed at it.
+#[unsafe(link_section = ".uninit")]
 static STREAM_MEMORY: imxrt_usbh::StreamMemory = imxrt_usbh::StreamMemory::new();
+
+/// Zeroes [`STREAM_MEMORY`]. Must run before the controller is given a pointer
+/// into it, and exactly once.
+fn clear_stream_memory() {
+    // SAFETY: called once, before any pipe exists, so nothing else refers to
+    // this memory and the controller is not yet walking it.
+    unsafe {
+        core::ptr::write_bytes(
+            core::ptr::addr_of!(STREAM_MEMORY) as *mut u8,
+            0,
+            core::mem::size_of::<imxrt_usbh::StreamMemory>(),
+        );
+    }
+}
 
 /// Identity of whatever is currently attached, for the debug endpoint.
 static ATTACHED: Mutex<CriticalSectionRawMutex, Option<DeviceInfo>> = Mutex::new(None);
@@ -196,6 +220,7 @@ pub async fn run(
     //
     // SAFETY: `init_schedule` linked this queue head into the schedule and
     // nothing else uses it; both statics live for the program.
+    clear_stream_memory();
     let mut stream = unsafe { imxrt_usbh::StreamPipe::<2>::new(&STREAM_MEMORY, HOST_MEMORY.stream_qh()) };
 
     defmt::info!("USB host port powered, waiting for a device");
