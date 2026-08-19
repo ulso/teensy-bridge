@@ -48,7 +48,6 @@ use teensy4_bsp as bsp;
 mod adsb_rx;
 mod audio;
 mod cycles;
-mod debug_server;
 mod diag;
 mod http;
 mod rtl_tcp;
@@ -139,7 +138,6 @@ fn main() -> ! {
         spawner.spawn(services::dhcp_server(stack).unwrap());
         spawner.spawn(services::mdns_responder(stack, seed).unwrap());
         spawner.spawn(usb_host::run(ccm_analog, stack).unwrap());
-        spawner.spawn(debug_server::run(stack).unwrap());
         // Several listeners: see http::LISTENERS.
         for _ in 0..http::LISTENERS {
             spawner.spawn(http::run(stack).unwrap());

@@ -67,10 +67,10 @@ const BRIDGE_ENABLED: bool = true;
 
 /// Run the throughput sweep when an RTL-SDR attaches.
 ///
-/// A measurement harness, not a feature: it costs 15 s at every attach and
-/// belongs off once `rtl_tcp` sets the rate on request. Kept on while the
-/// transfer layer is still being characterised.
-const BENCHMARK_ON_ATTACH: bool = true;
+/// A measurement harness rather than a feature. It has served its purpose --
+/// the numbers are in STATUS -- and cost fifteen seconds at every attach, so
+/// it is off. `rtl_tcp` and the web interface set the rate on request.
+const BENCHMARK_ON_ATTACH: bool = false;
 
 /// Schedule memory for the host controller. Static because the controller
 /// holds pointers into it.

@@ -903,3 +903,59 @@ Mean sample power at 1090 MHz fell from about 110 with the bare wire beside the
 board to **2** with the whip on coax by the window, while real pulses arrive at
 several thousand. That is the whole reason it decodes: the signal was never the
 thing that changed.
+
+## De-emphasis (done) and stereo (written, does not fit)
+
+Broadcast FM pre-emphasises treble before transmission and the receiver must
+undo it. Without that the result is bright and hissy -- the rising noise the
+pre-emphasis existed to hide. A one-pole filter at the European 50 microsecond
+time constant now runs on both FM modes.
+
+**Stereo is written and tested but will not fit.** `crates/demod` gains a
+`StereoPilot` -- a phase-locked loop on the 19 kHz pilot, regenerating the
+38 kHz subcarrier -- with tests proving it locks, that the channels separate by
+better than ten to one, and that a mono signal produces no lock. The firmware
+wiring overflowed instruction memory by about a kilobyte and has been reverted;
+the tested signal processing remains.
+
+Two mistakes in the loop worth keeping:
+
+- **The phase detector was inverted.** Against a pilot `sin(theta)` with local
+  phase `phi`, the product with `cos(phi)` averages to `sin(theta - phi)` --
+  zero at lock, and signed by which way to move. The product with `sin(phi)`
+  averages to `cos(theta - phi)`, which is *maximum* at lock and says nothing
+  about direction. Swapping them locks the loop in quadrature and the doubled
+  carrier comes out inverted: left and right change places.
+- **The lock indicator was rectified rather than averaged.** Rectifying
+  measures how loud the signal is, so a strong mono station reads exactly like
+  a stereo one. Averaging the signed product cancels everything not at the
+  oscillator's frequency.
+
+The gains also had to follow from the detector gain -- half the pilot
+amplitude, about 0.05 -- rather than being guessed. Constants of order ten left
+the loop far too slack: it settled tens of degrees off, and at twice the
+frequency that is a carrier well out of phase and channels that bleed.
+
+## Instruction memory is now the binding constraint
+
+Three features in a row have been blocked by it, and each was paid for by
+deleting something else. Removed so far: the port-9999 debug endpoint
+(superseded by `/api/status`), the boot-time benchmark sweep (its numbers are
+recorded above), the per-region CPU breakdown and the port-register dump.
+
+The proper fix remains rebalancing the FlexRAM banks -- six of sixteen go to
+code and ten to data, while over a hundred kilobytes of data memory sits
+unused. Moving three banks would give 288 KB of instruction memory and end the
+rationing.
+
+An attempt got most of the way: dropping `teensy4-bsp`'s `rt` feature and
+generating the linker script from `imxrt-rt` directly works, `__pre_init`
+resolves once `imxrt-rt` is a runtime dependency and is referenced, and thin
+LTO avoids a bitcode error that fat LTO produces. It then fails on undefined
+interrupt vectors, because whatever includes `device.x` in the board support
+crate's arrangement is not happening in ours. That is the thread to pull next.
+
+The alternative is turning off `overflow-checks` in release, which recovers
+7.3 KB immediately. That is a real reduction in safety on firmware that does a
+great deal of index arithmetic over DMA rings, and it was enabled deliberately,
+so it is a decision to take rather than a saving to help oneself to.

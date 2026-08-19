@@ -355,6 +355,141 @@ impl Fm {
     }
 }
 
+/// Undoes the treble boost a broadcast transmitter applies.
+///
+/// FM broadcasting pre-emphasises high frequencies before transmission and the
+/// receiver must undo it, or everything sounds bright and hissy -- the noise
+/// rises with frequency, which is exactly what the pre-emphasis was there to
+/// suppress. Europe uses a 50 microsecond time constant, North America 75.
+pub struct Deemphasis {
+    alpha: f32,
+    state: f32,
+}
+
+impl Deemphasis {
+    /// `tau` in seconds: 50e-6 in Europe, 75e-6 in North America.
+    pub fn new(tau: f32, sample_rate: f32) -> Self {
+        let dt = 1.0 / sample_rate;
+        Self {
+            // One pole, from the exact discretisation rather than dt/tau: at
+            // audio rates the approximation is close, but this costs one
+            // exponential at construction and nothing afterwards.
+            alpha: 1.0 - libm::expf(-dt / tau),
+            state: 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn process(&mut self, sample: f32) -> f32 {
+        self.state += self.alpha * (sample - self.state);
+        self.state
+    }
+}
+
+/// Recovers the 38 kHz subcarrier of an FM stereo multiplex.
+///
+/// # What is in the signal
+///
+/// After the discriminator a broadcast station carries the mono sum below
+/// 15 kHz, a 19 kHz pilot tone, and the left-minus-right difference as a
+/// suppressed-carrier double sideband around 38 kHz. Recovering the difference
+/// needs a 38 kHz carrier of the *right phase*, and the only reference is the
+/// pilot at exactly half that frequency.
+///
+/// # Why a loop rather than a filter
+///
+/// Bandpassing the pilot and doubling it is simpler and worse: any phase error
+/// in the regenerated carrier leaks one channel into the other, and a fixed
+/// filter's phase shifts with the smallest frequency error. A phase-locked
+/// loop tracks the pilot instead, so the carrier stays in phase with it.
+pub struct StereoPilot {
+    phase: f32,
+    frequency: f32,
+    nominal: f32,
+    sample_rate: f32,
+    /// Smoothed in-phase correlation with the pilot, which is the lock signal.
+    lock: f32,
+}
+
+impl StereoPilot {
+    pub fn new(sample_rate: f32) -> Self {
+        Self {
+            phase: 0.0,
+            frequency: 19_000.0,
+            nominal: 19_000.0,
+            sample_rate,
+            lock: 0.0,
+        }
+    }
+
+    /// Advances the loop by one sample of the composite signal, returning the
+    /// regenerated 38 kHz carrier.
+    #[inline]
+    pub fn advance(&mut self, composite: f32) -> f32 {
+        let (sin, cos) = (libm::sinf(self.phase), libm::cosf(self.phase));
+
+        // Which of these is the error and which the lock signal is not
+        // arbitrary. Against a pilot sin(theta) with local phase phi, the
+        // product with cos(phi) has a mean of sin(theta - phi) -- zero at lock
+        // and signed by which way to move. The product with sin(phi) has a
+        // mean of cos(theta - phi), which is *maximum* at lock and so tells
+        // you nothing about direction. Swapping them locks the loop in
+        // quadrature, and the doubled carrier comes out inverted: left and
+        // right change places.
+        let error = composite * cos;
+        let inphase = composite * sin;
+
+        // Proportional and integral terms for a loop bandwidth of roughly
+        // 50 Hz: wide enough to acquire in a fraction of a second, narrow
+        // enough that noise does not drag the carrier off the pilot.
+        //
+        // The size of these follows from the detector's gain, which is half
+        // the pilot amplitude -- about 0.05, since the pilot is a tenth of the
+        // composite. Constants of order ten leave the loop far too slack to
+        // converge: it settles tens of degrees off, and at twice the frequency
+        // that is a carrier well out of phase and channels that bleed into
+        // each other.
+        const PROPORTIONAL: f32 = 2_000.0;
+        const INTEGRAL: f32 = 300_000.0;
+        let dt = 1.0 / self.sample_rate;
+        self.frequency += INTEGRAL * error * dt;
+        // Held near the pilot: without a clamp, noise on a mono station walks
+        // the oscillator away and it never reacquires when stereo returns.
+        self.frequency = self.frequency.clamp(self.nominal - 100.0, self.nominal + 100.0);
+
+        self.phase += 2.0 * core::f32::consts::PI * (self.frequency + PROPORTIONAL * error) * dt;
+        if self.phase > core::f32::consts::PI {
+            self.phase -= 2.0 * core::f32::consts::PI;
+        } else if self.phase < -core::f32::consts::PI {
+            self.phase += 2.0 * core::f32::consts::PI;
+        }
+
+        // Averaged, not rectified. Rectifying measures how loud the signal is
+        // rather than whether it contains a pilot: a strong mono station reads
+        // exactly like a stereo one. Averaging the signed product cancels
+        // everything that is not at the oscillator's frequency.
+        self.lock += 0.0005 * (inphase - self.lock);
+
+        // Doubling the phase gives 38 kHz locked to the pilot.
+        libm::cosf(2.0 * self.phase)
+    }
+
+    /// Whether a pilot is present, and so whether the station is in stereo.
+    ///
+    /// Compared against the composite's own level by the caller: an absolute
+    /// threshold would call a strong mono station stereo and a weak stereo one
+    /// mono.
+    pub fn lock_level(&self) -> f32 {
+        libm::fabsf(self.lock)
+    }
+
+    pub fn reset(&mut self) {
+        self.phase = 0.0;
+        self.frequency = self.nominal;
+        self.lock = 0.0;
+    }
+}
+
 /// Single-sideband detection, and with a pitch offset, CW.
 ///
 /// # How one detector serves both sidebands
@@ -903,6 +1038,157 @@ mod tests {
         // 5 kHz up, selected by offset, sounds the same as one on centre.
         let audio = ssb_audio_hz(5_000.0 + 800.0, 5_000.0, 0.0, false);
         assert!((audio - 800.0).abs() < 60.0, "got {audio} Hz");
+    }
+
+    #[test]
+    fn deemphasis_attenuates_treble_and_passes_bass() {
+        // The point of it: the transmitter boosted the treble, so a receiver
+        // that does not cut it back sounds bright and hissy.
+        const RATE_HZ: f32 = 48_000.0;
+        let level = |freq: f32| {
+            let mut d = Deemphasis::new(50e-6, RATE_HZ);
+            let mut peak = 0.0f32;
+            for i in 0..8000 {
+                let x = libm::sinf(2.0 * PI * freq * i as f32 / RATE_HZ);
+                let y = d.process(x);
+                if i > 4000 {
+                    peak = peak.max(libm::fabsf(y));
+                }
+            }
+            peak
+        };
+
+        let bass = level(100.0);
+        let treble = level(10_000.0);
+        assert!(bass > 0.9, "bass attenuated to {bass}");
+        // 50 us corners at about 3.2 kHz, so 10 kHz should be well down.
+        assert!(treble < 0.4, "treble only reached {treble}");
+        assert!(bass > treble * 2.0);
+    }
+
+    /// Builds an FM stereo multiplex carrying the given tones on left and
+    /// right, exactly as a transmitter composes it.
+    fn multiplex(left: f32, right: f32, rate: f32, n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / rate;
+                let l = libm::sinf(2.0 * PI * left * t);
+                let r = libm::sinf(2.0 * PI * right * t);
+                let sum = (l + r) * 0.5;
+                let diff = (l - r) * 0.5;
+                // Sum at baseband, pilot at 19 kHz, difference on a suppressed
+                // carrier at 38 kHz.
+                sum + 0.1 * libm::sinf(2.0 * PI * 19_000.0 * t)
+                    + diff * libm::cosf(2.0 * PI * 38_000.0 * t)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_pilot_loop_locks_and_regenerates_the_subcarrier() {
+        // Locked means the regenerated carrier stays in phase with the real
+        // 38 kHz one. Correlating the two is the direct check.
+        const RATE_HZ: f32 = 240_000.0;
+        let mpx = multiplex(1_000.0, 3_000.0, RATE_HZ, 240_000);
+        let mut pll = StereoPilot::new(RATE_HZ);
+
+        let mut correlation = 0.0f32;
+        let mut reference_power = 0.0f32;
+        for (i, sample) in mpx.iter().enumerate() {
+            let carrier = pll.advance(*sample);
+            if i > 120_000 {
+                // The true carrier the transmitter used.
+                let t = i as f32 / RATE_HZ;
+                let truth = libm::cosf(2.0 * PI * 38_000.0 * t);
+                correlation += carrier * truth;
+                reference_power += truth * truth;
+            }
+        }
+        let normalised = correlation / reference_power;
+        assert!(
+            normalised > 0.8,
+            "regenerated carrier correlates only {normalised} with the real one"
+        );
+        assert!(pll.lock_level() > 0.01, "lock level {}", pll.lock_level());
+    }
+
+    #[test]
+    fn stereo_separates_the_channels() {
+        // The whole purpose: a tone on the left must not appear on the right.
+        // Phase error in the regenerated carrier is what breaks this, which is
+        // why the loop exists rather than a fixed filter.
+        const RATE_HZ: f32 = 240_000.0;
+        let mpx = multiplex(1_000.0, 5_000.0, RATE_HZ, 480_000);
+        let mut pll = StereoPilot::new(RATE_HZ);
+
+        let mut sum_filter = RealFirDecimator::<64>::new(1, 15_000.0 / RATE_HZ);
+        let mut diff_filter = RealFirDecimator::<64>::new(1, 15_000.0 / RATE_HZ);
+
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for (i, sample) in mpx.iter().enumerate() {
+            let carrier = pll.advance(*sample);
+            let sum = sum_filter.push(*sample).unwrap();
+            // Multiplying by the carrier brings the difference to baseband;
+            // the factor of two restores what the modulation halved.
+            let diff = diff_filter.push(*sample * carrier * 2.0).unwrap();
+            if i > 300_000 {
+                left.push(sum + diff);
+                right.push(sum - diff);
+            }
+        }
+
+        // Energy of each tone in each channel, by correlation.
+        let energy = |data: &[f32], freq: f32, offset: usize| {
+            let mut re = 0.0f32;
+            let mut im = 0.0f32;
+            for (n, v) in data.iter().enumerate() {
+                let t = (n + offset) as f32 / RATE_HZ;
+                re += v * libm::cosf(2.0 * PI * freq * t);
+                im += v * libm::sinf(2.0 * PI * freq * t);
+            }
+            libm::sqrtf(re * re + im * im) / data.len() as f32
+        };
+
+        let l_wanted = energy(&left, 1_000.0, 300_001);
+        let l_bleed = energy(&left, 5_000.0, 300_001);
+        let r_wanted = energy(&right, 5_000.0, 300_001);
+        let r_bleed = energy(&right, 1_000.0, 300_001);
+
+        assert!(l_wanted > 0.1, "left tone missing: {l_wanted}");
+        assert!(r_wanted > 0.1, "right tone missing: {r_wanted}");
+        // Ten to one is about 20 dB, which is comfortably audible separation
+        // and far more than a phase-slipped carrier would give.
+        assert!(
+            l_wanted > l_bleed * 10.0,
+            "right leaked into left: wanted {l_wanted}, bleed {l_bleed}"
+        );
+        assert!(
+            r_wanted > r_bleed * 10.0,
+            "left leaked into right: wanted {r_wanted}, bleed {r_bleed}"
+        );
+    }
+
+    #[test]
+    fn a_mono_signal_produces_no_lock() {
+        // Without a pilot there is no stereo, and claiming otherwise would
+        // decode noise into the difference channel.
+        const RATE_HZ: f32 = 240_000.0;
+        let mut pll = StereoPilot::new(RATE_HZ);
+        let mut stereo = StereoPilot::new(RATE_HZ);
+        for i in 0..240_000 {
+            let t = i as f32 / RATE_HZ;
+            pll.advance(libm::sinf(2.0 * PI * 1_000.0 * t));
+        }
+        for s in multiplex(1_000.0, 1_000.0, RATE_HZ, 240_000) {
+            stereo.advance(s);
+        }
+        assert!(
+            stereo.lock_level() > pll.lock_level() * 3.0,
+            "mono {} should be far below stereo {}",
+            pll.lock_level(),
+            stereo.lock_level()
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub use demod::Mode;
-use demod::{Am, FirDecimator, Fm, Nco, RealFirDecimator, Ssb, TARGET_RATE};
+use demod::{Am, Deemphasis, FirDecimator, Fm, Nco, RealFirDecimator, Ssb, TARGET_RATE};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 
@@ -28,6 +28,10 @@ pub const BLOCK: usize = 480;
 const STAGE1_TAPS: usize = 32;
 const STAGE2_TAPS: usize = 64;
 const AUDIO_TAPS: usize = 32;
+
+/// De-emphasis time constant. 50 microseconds is the European standard;
+/// North America uses 75.
+const DEEMPHASIS_TAU: f32 = 50e-6;
 
 /// One block of audio, with the rate needed to play it.
 #[derive(Clone, Copy)]
@@ -88,6 +92,7 @@ pub struct Chain {
     stage1: FirDecimator<STAGE1_TAPS>,
     stage2: FirDecimator<STAGE2_TAPS>,
     audio: RealFirDecimator<AUDIO_TAPS>,
+    deemphasis: Deemphasis,
     am: Am,
     fm: Fm,
     ssb: Ssb,
@@ -106,6 +111,7 @@ impl Chain {
             stage1: FirDecimator::new(1, 0.25),
             stage2: FirDecimator::new(1, 0.25),
             audio: RealFirDecimator::new(1, 0.25),
+            deemphasis: Deemphasis::new(DEEMPHASIS_TAU, TARGET_RATE as f32),
             am: Am::new(),
             fm: Fm::new(5_000.0, TARGET_RATE as f32),
             ssb: Ssb::new(2_700.0, TARGET_RATE as f32),
@@ -160,6 +166,7 @@ impl Chain {
         let audio_cutoff = (15_000.0 / self.if_rate as f32).min(0.45);
         self.audio = RealFirDecimator::new(audio_factor, audio_cutoff);
 
+        self.deemphasis = Deemphasis::new(DEEMPHASIS_TAU, self.output_rate as f32);
         self.fm = Fm::new(self.mode.deviation_hz(), self.if_rate as f32);
         self.am = Am::new();
         self.ssb = Ssb::new(self.mode.bandwidth_hz(), self.if_rate as f32);
@@ -221,9 +228,17 @@ impl Chain {
                 Mode::Nfm | Mode::Wfm => self.fm.demodulate(second),
                 Mode::Usb | Mode::Lsb | Mode::Cw => self.ssb.demodulate(second),
             };
-            let Some(audio) = self.audio.push(discriminated) else {
+            let Some(mut audio) = self.audio.push(discriminated) else {
                 continue;
             };
+
+            // Broadcasters pre-emphasise treble before transmission and the
+            // receiver must undo it. Without this the result is bright and
+            // hissy -- the rising noise the pre-emphasis existed to hide.
+            // Frequency modulation only; it has no meaning for AM or sideband.
+            if matches!(self.mode, Mode::Wfm | Mode::Nfm) {
+                audio = self.deemphasis.process(audio);
+            }
 
             // Clipped rather than wrapped: a loud signal should distort, not
             // invert, which is the difference between "too loud" and "broken".
