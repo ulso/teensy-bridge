@@ -45,6 +45,17 @@
   #tip b { color:#e6edf3; }
   #tip span { color:#8b949e; }
   #hint { color:#6e7681; }
+  #adsb { display:none; padding:.6rem .9rem; }
+  #adsb.on { display:block; }
+  #adsbhead { display:flex; align-items:baseline; gap:1rem; flex-wrap:wrap; margin-bottom:.5rem; }
+  table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; font-size:13px; }
+  th, td { text-align:right; padding:.25rem .5rem; border-bottom:1px solid #21262d; white-space:nowrap; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align:left; }
+  th { color:#8b949e; font-weight:600; }
+  td.icao { font-family:ui-monospace,Menlo,monospace; color:#8b949e; }
+  #plan { width:100%; height:300px; background:#000; border:1px solid #21262d; margin-bottom:.5rem; }
+  #none { color:#8b949e; padding:.5rem 0; }
+  button.active { background:#1f6feb; border-color:#1f6feb; color:#fff; }
 </style>
 
 <header>
@@ -66,7 +77,7 @@
   <span class="preset">
     <button data-f="103.3">103.3</button>
     <button data-f="99.3">99.3</button>
-    <button data-f="1090">ADS-B</button>
+    <button id="adsbtoggle">ADS-B</button>
     <button data-f="433.92">433.92</button>
   </span>
   <span id="hint">click to tune · drag or two-finger swipe to pan</span>
@@ -96,6 +107,24 @@
     <div id="tip"></div>
   </div>
 </main>
+
+<section id="adsb">
+  <div id="adsbhead">
+    <strong>Aircraft</strong>
+    <span class="tag"><b id="acount">0</b> tracked</span>
+    <span class="tag"><b id="amsgs">0</b> messages</span>
+    <span class="tag"><b id="acands">0</b> candidates</span>
+  </div>
+  <canvas id="plan"></canvas>
+  <div id="none">listening… aircraft appear as messages are decoded</div>
+  <table id="atable" hidden>
+    <thead><tr>
+      <th>ICAO</th><th>Callsign</th><th>Alt ft</th><th>Speed kt</th>
+      <th>Hdg</th><th>V/S</th><th>Lat</th><th>Lon</th><th>Msgs</th>
+    </tr></thead>
+    <tbody></tbody>
+  </table>
+</section>
 
 <footer id="note">connecting…</footer>
 
@@ -553,6 +582,104 @@ function stopAudio() {
 }
 
 el('listen').onclick = () => audioWs ? stopAudio() : startAudio();
+
+// ── ADS-B ──────────────────────────────────────────────────────────────────
+
+let adsbOn = false, adsbTimer = null;
+const plan = el('plan'), pctx = plan.getContext('2d');
+
+function setAdsb(on) {
+  adsbOn = on;
+  el('adsbtoggle').classList.toggle('active', on);
+  el('adsb').classList.toggle('on', on);
+  if (socket && socket.readyState === 1) socket.send(on ? 'a1' : 'a0');
+  if (on) {
+    tune(1090e6);
+    poll();
+    adsbTimer = setInterval(poll, 1000);
+  } else if (adsbTimer) {
+    clearInterval(adsbTimer); adsbTimer = null;
+  }
+}
+el('adsbtoggle').onclick = () => setAdsb(!adsbOn);
+
+async function poll() {
+  let d;
+  try { d = await (await fetch('/api/aircraft')).json(); } catch { return; }
+  el('acount').textContent = d.count;
+  el('amsgs').textContent = d.accepted;
+  el('acands').textContent = d.candidates;
+
+  const list = d.aircraft || [];
+  el('none').hidden = list.length > 0;
+  el('atable').hidden = list.length === 0;
+  if (!list.length) { pctx.clearRect(0,0,plan.width,plan.height); return; }
+
+  // Most messages first: the aircraft heard best are the ones worth reading.
+  list.sort((a,b) => b.messages - a.messages);
+  const body = el('atable').querySelector('tbody');
+  body.innerHTML = list.map(a => `<tr>
+    <td class="icao">${a.icao}</td>
+    <td>${a.callsign || ''}</td>
+    <td>${a.altitude ?? ''}</td>
+    <td>${a.speed ?? ''}</td>
+    <td>${a.heading ?? ''}</td>
+    <td>${a.vrate ?? ''}</td>
+    <td>${a.lat !== undefined ? a.lat.toFixed(4) : ''}</td>
+    <td>${a.lon !== undefined ? a.lon.toFixed(4) : ''}</td>
+    <td>${a.messages}</td></tr>`).join('');
+
+  drawPlan(list.filter(a => a.lat !== undefined));
+}
+
+// A plan view of whatever has a position, scaled to fit. No map tiles: this
+// has no internet access, and the useful information is the geometry -- where
+// aircraft are relative to each other and which way they are going.
+function drawPlan(list) {
+  fit(plan);
+  const w = plan.width, h = plan.height;
+  pctx.fillStyle = '#000'; pctx.fillRect(0, 0, w, h);
+  if (!list.length) return;
+
+  const lats = list.map(a => a.lat), lons = list.map(a => a.lon);
+  const pad = 0.05;
+  let latMin = Math.min(...lats) - pad, latMax = Math.max(...lats) + pad;
+  let lonMin = Math.min(...lons) - pad, lonMax = Math.max(...lons) + pad;
+  // Longitude degrees shrink with latitude, so scale them or the picture is
+  // stretched east-west and headings look wrong.
+  const midLat = (latMin + latMax) / 2;
+  const lonScale = Math.cos(midLat * Math.PI / 180);
+
+  const sx = w / ((lonMax - lonMin) * lonScale), sy = h / (latMax - latMin);
+  const scale = Math.min(sx, sy);
+  const x = lon => w/2 + (lon - (lonMin+lonMax)/2) * lonScale * scale;
+  const y = lat => h/2 - (lat - midLat) * scale;
+
+  const dpr = window.devicePixelRatio || 1;
+  for (const a of list) {
+    const px = x(a.lon), py = y(a.lat);
+    // Colour by altitude: low is warm, high is cool.
+    const t = Math.max(0, Math.min(1, (a.altitude ?? 0) / 40000));
+    pctx.fillStyle = `hsl(${40 + t * 180}, 85%, 60%)`;
+
+    if (a.heading !== undefined) {
+      // A triangle pointing the way it is going.
+      const r = 7 * dpr, ang = (a.heading - 90) * Math.PI / 180;
+      pctx.beginPath();
+      pctx.moveTo(px + r * Math.cos(ang), py + r * Math.sin(ang));
+      pctx.lineTo(px + r * Math.cos(ang + 2.5), py + r * Math.sin(ang + 2.5));
+      pctx.lineTo(px + r * Math.cos(ang - 2.5), py + r * Math.sin(ang - 2.5));
+      pctx.closePath(); pctx.fill();
+    } else {
+      pctx.beginPath(); pctx.arc(px, py, 4 * dpr, 0, 7); pctx.fill();
+    }
+
+    pctx.fillStyle = '#c9d1d9';
+    pctx.font = `${11 * dpr}px -apple-system, sans-serif`;
+    const label = (a.callsign || a.icao) + (a.altitude ? `  ${Math.round(a.altitude/100)}` : '');
+    pctx.fillText(label, px + 10 * dpr, py + 4 * dpr);
+  }
+}
 
 connect();
 </script>

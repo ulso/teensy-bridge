@@ -868,3 +868,38 @@ About one frame a second, which is modest: the antenna is a coil-loaded
 2 m/70 cm mobile whip rather than anything cut for 1090 MHz, and it is indoors.
 A purpose-built antenna outdoors would give orders of magnitude more. But the
 receiver is no longer the limit.
+
+## The ADS-B display
+
+The "ADS-B" control on the page is now a toggle rather than a frequency
+preset. It tunes to 1090 MHz, enables decoding, requests 2.4 Msps and maximum
+gain, and reveals a panel with:
+
+- a plan view of everything that has a position, drawn as triangles pointing
+  the way each aircraft is going and labelled with callsign and flight level;
+- a table of ICAO address, callsign, altitude, speed, heading, vertical rate,
+  position and message count.
+
+Longitude is scaled by the cosine of the latitude, or the picture is stretched
+east-west and the headings look wrong. There are no map tiles -- the board has
+no internet access and the useful information is the geometry.
+
+### Two faults found getting there
+
+**The button was only a frequency preset.** It tuned to 1090 and did nothing
+else: no decoding, no display. The decoder and its JSON endpoint existed and
+nothing in the interface reached them.
+
+**The receiver was not rebuilt when the sample rate changed.** Enabling ADS-B
+asks for 2.4 Msps, but only the audio chain was reconstructed, so the decoder
+kept chip offsets computed for 2.048 and read every bit from the wrong place.
+It had worked earlier only because that session already happened to be at
+2.4 Msps, so no rate change occurred -- a passing test that depended entirely
+on the order the tests ran in.
+
+### Moving the antenna cut the noise floor by 17 dB
+
+Mean sample power at 1090 MHz fell from about 110 with the bare wire beside the
+board to **2** with the whip on coax by the window, while real pulses arrive at
+several thousand. That is the whole reason it decodes: the signal was never the
+thing that changed.

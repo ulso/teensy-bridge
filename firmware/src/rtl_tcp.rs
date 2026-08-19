@@ -258,9 +258,15 @@ async fn idle_pump(
         if apply_rate_request(pipe, ep).await {
             // Changing the rate resets the demodulator and the endpoint FIFO,
             // so the ring and everything derived from the rate is rebuilt.
+            //
+            // The ADS-B receiver above all: its chip offsets are computed from
+            // the sample rate, so one left configured for the old rate reads
+            // every bit from the wrong place and decodes nothing. Enabling
+            // ADS-B asks for 2.4 Msps, so this path runs on the way in.
             let rate = rtlsdr::CURRENT_RATE.load(core::sync::atomic::Ordering::Relaxed);
             stream.start(ep, 1, max_packet_size);
             chain = crate::audio::Chain::new(rate);
+            adsb = crate::adsb_rx::Receiver::new_after(adsb, rate);
         }
 
         let inverted = tuner.as_ref().is_some_and(|t| t.spectrum_inverted());
