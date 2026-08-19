@@ -11,6 +11,130 @@
 #![no_std]
 #![no_main]
 
+/// Whether [`embassy_time`] can be read yet, for the log timestamp below.
+static CLOCK_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Board time on every log line.
+///
+/// Host-side timestamps cannot measure anything finer than seconds here: the
+/// log crosses a UART, an FTDI latency timer and a pipe, so lines arrive in
+/// bursts and an interval measured on the host is mostly buffering. Several
+/// wrong conclusions in this file's history came from reading those gaps as if
+/// they were board time. This is the clock the firmware itself schedules
+/// against, and it reads zero until the time driver is up -- which covers only
+/// the first two lines of the boot.
+defmt::timestamp!("{=u32:07}ms", {
+    if CLOCK_READY.load(core::sync::atomic::Ordering::Relaxed) {
+        embassy_time::Instant::now().as_millis() as u32
+    } else {
+        0
+    }
+});
+
+/// Reports what reset the chip, and clears it for next time.
+///
+/// A silent restart is otherwise indistinguishable from a hang or a fault that
+/// took the fault handler with it. `SRSR` is latched by hardware across the
+/// reset and answers the question directly. Note that a software reset and a
+/// core lockup share one bit -- the chip does not separate them.
+fn report_reset_cause() {
+    // SAFETY: SRC's register block is static; SRSR is write-1-to-clear and
+    // nothing else in this firmware touches it.
+    let src = unsafe { &*imxrt_ral::src::SRC };
+    let srsr = src.SRSR.read();
+    src.SRSR.write(srsr);
+
+    defmt::info!(
+        "reset cause: {=u32:#06x}{=str}{=str}{=str}{=str}{=str}{=str}",
+        srsr,
+        if srsr & (1 << 0) != 0 { " power-on" } else { "" },
+        if srsr & (1 << 1) != 0 { " software-or-lockup" } else { "" },
+        if srsr & (1 << 3) != 0 { " user-reset" } else { "" },
+        if srsr & (1 << 4) != 0 { " WATCHDOG1" } else { "" },
+        if srsr & (1 << 7) != 0 { " WATCHDOG3" } else { "" },
+        if srsr & (1 << 8) != 0 { " overtemperature" } else { "" },
+    );
+}
+
+unsafe extern "C" {
+    /// End of `.rodata`, which shares the OCRAM region with the buffers the
+    /// probe below writes to. Everything under it is live and must not be
+    /// touched.
+    static __erodata: u32;
+}
+
+/// Checks that the OCRAM the linker was told about is really there.
+///
+/// The linker script is told OCRAM is 512 KiB at `0x2020_0000`. If the part
+/// backs less than that, the shortfall is silent: writes to the missing part
+/// are buffered and fail later as an imprecise bus fault, attributed to
+/// whatever code happens to be running when the write drains. The large
+/// `.uninit` buffers live at the top of this region and are zeroed the moment
+/// the radio starts, which is where such a fault would surface.
+///
+/// Runs after the fault record has been reported, because the probe writes
+/// over `.uninit` -- which is safe only before any task claims its buffers.
+fn probe_ocram() {
+    const START: usize = 0x2020_0000;
+    const LEN: usize = 0x8_0000;
+    // Everything below this is `.rodata`, which is live and must not be
+    // touched. Probing starts above it.
+    let rodata_end = core::ptr::addr_of!(__erodata) as usize;
+    const PATTERN: u32 = 0x5A5A_A5A5;
+
+    let mut highest = rodata_end;
+    let mut addr = (rodata_end + 0xfff) & !0xfff;
+    while addr < START + LEN {
+        // SAFETY: within the region the linker script claims is RAM. If it is
+        // not, that is exactly what this is measuring -- and a write that
+        // fails here faults on the barrier below rather than much later.
+        unsafe {
+            core::ptr::write_volatile(addr as *mut u32, PATTERN);
+            cortex_m::asm::dsb();
+            if core::ptr::read_volatile(addr as *const u32) == PATTERN {
+                highest = addr;
+            }
+        }
+        addr += 0x1000;
+    }
+
+    defmt::info!(
+        "ocram probe: readable up to {=usize:#010x}, linker claims {=usize:#010x} ({=usize} KiB of {=usize} usable)",
+        highest,
+        START + LEN,
+        (highest + 0x1000 - START) / 1024,
+        LEN / 1024,
+    );
+}
+
+/// Logs the FlexRAM configuration and the TCM address windows.
+///
+/// The bank assignment in `GPR17` and the window sizes in `GPR14` are set
+/// independently -- the runtime's pre-init writes the banks and leaves the
+/// windows at their reset value. A window smaller than the banks assigned to
+/// it makes the top of that TCM unreachable, and writes there raise an
+/// imprecise bus fault a long way from the code that caused them.
+fn report_flexram() {
+    // SAFETY: reads of IOMUXC_GPR, which nothing else here writes.
+    let gpr = unsafe { &*imxrt_ral::iomuxc_gpr::IOMUXC_GPR };
+    let gpr14 = gpr.GPR14.read();
+    // Encoding: 0 is none, otherwise 4 KiB shifted left by (n - 1).
+    let window = |field: u32| -> u32 {
+        if field == 0 { 0 } else { 4 << (field - 1) }
+    };
+    let itcm_kb = window((gpr14 >> 16) & 0xf);
+    let dtcm_kb = window((gpr14 >> 20) & 0xf);
+
+    defmt::info!(
+        "flexram: gpr14={=u32:#010x} gpr16={=u32:#010x} gpr17={=u32:#010x} | ITCM window {=u32} KiB, DTCM window {=u32} KiB",
+        gpr14,
+        gpr.GPR16.read(),
+        gpr.GPR17.read(),
+        itcm_kb,
+        dtcm_kb,
+    );
+}
+
 /// Logs the panic over the UART, then blinks, so the cause is visible whether
 /// or not the FTDI dongle is connected.
 #[panic_handler]
@@ -23,13 +147,42 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 /// exactly like a hang. The stacked PC is the single most useful number here.
 #[cortex_m_rt::exception]
 unsafe fn HardFault(frame: &cortex_m_rt::ExceptionFrame) -> ! {
+    // Recorded before anything else is attempted: if the logger is what broke,
+    // this is the only account that will survive.
+    faultlog::record(0, frame.pc(), frame.lr());
     defmt::error!(
-        "HARD FAULT: pc={=u32:#010x} lr={=u32:#010x} sp-ish",
+        "HARD FAULT: pc={=u32:#010x} lr={=u32:#010x}",
         frame.pc(),
         frame.lr()
     );
     diag::hardfault_blink()
 }
+
+/// Bus, usage and memory-management faults, caught at their own priority.
+///
+/// These would otherwise escalate into `HardFault`, and a fault taken while
+/// already in `HardFault` is a lockup that reports nothing. Each records what
+/// it saw and resets, so the next boot can say what happened.
+macro_rules! configurable_fault {
+    ($name:ident, $kind:expr) => {
+        #[cortex_m_rt::exception]
+        unsafe fn $name() -> ! {
+            // No stacked frame here: `cortex-m-rt` passes one only to
+            // `HardFault`. CFSR says which fault and BFAR the address it could
+            // not reach, which between them identify the access.
+            faultlog::record($kind, 0, 0);
+            defmt::error!("{=str}", faultlog::KIND[$kind as usize]);
+            // Long enough for the message to clear the UART, then start over
+            // rather than sitting in a blink loop with the radio still primed.
+            cortex_m::asm::delay(600_000_000 / 10);
+            cortex_m::peripheral::SCB::sys_reset()
+        }
+    };
+}
+
+configurable_fault!(BusFault, 1);
+configurable_fault!(UsageFault, 2);
+configurable_fault!(MemoryManagement, 3);
 
 /// Host controller completion interrupts.
 ///
@@ -37,6 +190,7 @@ unsafe fn HardFault(frame: &cortex_m_rt::ExceptionFrame) -> ! {
 /// default handler, which spins silently and looks exactly like a hang.
 #[unsafe(no_mangle)]
 extern "C" fn USB_OTG2() {
+    faultlog::phase(2);
     imxrt_usbh::on_interrupt::<2>();
 }
 
@@ -54,10 +208,12 @@ mod adsb_rx;
 mod audio;
 mod cycles;
 mod diag;
+mod faultlog;
 mod http;
 mod rtl_tcp;
 mod rtlsdr;
 mod spectrum_feed;
+mod stack;
 mod serial_bridge;
 mod serial_cmd;
 mod services;
@@ -91,6 +247,8 @@ static EXECUTOR: StaticCell<Executor> = StaticCell::new();
 
 #[cortex_m_rt::entry]
 fn main() -> ! {
+    stack::paint();
+
     let mut board = bsp::board::t41(bsp::board::instances());
 
     // Logging first, so anything that fails below actually says so. LPUART6 is
@@ -109,9 +267,15 @@ fn main() -> ! {
     // point may use `embassy_time`.
     cycles::init();
     embassy_time_imxrt::init(board.gpt2);
+    CLOCK_READY.store(true, core::sync::atomic::Ordering::Relaxed);
     diag::stage(2);
 
     defmt::info!("teensy-bridge booting ({} MHz)", bsp::board::ARM_FREQUENCY / 1_000_000);
+    report_reset_cause();
+    report_flexram();
+    faultlog::report();
+    faultlog::enable_configurable_faults();
+    probe_ocram();
 
     // teensy4-bsp hands out the USB1 instances in imxrt-usbd's shape; the
     // fields are the same RAL instances our driver wants.
@@ -139,6 +303,7 @@ fn main() -> ! {
         let stack = net.spawn(spawner);
         spawner.spawn(heartbeat(led).unwrap());
         spawner.spawn(clock_check(spawner).unwrap());
+        spawner.spawn(stack_watch().unwrap());
         spawner.spawn(link_watch(stack).unwrap());
         spawner.spawn(services::dhcp_server(stack).unwrap());
         spawner.spawn(services::mdns_responder(stack, seed).unwrap());
@@ -149,6 +314,29 @@ fn main() -> ! {
         }
         spawner.spawn(serial_cmd::run().unwrap());
     })
+}
+
+/// Reports how deep the stack has ever been.
+///
+/// Every two seconds rather than with the ten-second heartbeat: a board that
+/// overflows does so within a few seconds of the radio starting, and a report
+/// that arrives after the reset says nothing.
+#[embassy_executor::task]
+async fn stack_watch() {
+    let mut worst = 0;
+    loop {
+        Timer::after(Duration::from_secs(2)).await;
+        let (used, total) = stack::high_water();
+        if used > worst {
+            worst = used;
+            defmt::info!(
+                "stack high water: {=usize} of {=usize} bytes ({=usize}% used)",
+                used,
+                total,
+                used * 100 / total,
+            );
+        }
+    }
 }
 
 #[embassy_executor::task]
@@ -195,9 +383,15 @@ async fn link_watch(stack: embassy_net::Stack<'static>) {
                     "LINK FAILED to come up in {=u64}s -- rebooting to retry",
                     LINK_DEADLINE.as_secs()
                 );
-                // Let the UART drain before the core resets, or the message
-                // that explains the reboot is lost with it.
-                Timer::after(Duration::from_millis(50)).await;
+                // Detach first and stay detached. A bare `sys_reset` is back
+                // and re-attached too quickly for the host to register a
+                // disconnect at all, so it keeps the stale device state and
+                // the reboot changes nothing -- which is how a one-off link
+                // failure becomes a loop the board cannot get out of.
+                embassy_usb_imxrt::detach::<1>();
+                // Also lets the UART drain, or the message that explains the
+                // reboot is lost with it.
+                Timer::after(Duration::from_millis(400)).await;
                 cortex_m::peripheral::SCB::sys_reset();
             }
         }
@@ -229,6 +423,7 @@ async fn link_watch(stack: embassy_net::Stack<'static>) {
             // reflects the cable. CCS is bit 0, PE bit 2, SUSP bit 7, PHCD
             // bit 23.
             let (portsc, usbcmd, usbsts) = imxrt_usbh::port_diagnostics::<2>();
+            let host_sys_errors = imxrt_usbh::system_errors::<2>();
             defmt::info!(
                 "link {} {} | resets={=u32} setups={=u32} run_stop={=bool} conn={=bool} cfg={=bool} | host portsc={=u32:#010x} ccs={=bool} pe={=bool} susp={=bool} phcd={=bool} usbcmd={=u32:#06x} usbsts={=u32:#06x}",
                 msg,
@@ -246,6 +441,12 @@ async fn link_watch(stack: embassy_net::Stack<'static>) {
                 usbcmd,
                 usbsts,
             );
+            if host_sys_errors != 0 {
+                defmt::error!(
+                    "host controller refused {=u32} memory accesses (SEI)",
+                    host_sys_errors
+                );
+            }
             was_up = up;
         }
     }

@@ -125,6 +125,7 @@ pub async fn run(stack: Stack<'static>) -> ! {
 }
 
 async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error> {
+    crate::faultlog::phase(6);
     let mut buf = [0u8; 1024];
     let mut len = 0;
 

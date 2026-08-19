@@ -676,10 +676,14 @@ impl<const N: u8> embassy_usb_driver::Bus for Bus<N> {
             .await;
 
             if events & event::RESET != 0 {
+                #[cfg(feature = "defmt")]
+                defmt::info!("usb1: bus RESET (events {=u32:#06x})", events);
                 self.handle_reset();
                 return Event::Reset;
             }
             if events & event::SUSPEND != 0 {
+                #[cfg(feature = "defmt")]
+                defmt::info!("usb1: bus SUSPEND (events {=u32:#06x})", events);
                 return Event::Suspend;
             }
             if events & event::PORT_CHANGE != 0 {
@@ -721,6 +725,13 @@ impl<const N: u8> embassy_usb_driver::Bus for Bus<N> {
         let bit = regs::ep_bit(index, ep_addr.is_in());
         self.shared().set_enabled(bit, enabled);
         self.shared().ep_waker[slot(index, ep_addr.is_in())].wake();
+        #[cfg(feature = "defmt")]
+        defmt::info!(
+            "usb1: ep {=u8:#04x} {} (enabled mask {=u32:#010x})",
+            (if ep_addr.is_in() { 0x80 } else { 0 }) | index as u8,
+            if enabled { "ENABLED" } else { "disabled" },
+            self.shared().ep_enabled.load(Ordering::Relaxed),
+        );
     }
 
     fn endpoint_set_stalled(&mut self, ep_addr: EndpointAddress, stalled: bool) {
@@ -841,6 +852,21 @@ pub struct Diagnostics {
     pub connected: bool,
     /// `PORTSC1.PSPD`: 0 full, 1 low, 2 high speed.
     pub speed: u8,
+}
+
+/// Drops the D+ pull-up on USB core `N`, so the host sees a disconnect.
+///
+/// Resetting the core is not by itself a re-plug. The board is back and
+/// re-attached within a few tens of milliseconds, which is well inside the
+/// window a host debounces disconnects over: the host keeps the stale device
+/// state, never re-enumerates, and the link never comes up -- so a board that
+/// reboots to recover from a failed link reboots into the same dead state
+/// forever. Clearing run/stop and staying detached long enough for the host
+/// to notice turns the reset into something the host will act on.
+pub fn detach<const N: u8>() {
+    // SAFETY: a single register write to a core this crate owns.
+    let usb = unsafe { &*regs::usb(N) };
+    usb.USBCMD.write(usb.USBCMD.read() & !usbcmd::RS);
 }
 
 /// Reads a snapshot of USB core `N`'s state.

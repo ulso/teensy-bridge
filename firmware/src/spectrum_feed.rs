@@ -98,6 +98,7 @@ static READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// without disturbing a 4.8 MB/s stream -- but only because the caller invokes
 /// it a few dozen times a second rather than on every buffer.
 pub async fn publish(iq: &[u8], center_hz: u32, sample_rate_hz: u32, inverted: bool) {
+    crate::faultlog::phase(4);
     if iq.len() < IQ_BYTES {
         return;
     }

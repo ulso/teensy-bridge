@@ -37,12 +37,27 @@ fn delay_ms(ms: u32) {
     cortex_m::asm::delay((CPU_HZ / 1000).saturating_mul(ms));
 }
 
+/// Whether the boot checkpoints below actually blink.
+///
+/// They are busy-waits: `stage(n)` costs `1000 + 400n` milliseconds, and the
+/// eight checkpoints in `main` together add 22 seconds to every boot. That was
+/// worth paying while the board was dying partway through bring-up and the LED
+/// was the only witness. It is not worth paying now, and it delays the USB
+/// device appearing to the host by the same 22 seconds.
+///
+/// The checkpoints are left in place, and their numbering unchanged, so
+/// turning this back on is the whole cost of using them again.
+const BOOT_BLINK_CODES: bool = false;
+
 /// Flashes the LED `stage` times, then pauses.
 ///
 /// Call this at successive checkpoints during boot. Whatever count the board
 /// ends on is the last checkpoint it reached, so a board that dies during USB
 /// setup sits there flashing nothing after the previous stage's count.
 pub fn stage(stage: u32) {
+    if !BOOT_BLINK_CODES {
+        return;
+    }
     led_off();
     delay_ms(400);
     for _ in 0..stage {

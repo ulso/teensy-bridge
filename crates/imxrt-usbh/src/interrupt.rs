@@ -30,6 +30,8 @@ pub struct Shared {
     pub errors: AtomicU32,
     /// Port changes, so a disconnect can interrupt a blocked transfer.
     pub port_changes: AtomicU32,
+    /// Host system errors: the controller refused a memory access of its own.
+    pub system_errors: AtomicU32,
 }
 
 impl Shared {
@@ -39,6 +41,7 @@ impl Shared {
             waker: AtomicWaker::new(),
             errors: AtomicU32::new(0),
             port_changes: AtomicU32::new(0),
+            system_errors: AtomicU32::new(0),
         }
     }
 }
@@ -61,7 +64,10 @@ pub unsafe fn enable<const N: u8>() {
     // Acknowledge anything already latched, then enable the sources we act on.
     usb.USBSTS.write(usb.USBSTS.read());
     usb.USBINTR
-        .write(usbsts::UI | usbsts::UEI | usbsts::PCI);
+        // SEI included deliberately: without it a controller that is being
+        // refused its own memory accesses reports nothing at all, and the
+        // failure surfaces only as transfers that quietly stop.
+        .write(usbsts::UI | usbsts::UEI | usbsts::PCI | usbsts::SEI);
 
     // SAFETY: unmasking this core's interrupt; the handler only touches this
     // core's registers and its own shared state.
@@ -98,6 +104,13 @@ pub fn on_interrupt<const N: u8>() {
     if status & usbsts::UEI != 0 {
         shared.errors.fetch_add(1, Ordering::Relaxed);
     }
+    if status & usbsts::SEI != 0 {
+        // The controller could not complete one of its own memory accesses.
+        // Distinct from a transfer error: this is the host controller being
+        // refused by the bus, which is what happens when a descriptor or
+        // buffer sits somewhere the controller cannot reach.
+        shared.system_errors.fetch_add(1, Ordering::Relaxed);
+    }
     if status & usbsts::PCI != 0 {
         shared.port_changes.fetch_add(1, Ordering::Relaxed);
     }
@@ -106,6 +119,14 @@ pub fn on_interrupt<const N: u8>() {
     // woken sees the new value.
     shared.generation.fetch_add(1, Ordering::AcqRel);
     shared.waker.wake();
+}
+
+/// How many times the controller reported a host system error.
+///
+/// Non-zero means the controller was refused a memory access, not that a
+/// device misbehaved.
+pub fn system_errors<const N: u8>() -> u32 {
+    SHARED[core_index(N)].system_errors.load(Ordering::Relaxed)
 }
 
 /// Reads the completion generation.

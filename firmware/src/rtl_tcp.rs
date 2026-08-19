@@ -275,11 +275,13 @@ async fn idle_pump(
                 quiet_since = Instant::now();
                 // Audio takes every sample -- a skipped buffer is an audible
                 // gap -- while the spectrum is rate-limited.
+                crate::faultlog::phase(5);
                 if crate::audio::is_listening() {
                     let started = crate::cycles::now();
                     chain.process(&buf[..n]);
                     crate::cycles::AUDIO.record(started);
                 }
+                crate::faultlog::phase(3);
                 if crate::adsb_rx::is_enabled() {
                     // Every buffer, not a sample of them: a frame lasts
                     // 120 microseconds, so a skipped buffer is a missed

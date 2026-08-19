@@ -48,6 +48,7 @@ type UsbDriver = Driver<'static, 1>;
 /// it fills the slot in.
 #[no_mangle]
 extern "C" fn USB_OTG1() {
+    crate::faultlog::phase(1);
     embassy_usb_imxrt::on_interrupt::<1>();
 }
 
