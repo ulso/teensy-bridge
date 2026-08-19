@@ -20,7 +20,7 @@ use embassy_time::{Duration, Timer};
 
 use bridge_core::{prefix_to_mask, SeedRng};
 
-use crate::usb_net::{BOARD_IP, HOST_IP, PREFIX_LEN};
+use crate::usb_net::{BOARD_IP, BOARD_IPV6, HOST_IP, PREFIX_LEN};
 
 /// The name the board answers to. Resolvable as `teensy-bridge.local`.
 pub const HOSTNAME: &str = "teensy-bridge";
@@ -111,7 +111,11 @@ pub async fn mdns_responder(stack: Stack<'static>, seed: u64) -> ! {
     let host = Host {
         hostname: HOSTNAME,
         ipv4: BOARD_IP.into(),
-        ipv6: Ipv6Addr::UNSPECIFIED,
+        // Taken from the stack's own configuration rather than written out
+        // again: advertising an address the board does not answer on is worse
+        // than advertising none, because a client resolves it, tries it, and
+        // waits for the failure.
+        ipv6: BOARD_IPV6.into(),
         ttl: Ttl::from_secs(60),
     };
 
@@ -211,6 +215,18 @@ struct BridgeAnswers<'a> {
     usbserial: ServiceAnswers<'a>,
 }
 
+/// Which record types the board's hostname has, as an NSEC type bitmap.
+///
+/// Wire format is a sequence of windows, each a window number, a length, and
+/// that many bitmap bytes with the most significant bit first. Window 0,
+/// six bytes: bit 1 of the first byte is A, and bit 7 of the sixth is NSEC
+/// itself (type 47), which a responder includes because it is asserting the
+/// record's own existence too.
+///
+/// Deliberately does *not* claim AAAA. That is the entire point: it states,
+/// positively, that this name has no IPv6 address.
+const HOST_TYPES: [u8; 8] = [0x00, 0x06, 0x40, 0x00, 0x00, 0x00, 0x00, 0x01];
+
 impl edge_mdns::HostAnswers for BridgeAnswers<'_> {
     fn visit<F, E>(&self, mut f: F) -> Result<(), E>
     where
@@ -222,6 +238,65 @@ impl edge_mdns::HostAnswers for BridgeAnswers<'_> {
         if crate::usb_host::serial_available() {
             self.usbserial.visit(&mut f)?;
         }
-        Ok(())
+        self.visit_nsec(&mut f)
+    }
+}
+
+impl BridgeAnswers<'_> {
+    /// Answers "this name has an A record and no AAAA".
+    ///
+    /// Owning a name in mDNS means answering for every type of it, including
+    /// the types that do not exist -- RFC 6762 section 6.1. Staying silent on
+    /// AAAA is the one thing a responder must not do, because a querier
+    /// cannot tell "no address" from "no answer yet" and has to wait out its
+    /// own timeout.
+    ///
+    /// **This does not fix the macOS delay, and was added believing it would.**
+    /// Measured there: `curl` by IP 0.03 s, by hostname 5.04 s, three runs
+    /// each to the millisecond -- a timeout, not variance -- and `curl -4`,
+    /// which asks only for A, instant. With this record present, correctly
+    /// formed and carrying the cache-flush bit (verified by parsing the
+    /// response off the wire), the delay is unchanged at 5.01 s, and
+    /// `getaddrinfo` with `AF_INET6` returns a synthesised
+    /// `::ffff:192.168.7.1`. macOS appears to want a positive AAAA and to
+    /// apply a fixed timeout before mapping the IPv4 address, rather than
+    /// accepting a denial.
+    ///
+    /// It is kept because answering for every type of a name you own is what
+    /// the specification requires, and other resolvers may honour it -- not
+    /// because it was observed to help. Removing the delay on macOS probably
+    /// means actually serving IPv6, which is a real feature and not this.
+    fn visit_nsec<F, E>(&self, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(edge_mdns::HostAnswer) -> Result<(), E>,
+        E: From<edge_mdns::MdnsError>,
+    {
+        use edge_mdns::domain::base::{iana::Class, Record, Ttl};
+        use edge_mdns::domain::rdata::dnssec::RtypeBitmap;
+        use edge_mdns::domain::rdata::{AllRecordData, Nsec};
+        use edge_mdns::{NameSlice, RecordDataChain};
+
+        let owner = &[HOSTNAME, "local"];
+        let Ok(types) = RtypeBitmap::from_octets(HOST_TYPES.as_slice()) else {
+            // The bitmap is a constant, so this cannot fail. Skipping the
+            // record costs a slow lookup, not a broken one.
+            return Ok(());
+        };
+
+        // `IN` with the mDNS cache-flush bit set. A responder that is the sole
+        // authority for a name must set it (RFC 6762 section 10.2); without
+        // it the record is "shared", and a resolver keeps waiting in case
+        // another responder has more to say -- which makes this a suggestion
+        // rather than a denial, and leaves the timeout in place.
+        const IN_UNIQUE: u16 = 0x8001;
+
+        f(Record::new(
+            NameSlice::new(owner),
+            Class::from_int(IN_UNIQUE),
+            // The same lifetime as the address it qualifies, so the two never
+            // disagree about whether this name still exists.
+            Ttl::from_secs(60),
+            RecordDataChain::Next(AllRecordData::Nsec(Nsec::new(NameSlice::new(owner), types))),
+        ))
     }
 }

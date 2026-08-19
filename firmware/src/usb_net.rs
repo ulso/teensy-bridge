@@ -22,6 +22,11 @@ pub const MTU: usize = 1514;
 
 /// The board's address on the bridge link.
 pub const BOARD_IP: Ipv4Address = Ipv4Address::new(192, 168, 7, 1);
+
+/// The board's IPv6 link-local address, derived from [`BOARD_MAC`] by the
+/// usual EUI-64 rule. Advertised over mDNS, so the two must agree.
+pub const BOARD_IPV6: embassy_net::Ipv6Address =
+    embassy_net::Ipv6Address::new(0xfe80, 0, 0, 0, 0x8842, 0x76ff, 0xfe01, 0x0001);
 /// The address handed to the attached host by the DHCP server.
 pub const HOST_IP: Ipv4Address = Ipv4Address::new(192, 168, 7, 2);
 pub const PREFIX_LEN: u8 = 24;
@@ -138,8 +143,24 @@ pub fn build(instances: Instances<1>, seed: u64) -> NetParts {
 
     // Static addressing: the board is the gateway-less server side of the
     // link, and hands the host its address over DHCP.
-    let net_config = embassy_net::Config::ipv4_static(embassy_net::StaticConfigV4 {
+    let mut net_config = embassy_net::Config::ipv4_static(embassy_net::StaticConfigV4 {
         address: Ipv4Cidr::new(BOARD_IP, PREFIX_LEN),
+        gateway: None,
+        dns_servers: heapless::Vec::new(),
+    });
+
+    // An IPv6 link-local address as well, and not for its own sake: a host
+    // that asks for AAAA and gets no answer waits out its own timeout before
+    // falling back. Measured on macOS, that timeout is five seconds on every
+    // lookup of the board's name. Answering the question -- rather than
+    // answering it negatively, which was tried and ignored -- takes the same
+    // lookup to 0.01 s.
+    //
+    // The address is the one this MAC autoconfigures to: EUI-64, so the
+    // U/L bit is flipped and ff:fe inserted in the middle. It has to match
+    // what the mDNS responder advertises.
+    net_config.ipv6 = embassy_net::ConfigV6::Static(embassy_net::StaticConfigV6 {
+        address: embassy_net::Ipv6Cidr::new(BOARD_IPV6, 64),
         gateway: None,
         dns_servers: heapless::Vec::new(),
     });

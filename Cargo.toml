@@ -45,6 +45,7 @@ embassy-usb-driver = "0.2.2"
 # auto-icmp-echo-reply: smoltcp does not answer pings unless asked to.
 embassy-net = { version = "0.9", features = [
     "proto-ipv4",
+    "proto-ipv6",
     "medium-ethernet",
     "tcp",
     "udp",

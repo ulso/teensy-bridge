@@ -8,8 +8,8 @@ being open.
 - **embassy-time driver** on GPT2, zero drift measured over minutes.
 - **embassy-usb device driver** for the i.MXRT ChipIdea controller. Enumerates
   at high speed as CDC-NCM.
-- **Networking**: embassy-net at 192.168.7.1, DHCP server, mDNS/DNS-SD as
-  `teensy-bridge.local`.
+- **Networking**: embassy-net at 192.168.7.1 and `fe80::8842:76ff:fe01:1`,
+  DHCP server, mDNS/DNS-SD as `teensy-bridge.local`.
 - **EHCI host driver**: clocks, PHY, VBUS, port reset, hot-plug, control
   transfers, enumeration, configuration parsing, bulk in/out.
 - **CDC-ACM bridge** on TCP 7000. Verified with a BleuIO: 276 bytes of AT
@@ -967,6 +967,54 @@ warnings, no faults, 200 s of unbroken uptime, and ADS-B decoding real traffic
 **A general rule this earned:** in cooperative firmware, a spin on hardware is
 a spin on the whole system. Every one needs a bound, and the bound needs a
 test, because the failure mode is a board that cannot even tell you it died.
+
+## The five-second `.local` lookup (fixed by serving IPv6)
+
+Safari took several seconds to load the spectrum page by hostname on macOS,
+and Chromium did the same on Linux while Firefox did not. Measured:
+
+    curl by IP                    0.03 s
+    curl -4 by name (A only)      0.03 s
+    curl by name (A and AAAA)     5.04 s
+
+Three runs each, identical to the millisecond -- a timeout, not variance. Not
+a browser problem: `curl` behaved the same, so everything using the hostname
+was affected. The Firefox exception is explained, not luck: it resolves
+through nsswitch and `mdns4_minimal`, which only ever asks for A, while
+Chromium uses its own resolver and asks for both.
+
+The board answered A and stayed silent on AAAA, which is the one thing an
+mDNS responder must not do -- a querier cannot tell "no address" from "no
+answer yet".
+
+**The specification's remedy did not work.** RFC 6762 section 6.1 says to
+answer negatively with an NSEC record. That was implemented, and verified on
+the wire by parsing the raw response: correctly formed, `A NSEC` bitmap, and
+carrying the cache-flush bit that marks a record as authoritative
+(section 10.2). The delay was unchanged at 5.01 s, and `getaddrinfo` with
+`AF_INET6` returned a synthesised `::ffff:192.168.7.1`. macOS wants a
+positive AAAA and applies a fixed timeout before mapping the IPv4 address.
+
+So the board now has an IPv6 link-local address and serves it. `proto-ipv6`
+in embassy-net, a static `fe80::` derived from `BOARD_MAC` by the EUI-64 rule,
+and the same constant fed to the mDNS responder so the advertised address
+cannot drift from the configured one.
+
+    resolution        5.02 s  ->  0.01 s
+    curl by name      5.04 s  ->  0.03 s
+
+Identical to connecting by raw IP. `ping6` and HTTP over IPv6 both work, so
+the advertisement is truthful -- which matters: an intermediate experiment
+that advertised the address without serving it also read 0.23 s, because the
+client resolved it, tried it, and failed over. Fast, and a lie.
+
+Costs about 9 KiB of instruction memory. The NSEC record is kept as well: it
+is what the specification requires, and other resolvers may honour it.
+
+The lesson here is the same one this file keeps recording. The mechanism
+diagnosis was right first time and the remedy was wrong twice, and the only
+thing that settled any of it was measuring after each change as well as
+before.
 
 ## FM stereo: the same complicit-test trap, again
 
