@@ -294,7 +294,18 @@ pub async fn run(
                                         } else {
                                             defmt::info!("configuration {=u8} selected", cfg.value);
 
-                                            if crate::rtlsdr::is_rtlsdr(
+                                            if crate::funcube::is_funcube(
+                                                info.vendor_id,
+                                                info.product_id,
+                                            ) {
+                                                // Interface 2 is the HID one,
+                                                // per the descriptors this
+                                                // device reports.
+                                                crate::funcube::query(
+                                                    &mut host, &mut pipe, endpoint, 2,
+                                                )
+                                                .await;
+                                            } else if crate::rtlsdr::is_rtlsdr(
                                                 info.vendor_id,
                                                 info.product_id,
                                             ) {

@@ -637,6 +637,65 @@ impl<const N: u8> HostController<N> {
     /// Sets the line coding on a CDC-ACM device.
     ///
     /// `interface` is the *control* interface number, not the data interface.
+    /// Sends a HID report through endpoint zero.
+    ///
+    /// The HID specification requires every device to accept `SET_REPORT` and
+    /// `GET_REPORT` on the control pipe, not only on its interrupt endpoints.
+    /// That matters here: interrupt transfers live on the periodic schedule,
+    /// which this driver does not implement, so control is the only way to
+    /// talk to a HID device at all -- and for something like a tuner, where
+    /// the reports are commands rather than a stream, it is entirely
+    /// sufficient.
+    pub async fn hid_set_report(
+        &mut self,
+        pipe: &mut ControlPipe<N>,
+        endpoint: Endpoint,
+        interface: u8,
+        report_type: u8,
+        report_id: u8,
+        report: &mut [u8],
+    ) -> Result<(), Error> {
+        pipe.transfer(
+            endpoint,
+            SetupPacket {
+                // Class request, host to device, to an interface.
+                request_type: 0x21,
+                request: 0x09,
+                value: ((report_type as u16) << 8) | report_id as u16,
+                index: interface as u16,
+                length: report.len() as u16,
+            },
+            report,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Reads a HID report through endpoint zero. Returns the byte count.
+    pub async fn hid_get_report(
+        &mut self,
+        pipe: &mut ControlPipe<N>,
+        endpoint: Endpoint,
+        interface: u8,
+        report_type: u8,
+        report_id: u8,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        pipe.transfer(
+            endpoint,
+            SetupPacket {
+                // Class request, device to host, from an interface.
+                request_type: 0xa1,
+                request: 0x01,
+                value: ((report_type as u16) << 8) | report_id as u16,
+                index: interface as u16,
+                length: out.len() as u16,
+            },
+            out,
+        )
+        .await
+    }
+
     pub async fn set_line_coding(
         &mut self,
         pipe: &mut ControlPipe<N>,

@@ -229,6 +229,7 @@ mod ais_rx;
 mod audio;
 mod cycles;
 mod diag;
+mod funcube;
 mod faultlog;
 mod http;
 mod rtl_tcp;

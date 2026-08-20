@@ -1210,6 +1210,52 @@ shared first decimation stage, by 5 to 480 kHz before the per-channel mixing,
 would cut that work fivefold; the filter arithmetic itself is not the
 expensive part. Verified fix, not yet an optimised one.
 
+## FUNcube Dongle Pro+: what it needs, measured
+
+Plugged in, it enumerates cleanly and describes itself:
+
+    vid=0x04d8 pid=0xfb31   full speed (12 Mbit/s)   ep0=8
+
+    iface 0 alt 0  class=0x01/0x01  Audio Control
+    iface 1 alt 0  class=0x01/0x02  Audio Streaming (idle)
+    iface 1 alt 1  class=0x01/0x02  Audio Streaming
+        ep 0x81 IN  isochronous  max_packet=792  interval=1
+    iface 2 alt 0  class=0x03/0x00  HID
+        ep 0x82 IN   interrupt  max_packet=64
+        ep 0x02 OUT  interrupt  max_packet=64
+
+792 bytes per 1 ms frame is 792 kB/s; as 16-bit stereo that is 192 kHz of
+complex bandwidth. A USB Audio Class capture device with the streaming
+endpoint on alternate setting 1, and a separate HID interface for tuning.
+
+**The control-pipe shortcut was tried and does not work.** The HID
+specification requires devices to accept GET_REPORT and SET_REPORT on
+endpoint zero, which this driver could already do, so the tuner looked
+reachable without any new transfer type. Every such request times out --
+both directions, 64 bytes and 8, with the device configured. It is not the
+request shape or the eight-byte endpoint zero: enumeration reads a 132-byte
+configuration descriptor through that same pipe, and the same driver drives
+class requests to an interface on a full-speed CDC-ACM adapter. The dongle
+answers reports only on its interrupt endpoints.
+
+So **both halves need the EHCI periodic schedule**, which this driver does not
+have at all -- `ASYNCLISTADDR` is written, `PERIODICLISTBASE` never is. There
+is no cheap way in.
+
+Interrupt is the smaller half and would make the tuner work: it reuses queue
+heads and qTDs linked into a frame list. Isochronous needs a different
+descriptor form and bandwidth reservation. One genuine unknown: for a
+full-speed device attached directly rather than behind a hub, the reference
+manual has to say which descriptor form the periodic schedule uses.
+
+Worth it for what it unlocks -- 150 kHz to 240 MHz means HF without an
+upconverter, and far better dynamic range than the RTL-SDR -- but it is a
+project on the scale of the streaming ring, not an afternoon.
+
+`pico-io-bridge` has both pieces working on RP2040 and is the reference:
+`embassy-rp-pio-usb-host/src/hid.rs` and `.../audio.rs` (USB Audio Class 1.0
+capture, full-speed, one isochronous IN packet per frame).
+
 ## AIS: the receiver works, the band is empty
 
 Two channels at 161.975 and 162.025 MHz, tuned between them so one pass
