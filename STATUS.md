@@ -434,12 +434,40 @@ window, so a stall reads as zero.
   and timing, in both directions. That closes off the whole "we answered too
   slowly" family, which had by then absorbed three separate attempts.
 
-  **Next lead:** whatever the host objects to happens *before* it selects the
-  alternate setting. Decode every control transfer from RESET through
-  SET_INTERFACE across a batch of attaches -- `tools/capture_enum.py` already
-  does that decode -- and diff a failing attach against a successful one from
-  the same session. The descriptors are static, so the difference has to be
-  in timing, in ordering, or in how some request is answered under load.
+  **The control plane is identical.** 78 attaches captured with every control
+  transfer decoded, then diffed by `tools/diff_attaches.py`: successes and
+  failures make exactly the same requests, in the same order, with the same
+  lengths, every one ACKed. The only difference in a failing attach is the
+  extra `SET_INTERFACE alt=0` at the end.
+
+  **The control payloads are identical too.** `tools/capture_payloads.py`
+  records the bytes returned by each control IN transfer and groups them by
+  attach. Across 23 attaches -- 16 good, 7 reverted -- every response was
+  byte-for-byte the same, including the full 94-byte configuration descriptor
+  and the 28-byte GET_NTB_PARAMETERS. So it is not stale buffers, not a
+  truncated descriptor, not wrong NTB limits. (The first version of that tool
+  keyed on the request alone and so compared only the 9-byte configuration
+  descriptor read, silently excluding the 94-byte one. The key now includes
+  the requested length.)
+
+  **What does differ is the host's own timing.** Between SET_CONFIGURATION and
+  SET_INTERFACE alt=1:
+
+      success: 241 243 246 247 248 249 250 253 254 254 254 255 256 261 261
+               262 263 263 264 269 270 270 271 279 293 301 315 322 323
+      failure: 254 275 278 281 283 293 298 304 309 312 314 315 316 323 323
+               325 328 328 328 331 345 362 437
+
+  A line at about 272 ms puts 23 of 29 successes below it and 1 of 23 failures.
+  Enumeration up to SET_CONFIGURATION takes the same 75 ms either way, so the
+  divergence is entirely in the window after it -- a window in which every one
+  of our answers was identical and immediate.
+
+  That points at the host: the same stimulus produces two different outcomes,
+  and the predictor is how long macOS itself takes to get around to activating
+  the interface. **Next lead is macOS-side visibility** rather than the wire --
+  `log stream` on the USB and networking subsystems while cycling, to see what
+  its NCM driver is doing during those extra 50 ms.
 
   **Everything measured so far**, first-attempt success over forced
   re-enumerations:
