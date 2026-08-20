@@ -10,6 +10,7 @@ members = [
     "crates/spectrum",
     "crates/demod",
     "crates/adsb",
+    "crates/ais",
 ]
 
 [workspace.package]
