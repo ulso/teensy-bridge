@@ -393,8 +393,10 @@ window, so a stall reads as zero.
 
       4971.714  SET_INTERFACE iface=1 alt=1
       4986.578  SET_INTERFACE iface=1 alt=0     <- host reverts, 15 ms later
-      5059.217  NOTIFY NETWORK_CONNECTION
+      5059.217  NOTIFY NETWORK_CONNECTION       <- too late to matter
       16472.587 RESET                           <- 11.9 s later, our deadline
+
+  Reverts have been measured as fast as 6 ms after the activation.
 
   The host activates the data interface, deactivates it 15 to 35 ms later, and
   never comes back.
@@ -411,11 +413,45 @@ window, so a stall reads as zero.
   It did make failures *permanent* rather than self-healing, which is how the
   gap below was found.
 
-  **Next lead:** the device never sends CONNECTION_SPEED_CHANGE (notification
-  0x2A), which CDC-NCM has the device send *before* NETWORK_CONNECTION;
-  `embassy-usb` sends only the latter. Unlike the timing theory this is a
-  specification deviation rather than a guess, but testing it needs the comm
-  endpoint the class owns, so probably a patched `embassy-usb`.
+  **Refuted: that the missing CONNECTION_SPEED_CHANGE is the cause.**
+  `embassy-usb` sends only NETWORK_CONNECTION, where CDC-NCM 1.0 section 7.1
+  has the device send the connection speed first. That is a real
+  specification deviation and worth reporting upstream, but it is not this
+  bug. Tested by vendoring the crate and patching `wait_connection`, verified
+  on the wire -- notification 0x2A carrying 480 Mbit/s in each direction, as
+  two packets because the endpoint's max packet size is 8. First-attempt
+  success was 11/20, indistinguishable from every other configuration. The
+  fork was reverted: a silent fork of a core dependency is not worth carrying
+  for a change that fixes nothing.
+
+  **What that run did establish, which is worth more than its hypothesis.**
+  The extra notification spans three poll periods, so NETWORK_CONNECTION
+  arrived 349 ms and 384 ms after the interface was activated -- and those
+  attaches *succeeded*. The failures reverted after 72, 17, 10, 7 and **6 ms**.
+
+  Nothing the device sends can arrive in 6 ms. The host's decision is made
+  early and is independent of the notification endpoint entirely -- content
+  and timing, in both directions. That closes off the whole "we answered too
+  slowly" family, which had by then absorbed three separate attempts.
+
+  **Next lead:** whatever the host objects to happens *before* it selects the
+  alternate setting. Decode every control transfer from RESET through
+  SET_INTERFACE across a batch of attaches -- `tools/capture_enum.py` already
+  does that decode -- and diff a failing attach against a successful one from
+  the same session. The descriptors are static, so the difference has to be
+  in timing, in ordering, or in how some request is answered under load.
+
+  **Everything measured so far**, first-attempt success over forced
+  re-enumerations:
+
+      128 ms notify                 21/30 (70%)    2 never returned
+      128 ms + detach on reset      17/30 (56%)    3 never
+      1 ms notify                   17/30 (56%)   13 never
+      + link-down recovery           9/20 (45%)    0 never
+      + CONNECTION_SPEED_CHANGE     11/20 (55%)    0 never
+
+  The first-attempt rate has never left 45-70% under any change. The only
+  thing that has ever improved is recovery, never prevention.
 
   Reproduce with `tools/link_cycle_test.py`.
 

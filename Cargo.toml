@@ -89,3 +89,4 @@ lto = "fat"
 codegen-units = 1
 # Keep overflow checks on: this firmware does a lot of index math over DMA rings.
 overflow-checks = true
+
