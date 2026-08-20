@@ -4,7 +4,7 @@
 //! `teensy-bridge.local` with its services discoverable, without configuring
 //! anything on the host.
 
-use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use edge_mdns::buf::VecBufAccess;
 use edge_mdns::domain::base::Ttl;

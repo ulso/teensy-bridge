@@ -50,9 +50,7 @@ pub async fn run() -> ! {
             match byte {
                 b'r' | b'R' => {
                     defmt::warn!("reboot requested over serial");
-                    // Let the message reach the wire before the core resets.
-                    Timer::after(Duration::from_millis(50)).await;
-                    cortex_m::peripheral::SCB::sys_reset();
+                    crate::reboot().await;
                 }
                 b'b' | b'B' => {
                     defmt::warn!("bootloader requested over serial");

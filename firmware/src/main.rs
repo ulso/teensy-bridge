@@ -31,6 +31,26 @@ defmt::timestamp!("{=u32:07}ms", {
     }
 });
 
+/// Reboots, giving the host time to see the device go away first.
+///
+/// A bare `sys_reset` is back and re-attached within a few tens of
+/// milliseconds, which is inside the window a host debounces disconnects
+/// over: it can keep the stale device state and never re-enumerate. Dropping
+/// the D+ pull-up first, and staying detached long enough to be noticed,
+/// turns the reset into something the host will act on.
+///
+/// Everything that reboots goes through here. The serial `r` command used to
+/// call `sys_reset` directly, and a test that cycled the board through it
+/// measured a third of re-enumerations failing to link on the first attempt.
+///
+/// The delay also lets the UART drain, or the message explaining the reboot
+/// is lost with it.
+pub async fn reboot() -> ! {
+    embassy_usb_imxrt::detach::<1>();
+    Timer::after(Duration::from_millis(400)).await;
+    cortex_m::peripheral::SCB::sys_reset()
+}
+
 /// Reports what reset the chip, and clears it for next time.
 ///
 /// A silent restart is otherwise indistinguishable from a hang or a fault that
@@ -383,16 +403,7 @@ async fn link_watch(stack: embassy_net::Stack<'static>) {
                     "LINK FAILED to come up in {=u64}s -- rebooting to retry",
                     LINK_DEADLINE.as_secs()
                 );
-                // Detach first and stay detached. A bare `sys_reset` is back
-                // and re-attached too quickly for the host to register a
-                // disconnect at all, so it keeps the stale device state and
-                // the reboot changes nothing -- which is how a one-off link
-                // failure becomes a loop the board cannot get out of.
-                embassy_usb_imxrt::detach::<1>();
-                // Also lets the UART drain, or the message that explains the
-                // reboot is lost with it.
-                Timer::after(Duration::from_millis(400)).await;
-                cortex_m::peripheral::SCB::sys_reset();
+                reboot().await;
             }
         }
     }

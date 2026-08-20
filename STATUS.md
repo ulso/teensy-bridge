@@ -78,10 +78,12 @@ knowing when reading a capture:
    be running when the buffered write drains, and that interrupt fires
    constantly during streaming -- so it may only be the likeliest bystander.
 
-3. **`AUTO_RESET_ON_LINK_FAILURE` in `main.rs` is a debugging harness**, not a
-   feature. It reboots if the link does not come up within 12s. With both link
-   faults above fixed it should now be redundant; it is kept for the moment on
-   the owner's call, as insurance while the fixes get airtime.
+3. **`AUTO_RESET_ON_LINK_FAILURE` in `main.rs` is load-bearing.** It reboots
+   if the link does not come up within 12s. It began as a debugging harness
+   and this file previously called it redundant; measurement says otherwise.
+   About a third of re-enumerations still fail to link, and this is what
+   turns each one into a 12-second retry instead of a dead link. Do not remove
+   it until the failure below is actually understood.
 
 4. **Bulk transfers are polled with a single 512-byte bounce buffer.** Fine
    for a serial console, nowhere near enough for the SDR. See below.
@@ -355,8 +357,36 @@ resets the FIFO before every capture and now so does this.
 read 2551 then 1275 then 850 kB/s while the byte count sat frozen: a dead
 stream presented as a gently declining rate. It now measures over the reporting
 window, so a stall reads as zero.
-- ~~The intermittent CDC-NCM link failure at boot.~~ **Solved.** It was two
-  separate faults, both on our side, both found with a Beagle 480 capture.
+- **The intermittent CDC-NCM link failure at boot. Partly explained, NOT
+  fixed.** An earlier version of this section said "Solved". That was wrong,
+  and measuring it is what showed so.
+
+  `tools/link_cycle_test.py` reboots the board repeatedly and times how long
+  the host takes to get a working address. Over 60 cycles: **38 linked on the
+  first attempt, 22 did not** -- roughly a one-in-three failure rate, which is
+  about where this started. Failures are quantised at ~12.5 s intervals,
+  one `LINK_DEADLINE` apart, because the board reboots and retries; five
+  cycles needed two or more retries and five never came back within 60 s.
+  Routing the reset through the USB detach made no significant difference
+  (21/30 vs 17/30, about one standard error apart at n=30).
+
+  So `AUTO_RESET_ON_LINK_FAILURE` is **not** redundant, contrary to what this
+  file said after the bInterval fix. It is load-bearing: it is why a failure
+  shows up as plugging in taking 16 seconds instead of 4, rather than as a
+  dead board, and it is why this looked fixed in ordinary use.
+
+  What the bInterval fix did achieve is real and separate: it removed a
+  *deterministic* four-second delay from every successful link-up, taking it
+  to 7 ms. It was a genuine protocol bug. It simply was not the only one, and
+  fixing it uncovered rather than resolved this.
+
+  **The useful change is that this is now reproducible on demand** -- ten
+  failures in thirty runs, in ten minutes, with the analyser attached. That is
+  what made the bInterval bug fall, and it is the obvious next move: capture
+  the failing enumeration specifically and compare it against a successful one
+  from the same session.
+
+  Below is what *was* found and fixed, which stands on its own.
 
   The guess recorded here previously -- that the NETWORK_CONNECTION
   notification was involved -- was the right neighbourhood and the wrong
