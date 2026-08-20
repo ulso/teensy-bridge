@@ -413,17 +413,48 @@ async fn link_watch(stack: embassy_net::Stack<'static>) {
     stack.wait_config_up().await;
     defmt::info!("bridge network configured");
 
+    // The deadline above only guards the *first* link-up, which turned out to
+    // be a real gap rather than a tidy simplification. The host can activate
+    // the data interface and drop it again moments later, and once
+    // `wait_link_up` has returned the harness is disarmed -- the board then
+    // sits with the link down indefinitely, alive and streaming and
+    // unreachable. Observed directly: 100 s of uptime at `link sample DOWN`
+    // with nothing left to recover it.
+    //
+    // Watching for the link going down and staying down covers that. It is
+    // still a harness and not an explanation -- see the known issue -- but it
+    // is the same harness, applied to the whole life of the link rather than
+    // only its beginning.
+
+
     // Report continuously, not only on transitions: the interesting window is
     // around host enumeration, and a transition-only log tells us nothing if
     // the capture starts afterwards.
     let mut was_up = true;
     let mut tick = 0u32;
+    let mut down_since: Option<Instant> = None;
     loop {
         Timer::after(Duration::from_millis(500)).await;
         tick += 1;
 
         let up = stack.is_link_up();
         let changed = up != was_up;
+
+        // A link that comes up and drops again needs the same treatment as one
+        // that never came up. The grace period is the same, so a brief
+        // renegotiation is not mistaken for a lost link.
+        if up {
+            down_since = None;
+        } else if AUTO_RESET_ON_LINK_FAILURE {
+            let since = *down_since.get_or_insert_with(Instant::now);
+            if Instant::now() - since > LINK_DEADLINE {
+                defmt::error!(
+                    "LINK DOWN for {=u64}s after being up -- rebooting to retry",
+                    LINK_DEADLINE.as_secs()
+                );
+                reboot().await;
+            }
+        }
 
         // Every transition, plus a periodic sample every 5 s.
         if changed || tick % 10 == 0 {

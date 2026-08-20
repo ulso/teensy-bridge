@@ -31,6 +31,7 @@ def main():
     bg_enable(bg, BG_PROTOCOL_USB)
 
     t0 = None
+    last_reset = [-1e9]
     pending_ep = None       # endpoint addressed by the IN token just seen
     pending_setup = None
     data = array_u08(1024)
@@ -50,6 +51,13 @@ def main():
 
             if events & BG_EVENT_USB_TARGET_DISCONNECT:
                 print("%10.3f  [TARGET_DISCONNECT]" % ms, file=out)
+            # Resets delimit one attach from the next, but a single reset is
+            # reported many times over as SE0 is held, so only the first of a
+            # burst is printed.
+            if events & BG_EVENT_USB_RESET:
+                if ms - last_reset[0] > 200.0:
+                    print("%10.3f  ===== RESET (new attach) =====" % ms, file=out)
+                last_reset[0] = ms
 
             if length == 0:
                 continue

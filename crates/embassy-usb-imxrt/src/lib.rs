@@ -354,16 +354,22 @@ fn polling_interval(speed: Speed, ep_type: EndpointType, interval_ms: u8) -> u8 
         return interval_ms;
     }
     match ep_type {
-            EndpointType::Interrupt | EndpointType::Isochronous => {
-                // Microframes in the requested period, at 8 per millisecond.
-                let microframes = (interval_ms as u32).max(1) * 8;
-                // Largest exponent whose period still fits: bInterval is that
-                // exponent plus one, capped at the legal maximum.
-                let exponent = 31 - microframes.leading_zeros();
-                (exponent + 1).clamp(1, 16) as u8
-            }
-        // Ignored for control, and a NAK rate rather than a period for
-        // bulk, where zero means "no limit".
+        EndpointType::Interrupt | EndpointType::Isochronous => {
+            // Microframes in the requested period, at 8 per millisecond.
+            //
+            // Capping this at 1 ms was tried, on the theory that the link
+            // failure was the notification missing the host's window. It was
+            // measured over 30 reboots and made no difference to the
+            // first-attempt success rate -- 17/30 either way -- so the
+            // failure is not a race against this cadence.
+            let microframes = (interval_ms as u32).max(1) * 8;
+            // Largest exponent whose period still fits: bInterval is that
+            // exponent plus one, held to the legal range.
+            let exponent = 31 - microframes.leading_zeros();
+            (exponent + 1).clamp(1, 16) as u8
+        }
+        // Ignored for control, and a NAK rate rather than a period for bulk,
+        // where zero means "no limit".
         _ => interval_ms,
     }
 }

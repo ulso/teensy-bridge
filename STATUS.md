@@ -78,7 +78,14 @@ knowing when reading a capture:
    be running when the buffered write drains, and that interrupt fires
    constantly during streaming -- so it may only be the likeliest bystander.
 
-3. **`AUTO_RESET_ON_LINK_FAILURE` in `main.rs` is load-bearing.** It reboots
+3. **`AUTO_RESET_ON_LINK_FAILURE` in `main.rs` is load-bearing.** It now
+   covers the whole life of the link, not just the first bring-up. That gap
+   was real: the host can drop the interface after it has come up, and once
+   `wait_link_up` had returned there was nothing left to recover it -- the
+   board sat alive, streaming and unreachable, observed at 100 s of uptime
+   reading `link sample DOWN`. With the down-watch, 20 of 20 forced
+   re-enumerations recovered, against 2, 3 and 13 permanent failures in the
+   runs before it. It reboots
    if the link does not come up within 12s. It began as a debugging harness
    and this file previously called it redundant; measurement says otherwise.
    About a third of re-enumerations still fail to link, and this is what
@@ -380,11 +387,37 @@ window, so a stall reads as zero.
   to 7 ms. It was a genuine protocol bug. It simply was not the only one, and
   fixing it uncovered rather than resolved this.
 
-  **The useful change is that this is now reproducible on demand** -- ten
-  failures in thirty runs, in ten minutes, with the analyser attached. That is
-  what made the bInterval bug fall, and it is the obvious next move: capture
-  the failing enumeration specifically and compare it against a successful one
-  from the same session.
+  **The failure on the wire.** Captured with the Beagle while cycling the
+  link. Every failing attach has the same shape, and successes simply lack the
+  middle line:
+
+      4971.714  SET_INTERFACE iface=1 alt=1
+      4986.578  SET_INTERFACE iface=1 alt=0     <- host reverts, 15 ms later
+      5059.217  NOTIFY NETWORK_CONNECTION
+      16472.587 RESET                           <- 11.9 s later, our deadline
+
+  The host activates the data interface, deactivates it 15 to 35 ms later, and
+  never comes back.
+
+  **Refuted: that we lose a race against the notification.** The notification
+  can only leave at an interrupt-poll boundary, and `bInterval` had it at
+  128 ms, so the obvious reading was that it arrives after the host has given
+  up. Capping the poll at 1 ms -- 128 times faster -- was measured over 30
+  reboots and changed the first-attempt rate not at all: 17/30, against 17/30
+  and 21/30 at the slow setting. The cap is reverted, with the measurement in
+  the code so it is not tried again. Whatever makes the host deactivate, it is
+  not our timing.
+
+  It did make failures *permanent* rather than self-healing, which is how the
+  gap below was found.
+
+  **Next lead:** the device never sends CONNECTION_SPEED_CHANGE (notification
+  0x2A), which CDC-NCM has the device send *before* NETWORK_CONNECTION;
+  `embassy-usb` sends only the latter. Unlike the timing theory this is a
+  specification deviation rather than a guess, but testing it needs the comm
+  endpoint the class owns, so probably a patched `embassy-usb`.
+
+  Reproduce with `tools/link_cycle_test.py`.
 
   Below is what *was* found and fixed, which stands on its own.
 
