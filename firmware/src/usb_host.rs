@@ -284,6 +284,7 @@ pub async fn run(
 
                                 match parsed {
                                     Some(cfg) => {
+                                        describe_descriptors(raw);
                                         report_configuration(&cfg);
                                         if let Err(e) = host
                                             .set_configuration(&mut pipe, endpoint, cfg.value)
@@ -538,6 +539,57 @@ async fn probe_bulk(bulk: &mut BulkPipe<2>, stream: &mut imxrt_usbh::StreamPipe<
     }
 }
 
+/// Logs every interface and endpoint in the configuration descriptor.
+///
+/// The parser keeps only what the bridge can currently drive -- bulk, and
+/// interrupt IN -- and silently drops the rest, so a device built on anything
+/// else enumerates and then reports "no interface with bulk endpoints found",
+/// which says nothing about what it actually is. Walking the raw bytes here
+/// costs a few lines and makes an unsupported device describe itself, which
+/// is the difference between "this does not work" and knowing why.
+fn describe_descriptors(raw: &[u8]) {
+    const INTERFACE: u8 = 4;
+    const ENDPOINT: u8 = 5;
+
+    let mut i = 0;
+    while i + 2 <= raw.len() {
+        let len = raw[i] as usize;
+        if len < 2 || i + len > raw.len() {
+            break;
+        }
+        let body = &raw[i..i + len];
+        match body[1] {
+            INTERFACE if len >= 9 => defmt::info!(
+                "  iface {=u8} alt {=u8}: class={=u8:#04x}/{=u8:#04x}/{=u8:#04x}, {=u8} endpoints",
+                body[2],
+                body[3],
+                body[5],
+                body[6],
+                body[7],
+                body[4],
+            ),
+            ENDPOINT if len >= 7 => {
+                let kind = match body[3] & 0x03 {
+                    0 => "control",
+                    1 => "isochronous",
+                    2 => "bulk",
+                    _ => "interrupt",
+                };
+                defmt::info!(
+                    "    ep {=u8:#04x} {=str} {=str} max_packet={=u16} interval={=u8}",
+                    body[2],
+                    if body[2] & 0x80 != 0 { "IN " } else { "OUT" },
+                    kind,
+                    u16::from_le_bytes([body[4], body[5]]),
+                    body[6],
+                );
+            }
+            _ => {}
+        }
+        i += len;
+    }
+}
+
 fn report_configuration(cfg: &imxrt_usbh::ConfigurationInfo) {
     defmt::info!(
         "config value={=u8} interfaces={=u8} total_len={=u16}",
@@ -561,7 +613,10 @@ fn report_configuration(cfg: &imxrt_usbh::ConfigurationInfo) {
                 defmt::info!("  bulk OUT ep={=u8:#04x} max_packet={=u16}", ep.address, ep.max_packet_size);
             }
         }
-        None => defmt::warn!("  no interface with bulk endpoints found"),
+        None => defmt::warn!(
+            "  nothing this bridge can drive: it handles bulk and interrupt IN, \
+             and the endpoints above say what this device wants instead"
+        ),
     }
 }
 
