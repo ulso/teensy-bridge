@@ -47,6 +47,9 @@
   #hint { color:#6e7681; }
   #adsb { display:none; padding:.6rem .9rem; }
   #adsb.on { display:block; }
+  #ais { display:none; padding:.6rem .9rem; }
+  #ais.on { display:block; }
+  #aishead { display:flex; align-items:baseline; gap:1rem; flex-wrap:wrap; margin-bottom:.5rem; }
   #adsbhead { display:flex; align-items:baseline; gap:1rem; flex-wrap:wrap; margin-bottom:.5rem; }
   table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; font-size:13px; }
   th, td { text-align:right; padding:.25rem .5rem; border-bottom:1px solid #21262d; white-space:nowrap; }
@@ -78,6 +81,7 @@
     <button data-f="103.3">103.3</button>
     <button data-f="99.3">99.3</button>
     <button id="adsbtoggle">ADS-B</button>
+    <button id="aistoggle">AIS</button>
     <button data-f="433.92">433.92</button>
   </span>
   <span id="hint">click to tune · drag or two-finger swipe to pan</span>
@@ -123,6 +127,24 @@
     <thead><tr>
       <th>ICAO</th><th>Callsign</th><th>Alt ft</th><th>Speed kt</th>
       <th>Hdg</th><th>V/S</th><th>Lat</th><th>Lon</th><th>Msgs</th>
+    </tr></thead>
+    <tbody></tbody>
+  </table>
+</section>
+
+<section id="ais">
+  <div id="aishead">
+    <strong>Vessels</strong>
+    <span class="tag"><b id="scount">0</b> tracked</span>
+    <span class="tag"><b id="sframes">0</b> frames</span>
+    <span class="tag"><b id="speak">0</b> peak</span>
+    <span class="tag"><b id="sflags">0</b> flags/s</span>
+  </div>
+  <div id="snone">listening… ships appear as messages are decoded</div>
+  <table id="stable" hidden>
+    <thead><tr>
+      <th>MMSI</th><th>Name</th><th>Speed kt</th><th>Course</th>
+      <th>Hdg</th><th>Lat</th><th>Lon</th><th>Msgs</th>
     </tr></thead>
     <tbody></tbody>
   </table>
@@ -308,6 +330,7 @@ function tune(target) {
   socket.send('f' + value);
   el('freq').value = (value / 1e6).toFixed(3).replace(/0+$/,'').replace(/\.$/,'');
   adsbCheck(value);
+  aisCheck(value);
 
   // Suggest the mode this band normally uses. Wrong mode is the easiest
   // mistake to make here and the hardest to diagnose by ear.
@@ -410,6 +433,7 @@ let didDrag = false;
       if (panPending !== null && socket && socket.readyState === 1) {
         socket.send('f' + Math.round(panPending));
         adsbCheck(panPending);
+        aisCheck(panPending);
       }
     }
   });
@@ -441,6 +465,7 @@ let didDrag = false;
       if (panPending !== null && socket && socket.readyState === 1) {
         socket.send('f' + Math.round(panPending));
         adsbCheck(panPending);
+        aisCheck(panPending);
       }
     }
   });
@@ -671,6 +696,78 @@ async function poll() {
     <td>${a.messages}</td></tr>`).join('');
 
   drawPlan(list.filter(a => a.lat !== undefined));
+}
+
+// ── AIS ────────────────────────────────────────────────────────────────────
+
+let aisOn = false, aisTimer = null, lastFlags = null;
+
+// Both AIS channels sit either side of 162.0 MHz, so the receiver tunes
+// between them. Same reasoning as ADS-B: tuning away switches decoding off
+// rather than leaving a stale list and the work still running.
+const AIS_HZ = 162e6, AIS_TOLERANCE = 1.5e6;
+
+function aisStillRelevant(hz) {
+  return Math.abs(hz - AIS_HZ) <= AIS_TOLERANCE;
+}
+
+function aisCheck(hz) {
+  if (aisOn && !aisStillRelevant(hz)) setAis(false);
+}
+
+function setAis(on) {
+  aisOn = on;
+  el('aistoggle').classList.toggle('active', on);
+  el('ais').classList.toggle('on', on);
+  if (socket && socket.readyState === 1) socket.send(on ? 'v1' : 'v0');
+  if (on) {
+    tune(AIS_HZ);
+    lastFlags = null;
+    pollShips();
+    aisTimer = setInterval(pollShips, 2000);
+  } else {
+    if (aisTimer) { clearInterval(aisTimer); aisTimer = null; }
+    el('stable').querySelector('tbody').innerHTML = '';
+    el('stable').hidden = true;
+    el('snone').hidden = false;
+  }
+}
+el('aistoggle').onclick = () => setAis(!aisOn);
+
+async function pollShips() {
+  let d;
+  try { d = await (await fetch('/api/ships')).json(); } catch { return; }
+  el('scount').textContent = d.count;
+  el('sframes').textContent = d.frames;
+  el('speak').textContent = d.peak;
+
+  // Flags per second is the number that says whether anything is being heard.
+  // Noise alone gives about 75: two channels at 9600 baud is 19200 bits/s and
+  // 0x7E falls at one bit position in 256. Well above that means real
+  // structure is being locked onto; at or below it, the band is empty.
+  if (lastFlags !== null) {
+    const rate = Math.round((d.flags - lastFlags) / 2);
+    el('sflags').textContent = rate;
+    el('sflags').style.color = rate > 120 ? '#7fd67f' : '';
+  }
+  lastFlags = d.flags;
+
+  const list = d.ships || [];
+  el('snone').hidden = list.length > 0;
+  el('stable').hidden = list.length === 0;
+  if (!list.length) return;
+
+  // Most messages first, as with aircraft: best heard is most worth reading.
+  list.sort((a, b) => b.messages - a.messages);
+  el('stable').querySelector('tbody').innerHTML = list.map(v => `<tr>
+    <td class="icao">${v.mmsi}</td>
+    <td>${v.name || ''}${v.classB ? ' <span class="tag">B</span>' : ''}</td>
+    <td>${v.speed ?? ''}</td>
+    <td>${v.course ?? ''}</td>
+    <td>${v.heading ?? ''}</td>
+    <td>${v.lat !== undefined ? v.lat.toFixed(4) : ''}</td>
+    <td>${v.lon !== undefined ? v.lon.toFixed(4) : ''}</td>
+    <td>${v.messages}</td></tr>`).join('');
 }
 
 // A plan view of whatever has a position, scaled to fit. No map tiles: this
