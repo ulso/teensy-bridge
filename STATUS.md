@@ -465,9 +465,44 @@ window, so a stall reads as zero.
 
   That points at the host: the same stimulus produces two different outcomes,
   and the predictor is how long macOS itself takes to get around to activating
-  the interface. **Next lead is macOS-side visibility** rather than the wire --
-  `log stream` on the USB and networking subsystems while cycling, to see what
-  its NCM driver is doing during those extra 50 ms.
+  the interface.
+
+  **macOS logs its own NCM driver, and it is withdrawing the link itself.**
+  `log show --predicate 'process == "kernel"'` carries `AppleUSBNCM`
+  messages. A healthy attach reads:
+
+      AppleUSBNCMControl::allocateResources: returning 1, INT EP 0x81
+      AppleUSBNCMData::start: result 1
+      AppleUSBNCMData::setupDataTransfers: result: 1, IN EP 0x82, OUT EP 0x1
+      AppleUSBNCMData::updateLinkStatus: linkStatus 1
+
+  A failing one is identical -- every step succeeds, `result 1` throughout,
+  `linkStatus 1` reached -- and is then followed by `linkStatus 0` between 4
+  and 43 ms later. Nothing reports an error. Over 24 attaches, 5 were
+  withdrawn this way; the held-up times are cleanly bimodal, milliseconds
+  against the several seconds of a healthy one.
+
+  So the driver accepts the device, sets up both endpoints, declares the link
+  up, and then takes it down again, with no error logged and no stimulus from
+  the device -- our control transfers are byte-identical either way.
+
+  **A false positive worth recording, because it was convincing.** Two early
+  failures coincided with another application probing the device
+  (`AppleUSBHostUserClient::openGated: failed to open ... already opened for
+  exclusive access`), giving a perfect 2/2 against 0/9 split. It did not
+  survive a controlled test: with that application quit there were zero probes
+  and still 5 withdrawals in 24 attaches, and the first-attempt rate was
+  unchanged at 50%. The correlation was found and tested on the same eleven
+  samples, which is worth about one chance in fifty even before the
+  post-hoc search is accounted for. A fresh sample was needed before acting,
+  and was not taken.
+
+  **Where this leaves it.** The failure is inside macOS's NCM driver: same
+  input, two outcomes, no error, no external actor. Nothing measured on the
+  device side predicts it, and nothing changed on the device side has moved
+  the rate out of 45-70% -- five configurations tried. It may not be fixable
+  from here. The recovery harness is what makes it a non-issue in use, and
+  that is now solid: 20 of 20 forced re-enumerations recovered.
 
   **Everything measured so far**, first-attempt success over forced
   re-enumerations:
