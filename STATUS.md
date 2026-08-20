@@ -1178,6 +1178,38 @@ diagnosis was right first time and the remedy was wrong twice, and the only
 thing that settled any of it was measuring after each change as well as
 before.
 
+## Switching ADS-B to AIS hung the board (fixed)
+
+Not the bounded-spin bug returning: nothing was stuck. Both decoders were
+running at once and the board simply could not keep up, so the sample loop
+never finished a buffer before the next arrived and the USB device task
+stopped being serviced. No timeout rescues that, because everything is merely
+too slow.
+
+Measured, which is what settled it:
+
+    adsb cpu: 679/1000
+    ais  cpu: 680/1000   (580 us per buffer)
+
+Two thirds of a core each. Together 136%, plus 22% for the spectrum.
+
+**They are now mutually exclusive in the firmware.** Enabling either switches
+the other off and logs that it did. The page already switched ADS-B off when
+tuning away, but it sent the enable *before* the retune, so both ran for a
+window -- and more to the point, an invariant that keeps the board alive does
+not belong in a browser, where two tabs disagreeing could break it.
+
+AIS had also shipped without a CPU measurement at all, while ADS-B has had one
+since it was written. That gap is why this took a hang to discover rather than
+a log line.
+
+**Worth doing when AIS matters more:** 68% is higher than it needs to be. The
+cost is per-sample work -- oscillator, complex multiply, filter push -- run at
+2.4 Msps for each of two channels, about 85 cycles per channel-sample. A
+shared first decimation stage, by 5 to 480 kHz before the per-channel mixing,
+would cut that work fivefold; the filter arithmetic itself is not the
+expensive part. Verified fix, not yet an optimised one.
+
 ## AIS: the receiver works, the band is empty
 
 Two channels at 161.975 and 162.025 MHz, tuned between them so one pass

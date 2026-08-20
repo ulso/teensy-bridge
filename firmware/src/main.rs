@@ -550,6 +550,29 @@ async fn clock_check(_spawner: Spawner) {
             );
         }
 
+        let (ais_cycles, ais_calls) = cycles::AIS.take();
+        if ais_calls > 0 {
+            let (frames, rejected) = ais_rx::counters();
+            let (flags, candidates, peak) = ais_rx::diagnostics();
+            defmt::info!(
+                "ais cpu: {=u64}/1000 ({=u32} buffers, {=u64}us each) | {=u32} frames, {=u32} rejected",
+                cycles::permille(ais_cycles, window_ms),
+                ais_calls,
+                cycles::micros(ais_cycles / ais_calls as u64),
+                frames,
+                rejected,
+            );
+            // Flags at roughly 75 a second is what noise gives: two channels
+            // at 9600 baud is 19200 bits/s and 0x7E falls at one bit position
+            // in 256. Well above that means real structure is being found.
+            defmt::info!(
+                "ais signal: {=u32} flags, {=u32} candidates, peak level {=u32}",
+                flags,
+                candidates,
+                peak,
+            );
+        }
+
         let (audio_cycles, audio_calls) = cycles::AUDIO.take();
         if audio_calls > 0 {
             defmt::info!(

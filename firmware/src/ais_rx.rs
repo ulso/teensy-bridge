@@ -63,6 +63,22 @@ static PEAK_LEVEL: AtomicU32 = AtomicU32::new(0);
 static REJECTED: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_enabled(on: bool) {
+    if on {
+        // ADS-B costs about two thirds of a core on its own and this costs a
+        // large fraction of the rest, so the two together do not fit. Running
+        // both starves the executor: the sample loop never finishes a buffer
+        // before the next arrives, the USB device task stops being serviced,
+        // and the board goes silent -- which is not a hang that any timeout
+        // rescues, because nothing is stuck, everything is merely too slow.
+        //
+        // Enforced here rather than in the page. A browser that sends the
+        // wrong pair, or two browsers disagreeing, must not be able to wedge
+        // the board.
+        if crate::adsb_rx::is_enabled() {
+            defmt::info!("ais: switching ADS-B off, they do not fit together");
+            crate::adsb_rx::set_enabled(false);
+        }
+    }
     ENABLED.store(on, Ordering::Release);
 }
 

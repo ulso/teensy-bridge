@@ -44,6 +44,12 @@ static PEAK_POWER: AtomicU32 = AtomicU32::new(0);
 static MEAN_POWER: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_enabled(on: bool) {
+    if on && crate::ais_rx::is_enabled() {
+        // See the note in `ais_rx::set_enabled`: the two decoders together
+        // exceed the processor and starve the executor.
+        defmt::info!("adsb: switching AIS off, they do not fit together");
+        crate::ais_rx::set_enabled(false);
+    }
     ENABLED.store(on, Ordering::Release);
 }
 
