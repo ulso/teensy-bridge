@@ -1178,6 +1178,43 @@ diagnosis was right first time and the remedy was wrong twice, and the only
 thing that settled any of it was measuring after each change as well as
 before.
 
+## AIS: the receiver works, the band is empty
+
+Two channels at 161.975 and 162.025 MHz, tuned between them so one pass
+covers both, GMSK at 9600 baud through the FM discriminator. 2.4 Msps gives
+exactly 250 samples per symbol and so ten per symbol after decimating by 25;
+2.048 would give 213.33 and need resampling.
+
+On air it reports zero frames. The counters are what make that readable
+rather than ambiguous:
+
+    flags: ~75/s     candidates: ~63/s     frames: 0     peak: 13/1000
+
+Seventy-five flags a second is exactly what noise produces. Two channels at
+9600 baud is 19200 bits/s, and `0x7E` falls at one bit position in 256:
+19200/256 = 75. So every stage -- bit clock, NRZI, flag detection, framing --
+is working on noise, and the frame check sequence is rejecting all of it.
+
+**The chain was then validated against a real signal.** A burst was visible on
+the waterfall at 161.442 MHz. Retuning to 161.417 puts it in the upper AIS
+channel, and the peak level went from 4-18 to **584** -- a hundredfold jump,
+caught by the channel filter. That confirms the mixing, decimation, filtering
+and level path all work on real RF, and confirms the frequency axis at
+162 MHz, since the burst appeared exactly where predicted.
+
+Note that the waterfall is a poor AIS detector and its silence proves little:
+a spectrum frame is a 1024-point FFT, 427 microseconds of signal at 2.4 Msps,
+taken once per display period. It samples well under 1% of the time, while an
+AIS slot is 26.7 ms. The decoder sees every sample and is far more sensitive.
+
+So: no ships in range of this antenna, which has no counterpoise. The ADS-B
+remedy is the one to try -- get the antenna to the window.
+
+**Still unproven:** the field offsets. The tests build their own bursts from
+M.1371, and the FCS is pinned to the CRC-16/X-25 catalogue value, but only a
+real decoded vessel will show that the position and name offsets are right.
+Treat "no ships" as unproven rather than as working.
+
 ## FM stereo: the same complicit-test trap, again
 
 The pilot loop locked and the tests passed at 20 dB of channel separation. On
