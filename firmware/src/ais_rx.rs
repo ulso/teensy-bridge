@@ -1,0 +1,265 @@
+//! AIS reception on the sample stream.
+//!
+//! Ships share two 25 kHz channels either side of 162.0 MHz, so tuning
+//! between them puts both inside the window and each is recovered by mixing
+//! it down to baseband separately. Both must be watched: a vessel alternates
+//! between them, and listening to one halves the report rate for no saving
+//! worth having.
+//!
+//! # Why the sample rate matters here
+//!
+//! At 2.4 Msps a 9600-baud symbol is exactly 250 samples, so decimating by 25
+//! gives 96 kHz and a clean ten samples per symbol. At 2.048 Msps it would be
+//! 213.33, and the fractional part would have to be resampled away. The
+//! receiver therefore asks for 2.4 Msps, as ADS-B does.
+
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use ais::demod::{BitSync, Framer};
+use ais::frame::MAX_PAYLOAD_BYTES;
+use ais::Tracker;
+use demod::{from_iq, FirDecimator, Fm, Nco};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::Mutex;
+
+/// Midway between the two AIS channels, so one tuning covers both.
+pub const FREQUENCY_HZ: u32 = 162_000_000;
+
+/// The sample rate the demodulator is built around. See the module note.
+pub const SAMPLE_RATE_HZ: u32 = 2_400_000;
+
+/// Channel offsets from [`FREQUENCY_HZ`]: AIS 1 at 161.975, AIS 2 at 162.025.
+const CHANNEL_OFFSETS_HZ: [f32; 2] = [-25_000.0, 25_000.0];
+
+/// 2.4 MHz to 96 kHz.
+const DECIMATION: usize = 25;
+const CHANNEL_RATE_HZ: u32 = SAMPLE_RATE_HZ / DECIMATION as u32;
+
+/// Taps in the channel filter.
+///
+/// The neighbouring channel is 50 kHz away and the wanted signal is about
+/// 14 kHz wide, so the filter has a long way to fall in a short distance.
+const TAPS: usize = 48;
+
+/// Vessels are held for ten minutes: a ship at anchor reports every three,
+/// and dropping it between reports would make the list flicker.
+pub const EXPIRY_MS: u64 = 600_000;
+
+pub static TRACKER: Mutex<CriticalSectionRawMutex, Tracker> = Mutex::new(Tracker::new());
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static FRAMES: AtomicU32 = AtomicU32::new(0);
+/// HDLC flags and flag-delimited runs seen, per channel summed. Zero frames
+/// with zero flags means nothing is being heard; zero frames with many flags
+/// means it is being heard and decoded wrongly.
+static FLAGS: AtomicU32 = AtomicU32::new(0);
+static CANDIDATES: AtomicU32 = AtomicU32::new(0);
+/// Strongest channel magnitude seen since the last report, scaled by 1000.
+/// The counterpart of the ADS-B power reading: it distinguishes a dead
+/// antenna from a live one with nothing on it.
+static PEAK_LEVEL: AtomicU32 = AtomicU32::new(0);
+/// Frames that framed correctly but failed their check sequence. The number
+/// that separates "hearing nothing" from "hearing noise".
+static REJECTED: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::Release);
+}
+
+pub fn is_enabled() -> bool {
+    ENABLED.load(Ordering::Acquire)
+}
+
+pub fn counters() -> (u32, u32) {
+    (
+        FRAMES.load(Ordering::Relaxed),
+        REJECTED.load(Ordering::Relaxed),
+    )
+}
+
+/// Flags seen, frame candidates, and peak channel level (x1000).
+pub fn diagnostics() -> (u32, u32, u32) {
+    (
+        FLAGS.load(Ordering::Relaxed),
+        CANDIDATES.load(Ordering::Relaxed),
+        PEAK_LEVEL.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// One AIS channel: mix to baseband, filter, discriminate, recover bits.
+struct Channel {
+    nco: Nco,
+    filter: FirDecimator<TAPS>,
+    discriminator: Fm,
+    sync: BitSync,
+    framer: Framer,
+}
+
+impl Channel {
+    fn new(offset_hz: f32) -> Self {
+        let mut nco = Nco::new();
+        // Mixing *down* by the channel's offset, so the oscillator runs at
+        // the negative of it.
+        nco.set_frequency(-offset_hz, SAMPLE_RATE_HZ as f32);
+        Self {
+            nco,
+            // Cutoff is a fraction of the input rate. Half the channel
+            // spacing would let the neighbour through at its own edge, so
+            // this sits inside it.
+            filter: FirDecimator::new(DECIMATION, 12_000.0 / SAMPLE_RATE_HZ as f32),
+            // AIS uses about 2.4 kHz deviation, but the discriminator's
+            // scaling only sets the amplitude the slicer sees, and the
+            // slicer is relative to its own mean.
+            discriminator: Fm::new(2_400.0, CHANNEL_RATE_HZ as f32),
+            sync: BitSync::new(CHANNEL_RATE_HZ),
+            framer: Framer::new(),
+        }
+    }
+}
+
+pub struct Receiver {
+    channels: [Channel; 2],
+}
+
+impl Receiver {
+    pub fn new() -> Self {
+        Self {
+            channels: [
+                Channel::new(CHANNEL_OFFSETS_HZ[0]),
+                Channel::new(CHANNEL_OFFSETS_HZ[1]),
+            ],
+        }
+    }
+
+    /// Rebuilds for a new sample rate.
+    ///
+    /// Only 2.4 Msps gives a whole number of samples per symbol, so anything
+    /// else is refused rather than decoded badly -- a receiver that silently
+    /// produces nothing is harder to diagnose than one that says why.
+    pub fn new_after(previous: Self, sample_rate_hz: u32) -> Self {
+        drop(previous);
+        if sample_rate_hz != SAMPLE_RATE_HZ {
+            defmt::warn!(
+                "ais: {=u32} Hz gives a fractional symbol period; AIS needs {=u32}",
+                sample_rate_hz,
+                SAMPLE_RATE_HZ
+            );
+        }
+        Self::new()
+    }
+
+    /// Feeds one buffer of interleaved unsigned IQ.
+    pub async fn process(&mut self, iq: &[u8], now_ms: u64) {
+        let mut body = [0u8; MAX_PAYLOAD_BYTES];
+        let mut found: Option<usize> = None;
+
+        for pair in iq.chunks_exact(2) {
+            let sample = from_iq(pair[0], pair[1]);
+            for channel in self.channels.iter_mut() {
+                let mixed = sample.mul(channel.nco.next());
+                let Some(low) = channel.filter.push(mixed) else {
+                    continue;
+                };
+                // Magnitude before discrimination: the discriminator's output
+                // says nothing about whether there was a carrier to discriminate.
+                let magnitude = low.re * low.re + low.im * low.im;
+                let scaled = (magnitude * 1000.0) as u32;
+                PEAK_LEVEL.fetch_max(scaled, Ordering::Relaxed);
+
+                let Some(level) = channel.sync.push(channel.discriminator.demodulate(low)) else {
+                    continue;
+                };
+                if let Some(n) = channel.framer.push(level, &mut body) {
+                    found = Some(n);
+                }
+            }
+            // Locking is awaited, so it cannot happen inside the sample loop
+            // without holding the lock across it. One frame per buffer is
+            // enough: a slot is 26.7 ms and a buffer under one.
+            if found.is_some() {
+                break;
+            }
+        }
+
+        let flags = self.channels.iter().map(|c| c.framer.stats.flags).sum();
+        let candidates = self.channels.iter().map(|c| c.framer.stats.candidates).sum();
+        FLAGS.store(flags, Ordering::Relaxed);
+        CANDIDATES.store(candidates, Ordering::Relaxed);
+
+        let Some(n) = found else { return };
+        FRAMES.fetch_add(1, Ordering::Relaxed);
+        let mut tracker = TRACKER.lock().await;
+        if tracker.ingest(&body[..n], now_ms).is_none() {
+            REJECTED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Default for Receiver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub async fn expire(now_ms: u64) {
+    TRACKER.lock().await.expire(now_ms, EXPIRY_MS);
+}
+
+/// Serialises the vessel list.
+///
+/// Shares `write_fixed5` with the ADS-B endpoint: `{:.5}` pulls in the whole
+/// float formatting machinery, which costs several kilobytes of instruction
+/// memory this firmware does not have.
+pub async fn to_json(out: &mut heapless::String<4096>) {
+    use core::fmt::Write;
+
+    let tracker = TRACKER.lock().await;
+    let (frames, rejected) = counters();
+    let (flags, candidates, peak) = diagnostics();
+    let _ = write!(
+        out,
+        r#"{{"frames":{frames},"rejected":{rejected},"flags":{},"candidates":{},"peak":{},"count":{},"ships":["#,
+        flags,
+        candidates,
+        peak,
+        tracker.len()
+    );
+
+    for (i, ship) in tracker.iter().enumerate() {
+        if i > 0 {
+            let _ = out.push(',');
+        }
+        let _ = write!(out, r#"{{"mmsi":{}"#, ship.mmsi);
+        if ship.has_name {
+            let name = core::str::from_utf8(&ship.name).unwrap_or("").trim_end();
+            let _ = write!(out, r#","name":"{name}""#);
+            let call = core::str::from_utf8(&ship.callsign).unwrap_or("").trim_end();
+            if !call.is_empty() {
+                let _ = write!(out, r#","callsign":"{call}""#);
+            }
+        }
+        if let (Some(lat), Some(lon)) = (ship.latitude, ship.longitude) {
+            let _ = out.push_str(r#","lat":"#);
+            crate::adsb_rx::write_fixed5(out, lat);
+            let _ = out.push_str(r#","lon":"#);
+            crate::adsb_rx::write_fixed5(out, lon);
+        }
+        if let Some(v) = ship.speed_kt {
+            // Tenths of a knot, without dragging in float formatting.
+            let tenths = (v * 10.0) as i32;
+            let _ = write!(out, r#","speed":{}.{}"#, tenths / 10, tenths % 10);
+        }
+        if let Some(v) = ship.course_deg {
+            let _ = write!(out, r#","course":{}"#, v as i32);
+        }
+        if let Some(v) = ship.heading_deg {
+            let _ = write!(out, r#","heading":{v}"#);
+        }
+        let _ = write!(
+            out,
+            r#","classB":{},"messages":{}}}"#,
+            ship.class_b, ship.messages
+        );
+    }
+    let _ = out.push_str("]}");
+}

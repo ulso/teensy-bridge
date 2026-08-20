@@ -87,8 +87,26 @@ enum State {
     Collecting,
 }
 
+/// What the framer has seen, for telling a quiet band from a broken decoder.
+///
+/// Zero frames can mean no ships, a mistuned receiver, or a demodulator that
+/// is wrong somewhere. These separate those: flags mean the bit clock is
+/// recovering real structure, candidates mean whole frames are being
+/// delimited, and the gap between candidates and frames is the check sequence
+/// failing.
+#[derive(Default, Clone, Copy)]
+pub struct FramerStats {
+    /// HDLC flags recognised in the bit stream.
+    pub flags: u32,
+    /// Flag-delimited runs of a plausible length.
+    pub candidates: u32,
+    /// Candidates whose frame check sequence passed.
+    pub frames: u32,
+}
+
 /// Assembles NRZI levels into checked frames.
 pub struct Framer {
+    pub stats: FramerStats,
     state: State,
     /// The last eight decoded bits, for spotting a flag.
     history: u8,
@@ -107,6 +125,7 @@ impl Default for Framer {
 impl Framer {
     pub const fn new() -> Self {
         Self {
+            stats: FramerStats { flags: 0, candidates: 0, frames: 0 },
             state: State::Hunting,
             history: 0,
             previous_level: false,
@@ -134,7 +153,9 @@ impl Framer {
         self.history = (self.history << 1) | bit as u8;
 
         if self.history == crate::frame::FLAG {
+            self.stats.flags = self.stats.flags.wrapping_add(1);
             let done = if self.state == State::Collecting && self.len >= MIN_FRAME_BITS {
+                self.stats.candidates = self.stats.candidates.wrapping_add(1);
                 // The flag is not part of the body, and neither are the seven
                 // bits of it already appended.
                 self.finish(out)
@@ -181,6 +202,7 @@ impl Framer {
             return None;
         }
         out[..body].copy_from_slice(&bytes[..body]);
+        self.stats.frames = self.stats.frames.wrapping_add(1);
         Some(body)
     }
 }

@@ -225,6 +225,7 @@ use static_cell::StaticCell;
 use teensy4_bsp as bsp;
 
 mod adsb_rx;
+mod ais_rx;
 mod audio;
 mod cycles;
 mod diag;

@@ -211,7 +211,7 @@ pub async fn expire(now_ms: u64) {
 ///
 /// The sign is written separately because a value between -1 and 0 has an
 /// integer part of zero, and printing that alone loses the minus.
-fn write_fixed5(out: &mut heapless::String<4096>, value: f32) {
+pub fn write_fixed5(out: &mut heapless::String<4096>, value: f32) {
     use core::fmt::Write;
     let scaled = (value * 100_000.0) as i32;
     if scaled < 0 {

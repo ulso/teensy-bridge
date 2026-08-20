@@ -27,6 +27,7 @@ const CAPABILITIES: &str = concat!(
     r#""spectrum":{"websocket":"/spectrum","bins":1024,"format":"u8-db"},"#,
     r#""audio":{"websocket":"/audio","format":"PCM_S16LE","channels":2,"modes":["nfm","wfm","am","usb","lsb","cw"]},"#,
     r#""adsb":{"api":"/api/aircraft","frequencyHz":1090000000},"#,
+    r#""ais":{"api":"/api/ships","frequencyHz":162000000},"#,
     r#""pages":{"spectrum":"/"}"#
 );
 
@@ -168,6 +169,11 @@ async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error
             write_response(socket, "text/html; charset=utf-8", INDEX_HTML.as_bytes()).await
         }
         "/api/status" => write_status(socket).await,
+        "/api/ships" => {
+            let mut body = heapless::String::<4096>::new();
+            crate::ais_rx::to_json(&mut body).await;
+            write_response(socket, "application/json", body.as_bytes()).await
+        }
         "/api/aircraft" => {
             let mut body = heapless::String::<4096>::new();
             crate::adsb_rx::to_json(&mut body).await;
@@ -558,6 +564,23 @@ fn handle_command(payload: &[u8]) {
         return;
     };
     let text = text.trim();
+    if let Some(value) = text.strip_prefix('v') {
+        // Vessels: AIS on or off. Like ADS-B, tuning is left to the caller so
+        // the channels can be watched before decoding is switched on.
+        let on = value.trim() != "0";
+        crate::ais_rx::set_enabled(on);
+        if on {
+            // 2.4 Msps gives exactly 250 samples per 9600-baud symbol, and so
+            // ten per symbol after decimating by 25. At 2.048 it is 213.33 and
+            // the fraction would have to be resampled away.
+            crate::spectrum_feed::request_rate(crate::ais_rx::SAMPLE_RATE_HZ);
+            // Ships are distant and the signal narrow, so sensitivity wins
+            // over headroom, as with ADS-B.
+            crate::spectrum_feed::request_gain(rtl2832::r82xx::MAX_GAIN_TENTH_DB);
+        }
+        defmt::info!("web: ais {=bool}", on);
+        return;
+    }
     if let Some(value) = text.strip_prefix('a') {
         // ADS-B on or off. Tuning is left to the caller so the spectrum can be
         // watched at 1090 MHz before decoding is switched on.

@@ -247,10 +247,12 @@ async fn idle_pump(
     );
     let mut quiet_since = Instant::now();
     let mut stalls = 0u32;
+    let mut ais = crate::ais_rx::Receiver::new();
     let mut adsb = crate::adsb_rx::Receiver::new(
         rtlsdr::CURRENT_RATE.load(core::sync::atomic::Ordering::Relaxed),
     );
     let mut last_expiry = Instant::now();
+    let mut last_ais_expiry = Instant::now();
 
     while is_attached() {
         apply_tune_request(pipe, ep, tuner).await;
@@ -267,6 +269,7 @@ async fn idle_pump(
             stream.start(ep, 1, max_packet_size);
             chain = crate::audio::Chain::new(rate);
             adsb = crate::adsb_rx::Receiver::new_after(adsb, rate);
+            ais = crate::ais_rx::Receiver::new_after(ais, rate);
         }
 
         let inverted = tuner.as_ref().is_some_and(|t| t.spectrum_inverted());
@@ -292,6 +295,18 @@ async fn idle_pump(
                     if last_expiry.elapsed() >= Duration::from_secs(5) {
                         crate::adsb_rx::expire(Instant::now().as_millis()).await;
                         last_expiry = Instant::now();
+                    }
+                }
+                if crate::ais_rx::is_enabled() {
+                    // Every buffer, for the same reason as ADS-B: a burst is
+                    // 26.7 ms and skipping one loses a vessel's report rather
+                    // than delaying it.
+                    let started = crate::cycles::now();
+                    ais.process(&buf[..n], Instant::now().as_millis()).await;
+                    crate::cycles::AIS.record(started);
+                    if last_ais_expiry.elapsed() >= Duration::from_secs(30) {
+                        crate::ais_rx::expire(Instant::now().as_millis()).await;
+                        last_ais_expiry = Instant::now();
                     }
                 }
                 if last.elapsed() >= spectrum_period() {

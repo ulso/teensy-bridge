@@ -9,7 +9,9 @@
 pub mod demod;
 pub mod frame;
 pub mod message;
+pub mod track;
 
 pub use frame::{destuff, fcs, nrzi_decode, pack, FLAG, MAX_PAYLOAD_BITS, MAX_PAYLOAD_BYTES, SLOT_BITS};
-pub use demod::{BitSync, Framer, BAUD};
+pub use demod::{BitSync, Framer, FramerStats, BAUD};
 pub use message::{decode, Message, Position};
+pub use track::{Ship, Tracker};
