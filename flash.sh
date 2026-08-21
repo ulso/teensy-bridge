@@ -17,14 +17,14 @@ if [[ "${1:-}" == "--debug" ]]; then
     shift
 fi
 
-# Which radio to build for. The default is the RTL-SDR; pass --funcube for the
-# other. One board drives one radio -- see the feature comments in
-# firmware/Cargo.toml for why this is settled at build time.
-if [[ "${1:-}" == "--funcube" ]]; then
-    CARGO_ARGS+=("--features" "funcube")
-    echo "building for FUNcube"
+# The default image drives either dongle. `--rtl-sdr` builds the slim
+# RTL-SDR-only image, which is known to fault on boot -- see the feature
+# comments in firmware/Cargo.toml.
+if [[ "${1:-}" == "--rtl-sdr" ]]; then
+    CARGO_ARGS+=("--no-default-features" "--features" "board-t41,rtl-sdr")
+    echo "building RTL-SDR only -- WARNING: this build boot-loops, see firmware/Cargo.toml"
 else
-    echo "building for RTL-SDR (pass --funcube for the other)"
+    echo "building default image (drives either dongle)"
 fi
 
 cd "$(dirname "$0")"

@@ -57,53 +57,61 @@ embedded-io-async.workspace = true
 [features]
 # Which radio this build drives.
 #
-# One board, one radio -- two boards behind a hub if you want both. The two
-# want different things from the host controller: the FUNcube's useful
-# endpoints are all periodic, an isochronous I/Q stream and an interrupt pair
-# for tuning, while the RTL-SDR's are all bulk. Settling it at build time keeps
-# the FUNcube's driver out of a build that will never talk to one.
+# The intent is the RTL-SDR alone, and that is not what this says, because the
+# RTL-SDR-only build does not currently work. See the note on `rtl-sdr` below.
+# A default that boot-loops is worse than one carrying a driver it never calls,
+# so the default is the configuration measured working on hardware, and the
+# `rtl-sdr` feature is left in place for whoever fixes the fault. Flip this to
+# `["board-t41", "rtl-sdr"]` when that happens.
 #
-# It does not yet keep the periodic *schedule* out -- see the note on
-# `rtl-sdr` below, which is a bug and not a design.
+# `--features funcube` is therefore redundant today and kept meaningful anyway:
+# it is what selects the FUNcube driver, and it wins over `rtl-sdr` where they
+# differ, so it works without `--no-default-features`.
+#
+# One board drives one radio in practice -- two boards behind a hub if you want
+# both -- though this image happens to drive either, since the FUNcube path is
+# entered only when a FUNcube's vendor and product IDs actually appear.
 #
 # This split fixes nothing on its own, and an earlier version of this comment
 # claimed otherwise: it said carrying the unused periodic schedule was what
 # made the RTL-SDR path fault. It was not. That fault was a stack overflow in
 # the audio chain, and the periodic build was measured innocent on hardware
 # before the real cause was found.
-#
-# The RTL-SDR is the default: it is the build verified end to end on hardware.
-# The FUNcube is the better companion for a phone, drawing roughly a third of
-# the current and receiving rather better, so it is worth asking for --
-# `--features funcube`, which wins over `rtl-sdr` where they differ, so the
-# plain form works without `--no-default-features`.
-default = ["board-t41", "rtl-sdr"]
+default = ["board-t41", "funcube"]
 board-t41 = []
 board-t40 = []
 funcube = ["imxrt-usbh/periodic"]
 
-# Enables the periodic schedule too, which an RTL-SDR does not use and should
-# not need: its endpoints are all bulk.
+# Known broken, and kept only so the fault has somewhere to be fixed.
 #
-# It is here because building it out does not currently work. With
-# `imxrt-usbh/periodic` off, the firmware boots, enumerates the dongle, brings
-# the tuner up and opens port 1234, and then takes an imprecise bus fault --
-# `cfsr=0x00000400`, `far=0`, attributed to the host interrupt -- about two
-# seconds in, and reboots into the same loop. The same tree with the periodic
-# schedule compiled in drives the same dongle at a sustained 4.07 MB/s.
+# Building the FUNcube driver out gives a firmware that boots, enumerates the
+# dongle, brings the tuner up, opens port 1234 -- and then takes a bus fault
+# (`cfsr=0x00000400`, IMPRECISERR, with a zero PC and FAR) about two seconds
+# in, and reboots into the same loop, deterministically. The same tree built
+# with `funcube` drives the same dongle through five clean boots at a sustained
+# 4.07 MB/s, so this is not a flaky device or a marginal signal.
 #
-# The cause is not the periodic schedule itself, which is never enabled in that
-# build: `enable_periodic` is called only from the FUNcube path. Ruled out so
-# far: `HostMemory` losing its 4 KiB alignment (forcing it back changes
-# nothing), cache-line sharing between DMA structures (every wrapper is
-# `align(32)`, so they cannot share), qTD page crossing (`set_buffer` fills all
-# five pointers correctly), and the queue-head ring itself (identical in both
-# builds). Because the fault is imprecise, the reported context is the write
-# buffer draining rather than the offending store, so the ISR it is blamed on
-# is almost certainly innocent.
+# What it is not, all measured rather than argued:
 #
-# Until that is understood, the default build is the configuration that has
-# been verified on hardware rather than the one that is merely tidier.
+# - Not the periodic schedule. This feature pulls `imxrt-usbh/periodic` in, so
+#   both builds carry it, and it still faults. `enable_periodic` is called only
+#   from the FUNcube path, so it is never even switched on here.
+# - Not the stack. High water is 10,380 bytes of 49,152 in the failing build,
+#   against 18,632 in the working one.
+# - Not where `STREAM_MEMORY` sits. Padding it to the exact address it has in
+#   the working build changes nothing.
+# - Not a write running off the end of it. Twenty kilobytes of guard directly
+#   after it changes nothing.
+# - Not `HostMemory` alignment, nor cache-line sharing between DMA structures
+#   (every wrapper is `align(32)`), nor qTD page crossing (`set_buffer` fills
+#   all five pointers), nor the queue-head ring, which is identical in both.
+#
+# With `imxrt-usbh` compiled identically for both, the only difference left is
+# firmware code that never executes for an RTL-SDR, which points at a race that
+# code layout perturbs rather than at anything the diff plainly says. The fault
+# is imprecise, so the handler it is blamed on is almost certainly innocent;
+# `ACTLR.DISDEFWBUF` would make it precise, but slows stores enough that the
+# board then hangs before enumeration and reports nothing at all.
 rtl-sdr = ["imxrt-usbh/periodic"]
 
 [build-dependencies]
