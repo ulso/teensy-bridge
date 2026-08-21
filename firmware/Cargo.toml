@@ -41,6 +41,7 @@ imxrt-usbh.workspace = true
 rtl2832 = { path = "../crates/rtl2832", features = ["defmt"] }
 spectrum = { path = "../crates/spectrum" }
 demod = { path = "../crates/demod" }
+fcd = { path = "../crates/fcd" }
 adsb = { path = "../crates/adsb" }
 ais = { path = "../crates/ais" }
 microfft = { version = "0.6", default-features = false, features = ["size-1024"] }

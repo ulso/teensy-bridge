@@ -35,6 +35,7 @@ pub mod interrupt;
 mod ring;
 mod stream;
 mod regs;
+pub mod periodic;
 mod transfer;
 
 pub use descriptor::status as qtd_status;
@@ -48,6 +49,7 @@ pub use descriptors::{
 pub use regs::PortSpeed;
 pub use transfer::{
     descriptor_type, init_schedule, request, BulkPipe, ControlPipe, Endpoint, HostMemory,
+    InterruptPipe,
     SetupPacket,
 };
 

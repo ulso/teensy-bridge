@@ -68,6 +68,18 @@ pub fn from_iq(i: u8, q: u8) -> C32 {
     C32::new((i as f32 - 127.5) * (1.0 / 127.5), (q as f32 - 127.5) * (1.0 / 127.5))
 }
 
+/// Converts 16-bit signed PCM to complex samples.
+///
+/// What a FUNcube Dongle Pro+ sends: its I/Q arrives as a stereo audio stream,
+/// I in the left channel and Q in the right. Signed two's complement, so
+/// unlike the offset-binary form above there is an exact zero and no DC term
+/// to remove.
+#[inline(always)]
+pub fn from_iq16(i: i16, q: i16) -> C32 {
+    const SCALE: f32 = 1.0 / 32768.0;
+    C32::new(i as f32 * SCALE, q as f32 * SCALE)
+}
+
 // ── Oscillator ──────────────────────────────────────────────────────────────
 
 /// Quarter-wave sine table. A full table would be four times the size for no
@@ -769,6 +781,18 @@ impl Mode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_iq_maps_zero_to_zero_and_full_scale_to_about_one() {
+        let zero = from_iq16(0, 0);
+        assert_eq!(zero.re, 0.0);
+        assert_eq!(zero.im, 0.0);
+        // Signed samples have an exact zero, which offset binary does not --
+        // so unlike `from_iq` there is no half-count centring to get wrong.
+        let full = from_iq16(i16::MAX, i16::MIN);
+        assert!((full.re - 1.0).abs() < 0.001);
+        assert!((full.im + 1.0).abs() < 0.001);
+    }
     extern crate std;
     use std::vec::Vec;
 

@@ -12,6 +12,7 @@ use embassy_sync::mutex::Mutex;
 use imxrt_ral as ral;
 use imxrt_usbh::{
     class, init_schedule, parse_configuration, BulkPipe, ControlPipe, DeviceInfo, Endpoint,
+    InterruptPipe,
     HostController, HostMemory, PortSpeed, PortState,
 };
 
@@ -200,7 +201,7 @@ pub async fn run(
 
     // Builds the control -> bulk IN -> bulk OUT ring and enables the
     // asynchronous schedule.
-    let (mut pipe, mut bulk) = init_schedule::<2>(&HOST_MEMORY);
+    let (mut pipe, mut bulk, mut interrupt) = init_schedule::<2>(&HOST_MEMORY);
 
     // Completion interrupts, enabled before enumeration rather than only for
     // streaming: the same wait path serves both, and enabling it once here
@@ -301,10 +302,36 @@ pub async fn run(
                                                 // Interface 2 is the HID one,
                                                 // per the descriptors this
                                                 // device reports.
-                                                crate::funcube::query(
-                                                    &mut host, &mut pipe, endpoint, 2,
-                                                )
-                                                .await;
+                                                // The tuner is on the HID
+                                                // interface's interrupt pair,
+                                                // not on endpoint zero -- see
+                                                // the note in `funcube`.
+                                                match cfg.hid_interface {
+                                                    Some(hid) => {
+                                                        crate::funcube::query(
+                                                            &mut interrupt,
+                                                            endpoint,
+                                                            hid.interrupt_in,
+                                                            hid.interrupt_out,
+                                                        )
+                                                        .await;
+                                                        // Serve tuning until
+                                                        // the dongle is
+                                                        // unplugged. `select`
+                                                        // rather than `join`:
+                                                        // removal must cut the
+                                                        // session short.
+                                                        embassy_futures::select::select(
+                                                            crate::funcube::serve(&mut interrupt),
+                                                            wait_for_removal(),
+                                                        )
+                                                        .await;
+                                                        crate::funcube::detached();
+                                                    }
+                                                    None => defmt::warn!(
+                                                        "funcube: no HID interface with interrupt endpoints"
+                                                    ),
+                                                }
                                             } else if crate::rtlsdr::is_rtlsdr(
                                                 info.vendor_id,
                                                 info.product_id,
@@ -601,6 +628,19 @@ fn describe_descriptors(raw: &[u8]) {
     }
 }
 
+/// Blocks until the device is physically unplugged.
+///
+/// Polled rather than interrupt-driven: the port status register is the only
+/// thing that tells the truth about removal, and it is cheap to read.
+async fn wait_for_removal() {
+    loop {
+        if !host_still_attached() {
+            return;
+        }
+        embassy_time::Timer::after(embassy_time::Duration::from_millis(100)).await;
+    }
+}
+
 fn report_configuration(cfg: &imxrt_usbh::ConfigurationInfo) {
     defmt::info!(
         "config value={=u8} interfaces={=u8} total_len={=u16}",
@@ -624,10 +664,33 @@ fn report_configuration(cfg: &imxrt_usbh::ConfigurationInfo) {
                 defmt::info!("  bulk OUT ep={=u8:#04x} max_packet={=u16}", ep.address, ep.max_packet_size);
             }
         }
-        None => defmt::warn!(
-            "  nothing this bridge can drive: it handles bulk and interrupt IN, \
-             and the endpoints above say what this device wants instead"
+        // Not a warning any more when there is a HID interface: a device
+        // whose useful endpoints are all periodic is now perfectly drivable,
+        // and this line used to fire immediately before the FUNcube path
+        // succeeded.
+        None if cfg.hid_interface.is_none() => defmt::warn!(
+            "  no bulk interface, and no HID interface either: nothing here \
+             this bridge knows how to drive"
         ),
+        None => {}
+    }
+
+    if let Some(hid) = cfg.hid_interface {
+        defmt::info!("  HID interface {=u8}, driven on the periodic schedule", hid.number);
+        if let Some(ep) = hid.interrupt_in {
+            defmt::info!(
+                "  interrupt IN  ep={=u8:#04x} max_packet={=u16}",
+                ep.address,
+                ep.max_packet_size
+            );
+        }
+        if let Some(ep) = hid.interrupt_out {
+            defmt::info!(
+                "  interrupt OUT ep={=u8:#04x} max_packet={=u16}",
+                ep.address,
+                ep.max_packet_size
+            );
+        }
     }
 }
 

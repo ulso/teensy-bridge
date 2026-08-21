@@ -169,6 +169,7 @@ async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error
             write_response(socket, "text/html; charset=utf-8", INDEX_HTML.as_bytes()).await
         }
         "/api/status" => write_status(socket).await,
+        _ if target.starts_with("/api/funcube") => funcube_api(socket, target).await,
         "/api/ships" => {
             let mut body = heapless::String::<4096>::new();
             crate::ais_rx::to_json(&mut body).await;
@@ -220,6 +221,80 @@ async fn write_response(
     );
     socket.write_all(header.as_bytes()).await?;
     socket.write_all(body).await
+}
+
+/// Reads and sets the FUNcube's frequency.
+///
+/// `?hz=` tunes; with no parameter it reports what the dongle last said. The
+/// reply carries the frequency the dongle settled on rather than the one that
+/// was asked for -- its synthesiser cannot produce every hertz, and echoing
+/// the request back would claim an accuracy the hardware does not have.
+async fn funcube_api(
+    socket: &mut TcpSocket<'_>,
+    target: &str,
+) -> Result<(), embassy_net::tcp::Error> {
+    use core::fmt::Write as _;
+    let mut body = heapless::String::<192>::new();
+
+    if !crate::funcube::is_ready() {
+        let _ = body.push_str(r#"{"ok":false,"error":"no dongle attached"}"#);
+        return write_response(socket, "application/json", body.as_bytes()).await;
+    }
+
+    let requested = target
+        .split_once('?')
+        .and_then(|(_, query)| query_number(query, "hz"));
+
+    match requested {
+        Some(Err(())) => {
+            let _ = body.push_str(r#"{"ok":false,"error":"bad value","parameter":"hz"}"#);
+        }
+        Some(Ok(hz)) => match crate::funcube::request_tune(hz).await {
+            Some(actual) => {
+                let _ = write!(body, r#"{{"ok":true,"frequencyHz":{}}}"#, actual);
+            }
+            None => {
+                let _ = body.push_str(r#"{"ok":false,"error":"tune failed"}"#);
+            }
+        },
+        None => {
+            let _ = write!(
+                body,
+                r#"{{"ok":true,"frequencyHz":{}}}"#,
+                crate::funcube::current_hz()
+            );
+        }
+    }
+    write_response(socket, "application/json", body.as_bytes()).await
+}
+
+/// Reads one unsigned decimal parameter from a query string.
+///
+/// Three outcomes, not two: absent, present but unreadable, or a value.
+/// Collapsing the first two makes a bad value look like a missing key and
+/// sends the caller looking in the wrong place.
+fn query_number(query: &str, key: &str) -> Option<Result<u32, ()>> {
+    for field in query.split('&') {
+        let (name, value) = field.split_once('=')?;
+        if name != key {
+            continue;
+        }
+        if value.is_empty() {
+            return Some(Err(()));
+        }
+        let mut number: u32 = 0;
+        for byte in value.bytes() {
+            let Some(digit) = byte.checked_sub(b'0').filter(|&d| d < 10) else {
+                return Some(Err(()));
+            };
+            let Some(next) = number.checked_mul(10).and_then(|n| n.checked_add(digit as u32)) else {
+                return Some(Err(()));
+            };
+            number = next;
+        }
+        return Some(Ok(number));
+    }
+    None
 }
 
 async fn write_status(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error> {

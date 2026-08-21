@@ -314,6 +314,26 @@ impl Qh {
         self.overlay.token.write(0);
     }
 
+    /// Ends a horizontal-link chain.
+    ///
+    /// The asynchronous ring is circular and never terminates; a periodic
+    /// chain must, or the controller follows the link into whatever the
+    /// pointer field happened to contain.
+    pub fn set_terminate_link(&mut self) {
+        self.horizontal_link.write(TERMINATE);
+    }
+
+    /// Sets the interrupt schedule mask, keeping Mult.
+    ///
+    /// Only meaningful for a queue head in the periodic schedule. The mask
+    /// says which microframes the controller may start a transaction in, and
+    /// a periodic queue head with a zero mask is walked but never executed.
+    pub fn set_capabilities_mask(&mut self, s_mask: u32) {
+        let caps = self.endpoint_capabilities.read();
+        self.endpoint_capabilities
+            .write((caps & !0xff) | (s_mask & 0xff));
+    }
+
     /// Points the horizontal link at the next queue head in the ring.
     pub fn set_next_qh(&mut self, next: *const Qh) {
         self.horizontal_link.write((next as u32) | LINK_TYPE_QH);

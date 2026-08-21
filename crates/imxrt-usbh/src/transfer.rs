@@ -125,7 +125,7 @@ pub struct HostMemory {
     /// buffers so that schedule construction stays in one place -- a queue
     /// head that is not in the ring is invisible to the controller, and that
     /// is a quiet failure rather than a loud one.
-    qh: [AlignedQh; 4],
+    qh: [AlignedQh; 6],
     /// SETUP, DATA and STATUS stages of one control transfer.
     qtds: [AlignedQtd; 3],
     /// One descriptor each for bulk IN and bulk OUT.
@@ -134,6 +134,14 @@ pub struct HostMemory {
     buffer: AlignedBuffer,
     /// Bounce buffers for bulk IN and bulk OUT.
     bulk_buffers: [AlignedBuffer; 2],
+    /// One descriptor and buffer each for interrupt IN and interrupt OUT.
+    ///
+    /// Separate from the bulk pair rather than shared, because an interrupt
+    /// endpoint is polled continuously while a bulk transfer is in flight;
+    /// sharing a descriptor would mean one clobbering the other's overlay
+    /// mid-transaction.
+    int_qtds: [AlignedQtd; 2],
+    int_buffers: [AlignedBuffer; 2],
 }
 
 /// Index of each queue head within [`HostMemory::qh`].
@@ -142,11 +150,23 @@ mod qh_index {
     pub const BULK_IN: usize = 1;
     pub const BULK_OUT: usize = 2;
     pub const STREAM: usize = 3;
+    /// The two periodic heads. These are *not* in the asynchronous ring: they
+    /// are reached from the frame list instead, and linking them into both
+    /// would let the controller execute the same queue head twice per frame.
+    pub const INT_IN: usize = 4;
+    pub const INT_OUT: usize = 5;
 }
 
 // SAFETY: a `HostController` owns its `HostMemory` exclusively; the cells exist
 // because the controller mutates the contents behind our back.
 unsafe impl Sync for HostMemory {}
+
+/// The periodic frame list.
+///
+/// `static` rather than owned by `HostMemory` because it must be 4 KiB
+/// aligned, and burying a 4 KiB-aligned 4 KiB array inside another struct
+/// forces that struct's alignment too.
+static FRAME_LIST: crate::periodic::FrameList = crate::periodic::FrameList::new();
 
 impl Default for HostMemory {
     fn default() -> Self {
@@ -157,7 +177,7 @@ impl Default for HostMemory {
 impl HostMemory {
     pub const fn new() -> Self {
         Self {
-            qh: [const { AlignedQh(UnsafeCell::new(Qh::new())) }; 4],
+            qh: [const { AlignedQh(UnsafeCell::new(Qh::new())) }; 6],
             qtds: [
                 AlignedQtd(UnsafeCell::new(Qtd::new())),
                 AlignedQtd(UnsafeCell::new(Qtd::new())),
@@ -169,6 +189,14 @@ impl HostMemory {
             ],
             buffer: AlignedBuffer(UnsafeCell::new([0; 512])),
             bulk_buffers: [
+                AlignedBuffer(UnsafeCell::new([0; 512])),
+                AlignedBuffer(UnsafeCell::new([0; 512])),
+            ],
+            int_qtds: [
+                AlignedQtd(UnsafeCell::new(Qtd::new())),
+                AlignedQtd(UnsafeCell::new(Qtd::new())),
+            ],
+            int_buffers: [
                 AlignedBuffer(UnsafeCell::new([0; 512])),
                 AlignedBuffer(UnsafeCell::new([0; 512])),
             ],
@@ -210,6 +238,16 @@ impl HostMemory {
     }
 
     #[allow(clippy::mut_from_ref)]
+    fn int_qtd(&self, index: usize) -> &mut Qtd {
+        // SAFETY: exclusive by ownership -- see the Sync note above.
+        unsafe { &mut *self.int_qtds[index].0.get() }
+    }
+
+    fn int_buffer_ptr(&self, index: usize) -> *mut u8 {
+        self.int_buffers[index].0.get() as *mut u8
+    }
+
+    #[allow(clippy::mut_from_ref)]
     fn qtd(&self, index: usize) -> &mut Qtd {
         // SAFETY: as above.
         unsafe { &mut *self.qtds[index].0.get() }
@@ -237,7 +275,7 @@ pub struct ControlPipe<const N: u8> {
 /// exactly one such head the controller cannot detect an empty list and spins.
 pub fn init_schedule<const N: u8>(
     mem: &'static HostMemory,
-) -> (ControlPipe<N>, BulkPipe<N>) {
+) -> (ControlPipe<N>, BulkPipe<N>, InterruptPipe<N>) {
     let usb = crate::regs_usb::<N>();
 
     let control = mem.qh_at(qh_index::CONTROL);
@@ -264,9 +302,38 @@ pub fn init_schedule<const N: u8>(
 
     usb.ASYNCLISTADDR
         .write(mem.qh_at(qh_index::CONTROL) as *const Qh as u32);
-    usb.USBCMD.write(usb.USBCMD.read() | usbcmd::ASE);
 
-    (ControlPipe { mem }, BulkPipe { mem, configured: false, in_pending: None })
+    // The periodic schedule. Both interrupt heads are linked into every frame
+    // and left unconfigured; a queue head whose overlay holds no active
+    // descriptor is walked and skipped, so it is safe to install them before a
+    // device is known and configure them afterwards.
+    //
+    // Chained to each other rather than given separate frame-list entries:
+    // each entry holds one pointer, and the controller follows horizontal
+    // links from there.
+    mem.qh_at(qh_index::INT_IN)
+        .set_next_qh(mem.qh_at(qh_index::INT_OUT) as *const Qh);
+    mem.qh_at(qh_index::INT_OUT).set_terminate_link();
+    for index in [qh_index::INT_IN, qh_index::INT_OUT] {
+        mem.qh_at(index).clean_invalidate();
+    }
+    let base = crate::periodic::install(
+        &FRAME_LIST,
+        &[(mem.qh_at(qh_index::INT_IN) as *const Qh, 1)],
+    );
+    // `PERIODICLISTBASE` in host mode. The RAL names this register
+    // `DEVICEADDR` because the same offset is the device address in device
+    // mode -- the i.MX RT core is one block that changes meaning wholesale
+    // with `USBMODE`. Writing what looks like a device address here is
+    // correct and is the sort of thing worth saying out loud.
+    usb.DEVICEADDR.write(base);
+    usb.USBCMD.write(usb.USBCMD.read() | usbcmd::ASE | usbcmd::PSE);
+
+    (
+        ControlPipe { mem },
+        BulkPipe { mem, configured: false, in_pending: None },
+        InterruptPipe { mem, configured: false },
+    )
 }
 
 impl<const N: u8> ControlPipe<N> {
@@ -763,6 +830,115 @@ impl<const N: u8> BulkPipe<N> {
         wait_for_qtd::<N>(qtd, qh).await?;
 
         Ok(data.len() - qtd.bytes_remaining())
+    }
+}
+
+/// One interrupt endpoint pair on the periodic schedule.
+///
+/// The FUNcube's tuner lives here: HID reports in and out on interrupt
+/// endpoints, because that dongle refuses them on the control pipe.
+pub struct InterruptPipe<const N: u8> {
+    mem: &'static HostMemory,
+    configured: bool,
+}
+
+impl<const N: u8> InterruptPipe<N> {
+    /// Points the interrupt queue heads at a device's endpoints.
+    ///
+    /// The schedule mask is set here rather than in `Qh::configure`, which is
+    /// shared with the asynchronous ring where those bits must stay clear.
+    pub fn configure(
+        &mut self,
+        device: Endpoint,
+        int_in: Option<crate::EndpointDescriptor>,
+        int_out: Option<crate::EndpointDescriptor>,
+    ) {
+        let speed = device.qh_speed();
+        for (descriptor, index) in [
+            (int_in, qh_index::INT_IN),
+            (int_out, qh_index::INT_OUT),
+        ] {
+            let Some(descriptor) = descriptor else { continue };
+            let qh = self.mem.qh_at(index);
+            qh.configure(
+                device.address,
+                descriptor.number(),
+                speed,
+                descriptor.max_packet_size,
+                false,
+                false,
+                // Clear: the queue head owns the toggle across transfers, as
+                // for bulk. Software cannot track it through a NAK.
+                false,
+            );
+            crate::periodic::set_interrupt_schedule(qh, crate::periodic::S_MASK_FRAME_START);
+            qh.clean_invalidate();
+        }
+        self.configured = int_in.is_some() || int_out.is_some();
+    }
+
+    /// Sends one report on the interrupt OUT endpoint.
+    pub async fn write(&mut self, data: &[u8]) -> Result<usize, Error> {
+        if !self.configured {
+            return Err(Error::NotConfigured);
+        }
+        if data.len() > HostMemory::MAX_BULK_LEN {
+            return Err(Error::BufferTooSmall);
+        }
+        let mem = self.mem;
+        let ptr = mem.int_buffer_ptr(1);
+        let qtd = mem.int_qtd(1);
+
+        // SAFETY: bounded above.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
+        dcache::clean(ptr as usize, HostMemory::MAX_BULK_LEN);
+
+        qtd.prepare(pid::OUT, ptr, data.len(), false, true);
+        qtd.set_terminate();
+        qtd.clean_invalidate();
+
+        let qh = mem.qh_at(qh_index::INT_OUT);
+        qh.queue(qtd as *const Qtd);
+        qh.clean_invalidate();
+
+        wait_for_qtd::<N>(qtd, qh).await?;
+        Ok(data.len() - qtd.bytes_remaining())
+    }
+
+    /// Reads one report from the interrupt IN endpoint.
+    ///
+    /// A device with nothing to say NAKs, and the controller retries in each
+    /// frame until the reload count runs out; a timeout here means the device
+    /// stayed silent, not that anything failed.
+    pub async fn read(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, Error> {
+        if !self.configured {
+            return Err(Error::NotConfigured);
+        }
+        let len = buf.len().min(HostMemory::MAX_BULK_LEN);
+        if len == 0 {
+            return Ok(0);
+        }
+        let mem = self.mem;
+        let ptr = mem.int_buffer_ptr(0);
+        let qtd = mem.int_qtd(0);
+
+        dcache::clean_invalidate(ptr as usize, HostMemory::MAX_BULK_LEN);
+        qtd.prepare(pid::IN, ptr, len, false, true);
+        qtd.set_terminate();
+        qtd.clean_invalidate();
+
+        let qh = mem.qh_at(qh_index::INT_IN);
+        qh.queue(qtd as *const Qtd);
+        qh.clean_invalidate();
+
+        wait_for_qtd_timeout::<N>(qtd, qh, timeout).await?;
+
+        let received = len - qtd.bytes_remaining();
+        dcache::invalidate(ptr as usize, HostMemory::MAX_BULK_LEN);
+        let copy = received.min(buf.len());
+        // SAFETY: bounded by both the posted length and the caller's buffer.
+        unsafe { core::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), copy) };
+        Ok(copy)
     }
 }
 

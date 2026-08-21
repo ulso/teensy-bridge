@@ -21,6 +21,9 @@ pub mod class {
     pub const CDC_CONTROL: u8 = 0x02;
     /// CDC Data.
     pub const CDC_DATA: u8 = 0x0a;
+    /// Human interface device. A FUNcube Dongle Pro+ presents its tuner this
+    /// way, on interrupt endpoints rather than through endpoint zero.
+    pub const HID: u8 = 0x03;
     /// Vendor specific. The RTL2832U presents this.
     pub const VENDOR: u8 = 0xff;
 }
@@ -80,6 +83,10 @@ pub struct InterfaceInfo {
     pub bulk_in: Option<EndpointDescriptor>,
     pub bulk_out: Option<EndpointDescriptor>,
     pub interrupt_in: Option<EndpointDescriptor>,
+    /// Interrupt OUT, needed by devices that take commands on the periodic
+    /// schedule rather than through endpoint zero. A FUNcube Dongle Pro+ is
+    /// one: it refuses HID reports on the control pipe entirely.
+    pub interrupt_out: Option<EndpointDescriptor>,
 }
 
 /// What a parsed configuration offers.
@@ -93,6 +100,12 @@ pub struct ConfigurationInfo {
     pub num_interfaces: u8,
     /// The interface carrying bulk data, if one was found.
     pub data_interface: Option<InterfaceInfo>,
+    /// The first HID interface, if any.
+    ///
+    /// Kept separately from `data_interface` because they are usually not the
+    /// same interface: on a FUNcube the streaming and control functions are
+    /// distinct, and selecting one by class would lose the other.
+    pub hid_interface: Option<InterfaceInfo>,
 }
 
 /// Walks a descriptor run, yielding `(type, body)` for each entry.
@@ -150,10 +163,12 @@ pub fn parse_configuration(data: &[u8], prefer_class: Option<u8>) -> Option<Conf
         num_interfaces: data[4],
         value: data[5],
         data_interface: None,
+        hid_interface: None,
     };
 
     let mut current: Option<InterfaceInfo> = None;
     let mut best: Option<InterfaceInfo> = None;
+    let mut hid: Option<InterfaceInfo> = None;
 
     for (kind, body) in DescriptorIter::new(data) {
         match kind {
@@ -169,6 +184,7 @@ pub fn parse_configuration(data: &[u8], prefer_class: Option<u8>) -> Option<Conf
                     bulk_in: None,
                     bulk_out: None,
                     interrupt_in: None,
+                    interrupt_out: None,
                 });
             }
             descriptor::ENDPOINT if body.len() >= 7 => {
@@ -185,8 +201,12 @@ pub fn parse_configuration(data: &[u8], prefer_class: Option<u8>) -> Option<Conf
                         } else {
                             iface.bulk_out.get_or_insert(ep);
                         }
-                    } else if ep.is_interrupt() && ep.is_in() {
-                        iface.interrupt_in.get_or_insert(ep);
+                    } else if ep.is_interrupt() {
+                        if ep.is_in() {
+                            iface.interrupt_in.get_or_insert(ep);
+                        } else {
+                            iface.interrupt_out.get_or_insert(ep);
+                        }
                     }
                 }
             }
@@ -194,12 +214,32 @@ pub fn parse_configuration(data: &[u8], prefer_class: Option<u8>) -> Option<Conf
         }
     }
 
+    consider_hid(&mut hid, current);
     consider(&mut best, current, prefer_class);
     info.data_interface = best;
+    info.hid_interface = hid;
     Some(info)
 }
 
 /// Keeps `candidate` if it is a better data interface than what we have.
+/// Keeps the first HID interface that has an interrupt endpoint.
+///
+/// Class 3 with no interrupt endpoint is a device that expects to be driven
+/// through endpoint zero, which needs no periodic schedule and no queue heads
+/// here.
+fn consider_hid(best: &mut Option<InterfaceInfo>, candidate: Option<InterfaceInfo>) {
+    let Some(candidate) = candidate else { return };
+    if candidate.class != class::HID || candidate.alternate != 0 {
+        return;
+    }
+    if candidate.interrupt_in.is_none() && candidate.interrupt_out.is_none() {
+        return;
+    }
+    if best.is_none() {
+        *best = Some(candidate);
+    }
+}
+
 fn consider(best: &mut Option<InterfaceInfo>, candidate: Option<InterfaceInfo>, prefer: Option<u8>) {
     let Some(candidate) = candidate else { return };
 
