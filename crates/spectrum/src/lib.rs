@@ -81,6 +81,27 @@ pub fn to_complex(iq: &[u8], window: &Window, out: &mut [Complex32; FFT_LEN]) {
     }
 }
 
+/// Bytes of 16-bit I/Q needed for one transform: four per sample.
+pub const IQ16_BYTES: usize = FFT_LEN * 4;
+
+/// Windows 16-bit signed I/Q, as a FUNcube Dongle Pro+ sends it.
+///
+/// Signed two's complement rather than offset binary, so unlike the eight-bit
+/// form there is an exact zero and no half-count centring to remove. Getting
+/// that wrong leaves a DC term, which on a spectrum display is a permanent
+/// spike in the middle of the screen that looks like a strong carrier.
+pub fn to_complex_iq16(iq: &[u8], window: &Window, out: &mut [Complex32; FFT_LEN]) {
+    debug_assert!(iq.len() >= IQ16_BYTES);
+    const SCALE: f32 = 1.0 / 32768.0;
+    for i in 0..FFT_LEN {
+        let w = window.coefficient(i);
+        let at = 4 * i;
+        let re = i16::from_le_bytes([iq[at], iq[at + 1]]) as f32 * SCALE;
+        let im = i16::from_le_bytes([iq[at + 2], iq[at + 3]]) as f32 * SCALE;
+        out[i] = Complex32::new(re * w, im * w);
+    }
+}
+
 /// Runs the transform in place and writes one byte per bin.
 ///
 /// Output is in display order: negative frequencies first, DC in the middle,

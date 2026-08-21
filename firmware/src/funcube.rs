@@ -195,6 +195,14 @@ pub fn detached() {
     CURRENT_HZ.store(0, Ordering::Relaxed);
 }
 
+/// Accumulator for one transform's worth of samples.
+///
+/// In OCRAM: four kilobytes is more than DTCM has to spare, and this is
+/// written by the sample loop rather than by the controller so it needs no
+/// particular alignment.
+#[unsafe(link_section = ".uninit")]
+static mut FFT_BUF: [u8; spectrum::IQ16_BYTES] = [0; spectrum::IQ16_BYTES];
+
 /// Statistics for the I/Q stream.
 static PACKETS: AtomicU32 = AtomicU32::new(0);
 static BYTES_PER_SECOND: AtomicU32 = AtomicU32::new(0);
@@ -267,6 +275,12 @@ pub async fn stream_iq<const N: u8>(
     let mut window = embassy_time::Instant::now();
     let mut window_bytes = 0u32;
 
+    // One transform needs 1024 samples, which is four kilobytes of 16-bit
+    // I/Q and about five USB frames. Accumulated here rather than transformed
+    // per frame.
+    let mut fft_fill = 0usize;
+    let mut last_frame = embassy_time::Instant::now();
+
     loop {
         match stream
             .read(&mut buf, embassy_time::Duration::from_millis(100))
@@ -285,6 +299,49 @@ pub async fn stream_iq<const N: u8>(
                 // audio that is thrown away.
                 if crate::audio::is_listening() {
                     chain.process_iq16(&buf[..n]);
+                }
+
+                // Feed the spectrum. Throttled to something a display can
+                // use: at 768 KB/s the samples would fill a transform 187
+                // times a second, and drawing more than about twenty-five is
+                // work nobody sees.
+                // Take as much as fits, not all-or-nothing. Packets are about
+                // 780 bytes and the transform wants 4096, so after five
+                // packets 3,900 bytes are held and the sixth does not fit --
+                // an all-or-nothing copy stalls there for ever and the
+                // spectrum never updates at all.
+                let take = n.min(spectrum::IQ16_BYTES - fft_fill);
+                if take > 0 {
+                    // SAFETY: single-threaded access from this task only.
+                    unsafe {
+                        let dst = core::ptr::addr_of_mut!(FFT_BUF) as *mut u8;
+                        core::ptr::copy_nonoverlapping(buf.as_ptr(), dst.add(fft_fill), take);
+                    }
+                    fft_fill += take;
+                }
+                if fft_fill >= spectrum::IQ16_BYTES
+                    && last_frame.elapsed() >= embassy_time::Duration::from_millis(40)
+                {
+                    // SAFETY: as above; the slice is not held across the await
+                    // in any way that lets the copy above run concurrently,
+                    // because this task is the only writer.
+                    let frame = unsafe {
+                        core::slice::from_raw_parts(
+                            core::ptr::addr_of!(FFT_BUF) as *const u8,
+                            fft_fill,
+                        )
+                    };
+                    crate::spectrum_feed::publish_iq16(
+                        frame,
+                        current_hz(),
+                        SAMPLE_RATE_HZ,
+                        false,
+                    )
+                    .await;
+                    last_frame = embassy_time::Instant::now();
+                    fft_fill = 0;
+                } else if fft_fill >= spectrum::IQ16_BYTES {
+                    fft_fill = 0;
                 }
             }
             Err(e) => {

@@ -98,8 +98,24 @@ static READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// without disturbing a 4.8 MB/s stream -- but only because the caller invokes
 /// it a few dozen times a second rather than on every buffer.
 pub async fn publish(iq: &[u8], center_hz: u32, sample_rate_hz: u32, inverted: bool) {
+    publish_inner(iq, center_hz, sample_rate_hz, inverted, false).await
+}
+
+/// Publishes a frame from 16-bit signed I/Q.
+pub async fn publish_iq16(iq: &[u8], center_hz: u32, sample_rate_hz: u32, inverted: bool) {
+    publish_inner(iq, center_hz, sample_rate_hz, inverted, true).await
+}
+
+async fn publish_inner(
+    iq: &[u8],
+    center_hz: u32,
+    sample_rate_hz: u32,
+    inverted: bool,
+    sixteen_bit: bool,
+) {
     crate::faultlog::phase(4);
-    if iq.len() < IQ_BYTES {
+    let needed = if sixteen_bit { spectrum::IQ16_BYTES } else { IQ_BYTES };
+    if iq.len() < needed {
         return;
     }
 
@@ -122,7 +138,11 @@ pub async fn publish(iq: &[u8], center_hz: u32, sample_rate_hz: u32, inverted: b
 
     let started = crate::cycles::now();
     let mut samples = [Complex32::new(0.0, 0.0); FFT_LEN];
-    spectrum::to_complex(iq, window, &mut samples);
+    if sixteen_bit {
+        spectrum::to_complex_iq16(iq, window, &mut samples);
+    } else {
+        spectrum::to_complex(iq, window, &mut samples);
+    }
 
     let mut frame = LATEST.lock().await;
     let next = frame.sequence.wrapping_add(1);
