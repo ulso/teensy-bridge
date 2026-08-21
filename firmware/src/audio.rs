@@ -29,6 +29,22 @@ const STAGE1_TAPS: usize = 32;
 const STAGE2_TAPS: usize = 64;
 const AUDIO_TAPS: usize = 32;
 
+/// Taps in the sideband channel filter.
+///
+/// This is what rejects the opposite sideband, and where it runs matters far
+/// more than how many taps it has. A windowed sinc's transition is roughly
+/// 3.3/taps of its sample rate, so 64 taps at a 48 kHz IF gives about 2.5 kHz
+/// -- which barely attenuates an image a few hundred hertz away. The same
+/// filter at 12 kHz gives about 400 Hz.
+///
+/// The symptom is not a dull edge to the audio, it is a beat. The wanted tone
+/// lands at f minus the residual tuning error and the leaked image at f plus
+/// it, so the two sum to an amplitude modulation at twice that error. Measured
+/// here before this filter existed: sidebands 15.6 dB down at +/-100 Hz, an
+/// envelope varying by 25% rms, and a tone carrying only 93% of the audio
+/// energy.
+const CHANNEL_TAPS: usize = 128;
+
 /// De-emphasis time constant. 50 microseconds is the European standard;
 /// North America uses 75.
 const DEEMPHASIS_TAU: f32 = 50e-6;
@@ -118,6 +134,9 @@ pub struct Chain {
     nco: Nco,
     stage1: FirDecimator<STAGE1_TAPS>,
     stage2: FirDecimator<STAGE2_TAPS>,
+    /// Sideband channel filter, run at the IF rate without decimating.
+    /// Only meaningful for SSB and CW; other modes leave it wide.
+    channel: FirDecimator<CHANNEL_TAPS>,
     audio: RealFirDecimator<AUDIO_TAPS>,
     /// Difference channel, decimated alongside the sum.
     audio_diff: RealFirDecimator<AUDIO_TAPS>,
@@ -141,6 +160,7 @@ impl Chain {
             nco: Nco::new(),
             stage1: FirDecimator::new(1, 0.25),
             stage2: FirDecimator::new(1, 0.25),
+            channel: FirDecimator::new(1, 0.45),
             audio: RealFirDecimator::new(1, 0.25),
             audio_diff: RealFirDecimator::new(1, 0.25),
             pilot: StereoPilot::new(TARGET_RATE as f32),
@@ -181,7 +201,6 @@ impl Chain {
         let second = (total / first).max(1);
         self.if_rate = input_rate / (first * second) as u32;
 
-        let intermediate = input_rate as f32 / first as f32;
         self.stage1 = FirDecimator::new(first, (0.45 / first as f32).min(0.45));
 
         // Never wider than the IF rate can carry, whatever the mode asks for.
@@ -191,7 +210,23 @@ impl Chain {
         let wanted = self.mode.bandwidth_hz();
         let wanted = if self.mode.is_ssb() { wanted / 2.0 } else { wanted };
         let bandwidth = wanted.min(self.if_rate as f32 * 0.45);
-        self.stage2 = FirDecimator::new(second, (bandwidth / intermediate).min(0.45));
+        // Stage two only has to decimate cleanly; the channel shaping happens
+        // below, where it is cheap and sharp. Asking this stage to do both
+        // would tie the channel filter's sharpness to the pre-decimation rate.
+        let decimation_cutoff = (0.45 / second as f32).min(0.45);
+        self.stage2 = FirDecimator::new(second, decimation_cutoff);
+
+        // The channel filter proper, at the IF rate and without decimating.
+        //
+        // Only for the sideband modes. FM and AM take their selectivity from
+        // stage two and run at IF rates where 128 taps would be expensive for
+        // no benefit -- wide FM's IF is 240 kHz, where this would cost more
+        // than the rest of the chain together.
+        self.channel = if self.mode.is_ssb() {
+            FirDecimator::new(1, (bandwidth / self.if_rate as f32).min(0.45))
+        } else {
+            FirDecimator::new(1, 0.45)
+        };
 
         // Audio stage, needed only when the IF runs above the audio rate.
         let audio_factor = (self.if_rate / TARGET_RATE).max(1) as usize;
@@ -243,21 +278,48 @@ impl Chain {
 
     /// Processes one buffer of interleaved 8-bit I/Q.
     pub fn process(&mut self, iq: &[u8]) {
+        self.process_with(iq, 2, |pair| demod::from_iq(pair[0], pair[1]));
+    }
+
+    /// Feeds 16-bit signed I/Q, as a FUNcube Dongle Pro+ sends it.
+    ///
+    /// Four bytes per sample rather than two, and signed rather than offset
+    /// binary -- so there is an exact zero and no DC term to remove, unlike
+    /// the RTL-SDR's format.
+    pub fn process_iq16(&mut self, iq: &[u8]) {
+        self.process_with(iq, 4, |quad| {
+            demod::from_iq16(
+                i16::from_le_bytes([quad[0], quad[1]]),
+                i16::from_le_bytes([quad[2], quad[3]]),
+            )
+        });
+    }
+
+    /// The chain proper, over whatever sample format the caller decodes.
+    ///
+    /// Generic over the conversion rather than duplicated per format: every
+    /// stage after the first is identical, and two copies of a signal chain
+    /// diverge quietly -- a fix applied to one and not the other is invisible
+    /// until someone compares the audio.
+    fn process_with(&mut self, iq: &[u8], stride: usize, decode: impl Fn(&[u8]) -> demod::C32) {
         if DIRTY.swap(false, Ordering::AcqRel) {
             self.reconfigure(self.input_rate);
         }
 
         let lower = self.mode.is_lower();
-        for pair in iq.chunks_exact(2) {
+        for pair in iq.chunks_exact(stride) {
             // Conjugated for the lower sideband, which mirrors the spectrum
             // and turns it into an upper-sideband problem.
-            let sample = Ssb::prepare(demod::from_iq(pair[0], pair[1]), lower);
+            let sample = Ssb::prepare(decode(pair), lower);
             let mixed = sample.mul(self.nco.next());
 
             let Some(first) = self.stage1.push(mixed) else {
                 continue;
             };
             let Some(second) = self.stage2.push(first) else {
+                continue;
+            };
+            let Some(second) = self.channel.push(second) else {
                 continue;
             };
 

@@ -259,6 +259,10 @@ pub async fn stream_iq<const N: u8>(
         iso.endpoint.max_packet_size
     );
 
+    // 192 kHz of 16-bit I/Q. The chain decimates from here.
+    const SAMPLE_RATE_HZ: u32 = 192_000;
+    let mut chain = crate::audio::Chain::new(SAMPLE_RATE_HZ);
+
     let mut buf = [0u8; 4096];
     let mut window = embassy_time::Instant::now();
     let mut window_bytes = 0u32;
@@ -276,6 +280,12 @@ pub async fn stream_iq<const N: u8>(
                 window_bytes = window_bytes.wrapping_add(n as u32);
                 SHORTEST.fetch_min(n as u32, Ordering::Relaxed);
                 LONGEST.fetch_max(n as u32, Ordering::Relaxed);
+                // Only when someone is listening. The chain is not free, and
+                // running it for nobody would spend a fifth of the core on
+                // audio that is thrown away.
+                if crate::audio::is_listening() {
+                    chain.process_iq16(&buf[..n]);
+                }
             }
             Err(e) => {
                 defmt::warn!("funcube: stream read failed: {}", e);
