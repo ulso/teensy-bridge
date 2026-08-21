@@ -334,7 +334,14 @@ pub async fn stream_iq<const N: u8>(
                 // running it for nobody would spend a fifth of the core on
                 // audio that is thrown away.
                 if crate::audio::is_listening() {
+                    // Timed, because this chain has now overrun the processor
+                    // twice -- once when a filter ran for a mode that did not
+                    // need it, once when two all-pass stages ran at the full
+                    // input rate. Both were found after the board hung rather
+                    // than before, which is a poor way to learn it.
+                    let started = crate::cycles::now();
                     chain.process_iq16(&buf[..n]);
+                    crate::cycles::AUDIO.record(started);
                 }
 
                 // Feed the spectrum. Throttled to something a display can

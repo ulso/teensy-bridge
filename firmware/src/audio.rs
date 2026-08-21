@@ -136,7 +136,19 @@ pub struct Chain {
     stage2: FirDecimator<STAGE2_TAPS>,
     /// Sideband channel filter, run at the IF rate without decimating.
     channel: FirDecimator<CHANNEL_TAPS>,
-    /// Whether to run it at all.
+    /// Whether the decimation stages do anything.
+    ///
+    /// A stage with a factor of one and a cutoff at the Nyquist limit is an
+    /// all-pass: it costs every one of its taps and changes nothing. That is
+    /// not a corner case here. Wide FM asks for a 240 kHz IF, and a FUNcube
+    /// delivers 192 kHz, so the decimation works out to one and *both* stages
+    /// become all-pass -- 32 taps and 64 taps evaluated at the full input
+    /// rate, about seventy megaflops spent on nothing. The chain still ran,
+    /// which is why this went unnoticed, until switching stereo on added the
+    /// pilot and the difference channel and the processor ran out.
+    stage1_active: bool,
+    stage2_active: bool,
+    /// Whether to run the channel filter at all.
     ///
     /// Not a wide cutoff for the other modes -- skipped entirely. A filter
     /// with nothing to reject still costs its taps, and this one runs at the
@@ -171,6 +183,8 @@ impl Chain {
             stage2: FirDecimator::new(1, 0.25),
             channel: FirDecimator::new(1, 0.45),
             channel_active: false,
+            stage1_active: false,
+            stage2_active: false,
             audio: RealFirDecimator::new(1, 0.25),
             audio_diff: RealFirDecimator::new(1, 0.25),
             pilot: StereoPilot::new(TARGET_RATE as f32),
@@ -212,6 +226,7 @@ impl Chain {
         self.if_rate = input_rate / (first * second) as u32;
 
         self.stage1 = FirDecimator::new(first, (0.45 / first as f32).min(0.45));
+        self.stage1_active = first > 1;
 
         // Never wider than the IF rate can carry, whatever the mode asks for.
         // Sideband modes filter at *half* the bandwidth: the wanted sideband
@@ -225,6 +240,7 @@ impl Chain {
         // would tie the channel filter's sharpness to the pre-decimation rate.
         let decimation_cutoff = (0.45 / second as f32).min(0.45);
         self.stage2 = FirDecimator::new(second, decimation_cutoff);
+        self.stage2_active = second > 1;
 
         // The channel filter proper, at the IF rate and without decimating.
         //
@@ -322,11 +338,21 @@ impl Chain {
             let sample = Ssb::prepare(decode(pair), lower);
             let mixed = sample.mul(self.nco.next());
 
-            let Some(first) = self.stage1.push(mixed) else {
-                continue;
+            let first = if self.stage1_active {
+                match self.stage1.push(mixed) {
+                    Some(sample) => sample,
+                    None => continue,
+                }
+            } else {
+                mixed
             };
-            let Some(second) = self.stage2.push(first) else {
-                continue;
+            let second = if self.stage2_active {
+                match self.stage2.push(first) {
+                    Some(sample) => sample,
+                    None => continue,
+                }
+            } else {
+                first
             };
             let second = if self.channel_active {
                 match self.channel.push(second) {

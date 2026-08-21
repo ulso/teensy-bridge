@@ -191,15 +191,20 @@ async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error
         "/api/iq" => {
             use core::fmt::Write as _;
             let (packets, rate, shortest, empty) = crate::funcube::stream_stats();
+            // Audio load as parts per thousand of wall time, over whatever
+            // window has elapsed since this was last read.
+            let (cycles, window_ms) = crate::cycles::AUDIO.take();
+            let load = crate::cycles::permille(cycles, window_ms.max(1) as u64);
             let mut body = heapless::String::<256>::new();
             let _ = write!(
                 body,
-                r#"{{"packets":{},"bytesPerSecond":{},"nominal":768000,"percent":{},"shortest":{},"empty":{}}}"#,
+                r#"{{"packets":{},"bytesPerSecond":{},"nominal":768000,"percent":{},"shortest":{},"empty":{},"audioLoadPermille":{}}}"#,
                 packets,
                 rate,
                 rate / 7680,
                 shortest,
-                empty
+                empty,
+                load
             );
             write_response(socket, "application/json", body.as_bytes()).await
         }
