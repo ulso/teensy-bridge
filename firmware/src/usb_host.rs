@@ -93,6 +93,21 @@ static HOST_MEMORY: HostMemory = HostMemory::new();
 #[unsafe(link_section = ".uninit")]
 static STREAM_MEMORY: imxrt_usbh::StreamMemory = imxrt_usbh::StreamMemory::new();
 
+/// Descriptors and buffers for the isochronous stream.
+///
+/// Separate from `STREAM_MEMORY` rather than shared, because the two queue
+/// heads sit in different schedules -- the bulk one in the asynchronous ring,
+/// this one in the periodic frame list -- and a device presenting both would
+/// otherwise have them writing into each other's slots.
+///
+/// In OCRAM. Sixteen kilobytes of ring buffers do not fit in DTCM alongside
+/// everything else -- adding it there overflowed `.bss` by 5,780 bytes -- and
+/// the controller reaches OCRAM by DMA just as well. `.uninit` because it is
+/// zeroed explicitly below; leaving it in `.bss` would have the startup code
+/// clear sixteen kilobytes it does not need to.
+#[unsafe(link_section = ".uninit")]
+static ISO_STREAM_MEMORY: imxrt_usbh::StreamMemory = imxrt_usbh::StreamMemory::new();
+
 /// Zeroes [`STREAM_MEMORY`]. Must run before the controller is given a pointer
 /// into it, and exactly once.
 fn clear_stream_memory() {
@@ -101,6 +116,11 @@ fn clear_stream_memory() {
     unsafe {
         core::ptr::write_bytes(
             core::ptr::addr_of!(STREAM_MEMORY) as *mut u8,
+            0,
+            core::mem::size_of::<imxrt_usbh::StreamMemory>(),
+        );
+        core::ptr::write_bytes(
+            core::ptr::addr_of!(ISO_STREAM_MEMORY) as *mut u8,
             0,
             core::mem::size_of::<imxrt_usbh::StreamMemory>(),
         );
@@ -223,6 +243,8 @@ pub async fn run(
     // nothing else uses it; both statics live for the program.
     clear_stream_memory();
     let mut stream = unsafe { imxrt_usbh::StreamPipe::<2>::new(&STREAM_MEMORY, HOST_MEMORY.stream_qh()) };
+    let mut iso_stream =
+        unsafe { imxrt_usbh::StreamPipe::<2>::new(&ISO_STREAM_MEMORY, HOST_MEMORY.iso_qh()) };
 
     defmt::info!("USB host port powered, waiting for a device");
 
@@ -316,36 +338,43 @@ pub async fn run(
                                                         )
                                                         .await;
 
-                                                        // Does this controller
-                                                        // drive isochronous
-                                                        // through a queue
-                                                        // head? Asked once,
-                                                        // before the tuner
-                                                        // takes over the pipe.
-                                                        if let Some(iso) = cfg.iso_in {
-                                                            crate::funcube::probe_iq(
-                                                                &mut host,
-                                                                &mut pipe,
-                                                                &mut interrupt,
-                                                                endpoint,
-                                                                iso.endpoint,
-                                                                iso.interface,
-                                                                iso.alternate,
-                                                            )
-                                                            .await;
-                                                        }
-
+                                                        // Stream I/Q and serve
+                                                        // tuning together,
+                                                        // until the dongle is
+                                                        // unplugged.
                                                         // Serve tuning until
                                                         // the dongle is
                                                         // unplugged. `select`
                                                         // rather than `join`:
                                                         // removal must cut the
                                                         // session short.
-                                                        embassy_futures::select::select(
-                                                            crate::funcube::serve(&mut interrupt),
-                                                            wait_for_removal(),
-                                                        )
-                                                        .await;
+                                                        match cfg.iso_in {
+                                                            Some(iso) => {
+                                                                embassy_futures::select::select3(
+                                                                    crate::funcube::serve(
+                                                                        &mut interrupt,
+                                                                    ),
+                                                                    crate::funcube::stream_iq(
+                                                                        &mut host,
+                                                                        &mut pipe,
+                                                                        &mut iso_stream,
+                                                                        endpoint,
+                                                                        iso,
+                                                                    ),
+                                                                    wait_for_removal(),
+                                                                )
+                                                                .await;
+                                                            }
+                                                            None => {
+                                                                embassy_futures::select::select(
+                                                                    crate::funcube::serve(
+                                                                        &mut interrupt,
+                                                                    ),
+                                                                    wait_for_removal(),
+                                                                )
+                                                                .await;
+                                                            }
+                                                        }
                                                         crate::funcube::detached();
                                                     }
                                                     None => defmt::warn!(

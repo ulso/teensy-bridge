@@ -141,6 +141,50 @@ impl<const N: u8> StreamPipe<N> {
         self.delivered = 0;
     }
 
+    /// Starts a stream on the periodic schedule.
+    ///
+    /// Same ring, different schedule. `start` alone is not enough for a
+    /// periodic endpoint: `Qh::configure` rewrites the capabilities word, so
+    /// the interrupt schedule mask has to go back afterwards -- and a periodic
+    /// queue head with a zero mask is walked every frame and never executed,
+    /// which looks exactly like a device that has stopped sending.
+    pub fn start_periodic(
+        &mut self,
+        device: Endpoint,
+        endpoint: u8,
+        max_packet_size: u16,
+        s_mask: u32,
+    ) {
+        let qh = self.qh();
+        qh.configure(
+            device.address,
+            endpoint,
+            device.qh_speed(),
+            max_packet_size,
+            false,
+            false,
+            // The descriptor owns the toggle, not the queue head -- the
+            // opposite of every other endpoint type here.
+            //
+            // An isochronous endpoint has no data toggle at all: every packet
+            // is DATA0. A queue head that owns the toggle flips it after each
+            // transfer, so the second packet arrives as DATA0 while the queue
+            // head expects DATA1, and the transfer fails. That is exactly what
+            // happened: one good packet, then `TransferFailed` for ever.
+            //
+            // Taking the toggle from the descriptor, and arming every
+            // descriptor with DATA0, makes each frame expect what the device
+            // actually sends.
+            true,
+        );
+        qh.set_capabilities_mask(s_mask);
+        qh.clean_invalidate();
+
+        self.arm_ring();
+        self.running = true;
+        self.delivered = 0;
+    }
+
     /// Arms every descriptor and hands the chain to the controller.
     fn arm_ring(&mut self) {
         for index in 0..RING_SLOTS {

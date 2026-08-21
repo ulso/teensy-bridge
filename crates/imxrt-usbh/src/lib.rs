@@ -43,6 +43,7 @@ pub use interrupt::{on_interrupt, Shared as InterruptShared, system_errors};
 pub use ring::RingState;
 pub use stream::{StreamMemory, StreamPipe, RING_SLOTS, SLOT_LEN};
 pub use descriptors::{
+    IsoEndpoint,
     class, parse_configuration, transfer_type, ConfigurationInfo, DescriptorIter,
     EndpointDescriptor, InterfaceInfo,
 };

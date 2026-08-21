@@ -170,6 +170,21 @@ async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error
         }
         "/api/status" => write_status(socket).await,
         _ if target.starts_with("/api/funcube") => funcube_api(socket, target).await,
+        "/api/iq" => {
+            use core::fmt::Write as _;
+            let (packets, rate, shortest, empty) = crate::funcube::stream_stats();
+            let mut body = heapless::String::<256>::new();
+            let _ = write!(
+                body,
+                r#"{{"packets":{},"bytesPerSecond":{},"nominal":768000,"percent":{},"shortest":{},"empty":{}}}"#,
+                packets,
+                rate,
+                rate / 7680,
+                shortest,
+                empty
+            );
+            write_response(socket, "application/json", body.as_bytes()).await
+        }
         "/api/ships" => {
             let mut body = heapless::String::<4096>::new();
             crate::ais_rx::to_json(&mut body).await;

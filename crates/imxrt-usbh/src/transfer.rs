@@ -276,6 +276,15 @@ impl HostMemory {
 
     pub const MAX_ISO_LEN: usize = 1024;
 
+    /// The isochronous queue head, for binding a stream to it.
+    ///
+    /// Already linked into the periodic schedule by `init_schedule`; a queue
+    /// head outside the schedule is invisible to the controller, which is a
+    /// quiet failure rather than a loud one.
+    pub fn iso_qh(&'static self) -> &'static UnsafeCell<Qh> {
+        &self.qh[qh_index::ISO].0
+    }
+
     #[allow(clippy::mut_from_ref)]
     fn qtd(&self, index: usize) -> &mut Qtd {
         // SAFETY: as above.

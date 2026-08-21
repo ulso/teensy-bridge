@@ -195,56 +195,101 @@ pub fn detached() {
     CURRENT_HZ.store(0, Ordering::Relaxed);
 }
 
-/// Finds out whether this controller can drive the dongle's I/Q endpoint.
+/// Statistics for the I/Q stream.
+static PACKETS: AtomicU32 = AtomicU32::new(0);
+static BYTES_PER_SECOND: AtomicU32 = AtomicU32::new(0);
+/// Smallest and largest packet seen.
+///
+/// Not a count of packets below `max_packet_size`: this device nominally sends
+/// 780 bytes against a maximum of 792, so that comparison flags every packet
+/// and says nothing. An earlier version did exactly that and made a stream
+/// running at full rate look entirely broken.
+static SHORTEST: AtomicU32 = AtomicU32::new(u32::MAX);
+static LONGEST: AtomicU32 = AtomicU32::new(0);
+static EMPTY_READS: AtomicU32 = AtomicU32::new(0);
+
+pub fn stream_stats() -> (u32, u32, u32, u32) {
+    (
+        PACKETS.load(Ordering::Relaxed),
+        BYTES_PER_SECOND.load(Ordering::Relaxed),
+        {
+            let v = SHORTEST.load(Ordering::Relaxed);
+            if v == u32::MAX { 0 } else { v }
+        },
+        EMPTY_READS.load(Ordering::Relaxed),
+    )
+}
+
+/// Streams I/Q until the dongle is unplugged.
 ///
 /// The streaming endpoint lives on alternate 1 of interface 1; alternate 0 has
-/// no endpoints at all, so the alternate has to be selected before anything
-/// will be sent. Selecting the wrong one gives a device that is configured,
-/// reports no error, and never sends a sample.
-pub async fn probe_iq<const N: u8>(
+/// no endpoints at all, so the alternate has to be selected before anything is
+/// sent. Selecting the wrong one gives a device that is configured, reports no
+/// error, and never sends a sample.
+///
+/// Counters rather than a verdict. Whether a host sustains 768 KB/s is a
+/// quantitative question, and "it seemed to work" is not an answer to it --
+/// on the previous attempt at this, on other hardware, a stream that looked
+/// healthy was losing 5% of its frames and the audio was unusable because of
+/// it.
+pub async fn stream_iq<const N: u8>(
     host: &mut imxrt_usbh::HostController<N>,
     pipe: &mut imxrt_usbh::ControlPipe<N>,
-    interrupt: &mut InterruptPipe<N>,
+    stream: &mut imxrt_usbh::StreamPipe<N>,
     endpoint: Endpoint,
-    iso_in: imxrt_usbh::EndpointDescriptor,
-    interface: u8,
-    alternate: u8,
+    iso: imxrt_usbh::IsoEndpoint,
 ) {
-    if let Err(e) = host.set_interface(pipe, endpoint, interface, alternate).await {
-        defmt::warn!("funcube: SET_INTERFACE {=u8}/{=u8} failed: {}", interface, alternate, e);
+    if let Err(e) = host
+        .set_interface(pipe, endpoint, iso.interface, iso.alternate)
+        .await
+    {
+        defmt::warn!("funcube: SET_INTERFACE failed: {}", e);
         return;
     }
+
+    stream.start_periodic(
+        endpoint,
+        iso.endpoint.number(),
+        iso.endpoint.max_packet_size,
+        imxrt_usbh::periodic::S_MASK_FRAME_START,
+    );
     defmt::info!(
-        "funcube: selected interface {=u8} alternate {=u8}, probing ep {=u8:#04x} for {=u16} bytes",
-        interface,
-        alternate,
-        iso_in.address,
-        iso_in.max_packet_size
+        "funcube: streaming ep {=u8:#04x}, {=u16} bytes per frame",
+        iso.endpoint.address,
+        iso.endpoint.max_packet_size
     );
 
-    // Several attempts: the first frame after selecting an alternate is often
-    // empty while the device starts its converter, and one timeout would be
-    // read as "this cannot work" when it means "not yet".
-    for attempt in 1..=5u32 {
-        match interrupt
-            .iso_probe(endpoint, iso_in, embassy_time::Duration::from_millis(200))
+    let mut buf = [0u8; 4096];
+    let mut window = embassy_time::Instant::now();
+    let mut window_bytes = 0u32;
+
+    loop {
+        match stream
+            .read(&mut buf, embassy_time::Duration::from_millis(100))
             .await
         {
-            Ok(0) => defmt::info!("funcube: iso probe {=u32}: zero-length packet", attempt),
+            Ok(0) => {
+                EMPTY_READS.fetch_add(1, Ordering::Relaxed);
+            }
             Ok(n) => {
-                let mut head = [0u8; 16];
-                interrupt.iso_bytes(&mut head);
-                defmt::info!(
-                    "funcube: iso probe {=u32}: {=usize} bytes: {=[u8]:#04x}",
-                    attempt,
-                    n,
-                    &head[..12]
-                );
+                PACKETS.fetch_add(1, Ordering::Relaxed);
+                window_bytes = window_bytes.wrapping_add(n as u32);
+                SHORTEST.fetch_min(n as u32, Ordering::Relaxed);
+                LONGEST.fetch_max(n as u32, Ordering::Relaxed);
+            }
+            Err(e) => {
+                defmt::warn!("funcube: stream read failed: {}", e);
                 return;
             }
-            Err(e) => defmt::warn!("funcube: iso probe {=u32} failed: {}", attempt, e),
         }
-        embassy_time::Timer::after(embassy_time::Duration::from_millis(20)).await;
+
+        // A closed one-second window rather than a running average: an average
+        // over the whole session hides a stall that has already happened,
+        // which is exactly the failure worth catching.
+        if window.elapsed() >= embassy_time::Duration::from_secs(1) {
+            BYTES_PER_SECOND.store(window_bytes, Ordering::Relaxed);
+            window_bytes = 0;
+            window = embassy_time::Instant::now();
+        }
     }
-    defmt::warn!("funcube: no isochronous data through a queue head; iTDs are needed");
 }
