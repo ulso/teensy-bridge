@@ -93,11 +93,41 @@ pub const IQ16_BYTES: usize = FFT_LEN * 4;
 pub fn to_complex_iq16(iq: &[u8], window: &Window, out: &mut [Complex32; FFT_LEN]) {
     debug_assert!(iq.len() >= IQ16_BYTES);
     const SCALE: f32 = 1.0 / 32768.0;
+
+    // Two passes: find this block's mean, then subtract it.
+    //
+    // A zero-IF receiver puts its local oscillator at the tuned frequency, so
+    // the oscillator leaks into its own mixer and self-mixes to zero hertz.
+    // That, plus whatever offset the amplifiers and converter contribute,
+    // lands as a fixed spike in the middle bin -- always present, unrelated to
+    // any signal, and easily the strongest thing on the display. It is not a
+    // fault to be fixed in the radio; it is a property of the architecture,
+    // removed here.
+    //
+    // Subtracted before windowing, not after: the window tapers the ends of
+    // the block towards zero, so a constant offset becomes the window's own
+    // shape rather than a constant, and subtracting a mean afterwards would
+    // leave that shape behind as spectral leakage.
+    //
+    // The mean of one block rather than a filter carried across blocks. Each
+    // block is independent here, the offset drifts far more slowly than
+    // 40 ms, and a per-block mean cannot go unstable or need a time constant
+    // choosing.
+    let mut sum_re = 0.0f32;
+    let mut sum_im = 0.0f32;
+    for i in 0..FFT_LEN {
+        let at = 4 * i;
+        sum_re += i16::from_le_bytes([iq[at], iq[at + 1]]) as f32;
+        sum_im += i16::from_le_bytes([iq[at + 2], iq[at + 3]]) as f32;
+    }
+    let mean_re = sum_re / FFT_LEN as f32;
+    let mean_im = sum_im / FFT_LEN as f32;
+
     for i in 0..FFT_LEN {
         let w = window.coefficient(i);
         let at = 4 * i;
-        let re = i16::from_le_bytes([iq[at], iq[at + 1]]) as f32 * SCALE;
-        let im = i16::from_le_bytes([iq[at + 2], iq[at + 3]]) as f32 * SCALE;
+        let re = (i16::from_le_bytes([iq[at], iq[at + 1]]) as f32 - mean_re) * SCALE;
+        let im = (i16::from_le_bytes([iq[at + 2], iq[at + 3]]) as f32 - mean_im) * SCALE;
         out[i] = Complex32::new(re * w, im * w);
     }
 }
