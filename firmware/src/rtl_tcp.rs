@@ -267,7 +267,18 @@ async fn idle_pump(
             // ADS-B asks for 2.4 Msps, so this path runs on the way in.
             let rate = rtlsdr::CURRENT_RATE.load(core::sync::atomic::Ordering::Relaxed);
             stream.start(ep, 1, max_packet_size);
-            chain = crate::audio::Chain::new(rate);
+            // Reconfigured in place, never rebuilt. `Chain` is seventeen
+            // kilobytes, and `chain = Chain::new(rate)` has to construct the
+            // replacement before it can drop the old one, so the assignment
+            // briefly costs thirty-five kilobytes of a forty-eight kilobyte
+            // stack. That fit until a 128-tap channel filter was added, and
+            // then it silently stopped fitting: the overflow took out the
+            // fault handler's own working space, so the board reset with no
+            // fault message, no network, and nothing in the log -- which read
+            // as a USB host failure and cost a day of bisecting the wrong
+            // thing. `reconfigure` also keeps the selected mode, which
+            // rebuilding would have reset to NFM.
+            chain.reconfigure(rate);
             adsb = crate::adsb_rx::Receiver::new_after(adsb, rate);
             ais = crate::ais_rx::Receiver::new_after(ais, rate);
         }
@@ -519,7 +530,18 @@ async fn serve(
             // so the ring and everything derived from the rate is rebuilt.
             let rate = rtlsdr::CURRENT_RATE.load(core::sync::atomic::Ordering::Relaxed);
             stream.start(ep, 1, max_packet_size);
-            chain = crate::audio::Chain::new(rate);
+            // Reconfigured in place, never rebuilt. `Chain` is seventeen
+            // kilobytes, and `chain = Chain::new(rate)` has to construct the
+            // replacement before it can drop the old one, so the assignment
+            // briefly costs thirty-five kilobytes of a forty-eight kilobyte
+            // stack. That fit until a 128-tap channel filter was added, and
+            // then it silently stopped fitting: the overflow took out the
+            // fault handler's own working space, so the board reset with no
+            // fault message, no network, and nothing in the log -- which read
+            // as a USB host failure and cost a day of bisecting the wrong
+            // thing. `reconfigure` also keeps the selected mode, which
+            // rebuilding would have reset to NFM.
+            chain.reconfigure(rate);
         }
 
         let inverted = tuner.as_ref().is_some_and(|t| t.spectrum_inverted());
