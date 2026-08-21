@@ -55,9 +55,56 @@ portable-atomic = { version = "1", features = ["critical-section"] }
 embedded-io-async.workspace = true
 
 [features]
-default = ["board-t41"]
+# Which radio this build drives.
+#
+# One board, one radio -- two boards behind a hub if you want both. The two
+# want different things from the host controller: the FUNcube's useful
+# endpoints are all periodic, an isochronous I/Q stream and an interrupt pair
+# for tuning, while the RTL-SDR's are all bulk. Settling it at build time keeps
+# the FUNcube's driver out of a build that will never talk to one.
+#
+# It does not yet keep the periodic *schedule* out -- see the note on
+# `rtl-sdr` below, which is a bug and not a design.
+#
+# This split fixes nothing on its own, and an earlier version of this comment
+# claimed otherwise: it said carrying the unused periodic schedule was what
+# made the RTL-SDR path fault. It was not. That fault was a stack overflow in
+# the audio chain, and the periodic build was measured innocent on hardware
+# before the real cause was found.
+#
+# The RTL-SDR is the default: it is the build verified end to end on hardware.
+# The FUNcube is the better companion for a phone, drawing roughly a third of
+# the current and receiving rather better, so it is worth asking for --
+# `--features funcube`, which wins over `rtl-sdr` where they differ, so the
+# plain form works without `--no-default-features`.
+default = ["board-t41", "rtl-sdr"]
 board-t41 = []
 board-t40 = []
+funcube = ["imxrt-usbh/periodic"]
+
+# Enables the periodic schedule too, which an RTL-SDR does not use and should
+# not need: its endpoints are all bulk.
+#
+# It is here because building it out does not currently work. With
+# `imxrt-usbh/periodic` off, the firmware boots, enumerates the dongle, brings
+# the tuner up and opens port 1234, and then takes an imprecise bus fault --
+# `cfsr=0x00000400`, `far=0`, attributed to the host interrupt -- about two
+# seconds in, and reboots into the same loop. The same tree with the periodic
+# schedule compiled in drives the same dongle at a sustained 4.07 MB/s.
+#
+# The cause is not the periodic schedule itself, which is never enabled in that
+# build: `enable_periodic` is called only from the FUNcube path. Ruled out so
+# far: `HostMemory` losing its 4 KiB alignment (forcing it back changes
+# nothing), cache-line sharing between DMA structures (every wrapper is
+# `align(32)`, so they cannot share), qTD page crossing (`set_buffer` fills all
+# five pointers correctly), and the queue-head ring itself (identical in both
+# builds). Because the fault is imprecise, the reported context is the write
+# buffer draining rather than the offending store, so the ISR it is blamed on
+# is almost certainly innocent.
+#
+# Until that is understood, the default build is the configuration that has
+# been verified on hardware rather than the one that is merely tidier.
+rtl-sdr = ["imxrt-usbh/periodic"]
 
 [build-dependencies]
 imxrt-rt = { version = "0.1.4", features = ["device"] }

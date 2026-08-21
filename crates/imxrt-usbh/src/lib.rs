@@ -49,9 +49,13 @@ pub use descriptors::{
 };
 pub use regs::PortSpeed;
 pub use transfer::{
-    descriptor_type, disable_periodic, enable_periodic, init_schedule, request, BulkPipe,
-    ControlPipe, Endpoint, HostMemory,
+    descriptor_type, init_schedule, request, BulkPipe, ControlPipe, Endpoint, HostMemory,
     InterruptPipe,
+};
+#[cfg(feature = "periodic")]
+pub use transfer::{disable_periodic, enable_periodic};
+#[allow(unused_imports)]
+pub use transfer::{
     SetupPacket,
 };
 
@@ -246,6 +250,7 @@ impl<const N: u8> HostController<N> {
         // the companion-controller fields say which this is, and HCCPARAMS
         // reports whether the frame list length is programmable -- both are
         // cheaper to read than to infer.
+        #[cfg(feature = "defmt")]
         defmt::info!(
             "host caps: HCSPARAMS={=u32:#010x} HCCPARAMS={=u32:#010x} HWHOST={=u32:#010x} ID={=u32:#010x}",
             usb.HCSPARAMS.read(),

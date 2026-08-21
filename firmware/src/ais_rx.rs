@@ -325,9 +325,9 @@ pub async fn to_json(out: &mut heapless::String<4096>) {
         }
         if let (Some(lat), Some(lon)) = (ship.latitude, ship.longitude) {
             let _ = out.push_str(r#","lat":"#);
-            crate::adsb_rx::write_fixed5(out, lat);
+            crate::json::write_fixed5(out, lat);
             let _ = out.push_str(r#","lon":"#);
-            crate::adsb_rx::write_fixed5(out, lon);
+            crate::json::write_fixed5(out, lon);
         }
         if let Some(v) = ship.speed_kt {
             // Tenths of a knot, without dragging in float formatting.

@@ -232,6 +232,7 @@ mod diag;
 mod funcube;
 mod faultlog;
 mod http;
+mod json;
 mod rtl_tcp;
 mod rtlsdr;
 mod spectrum_feed;

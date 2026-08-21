@@ -26,6 +26,10 @@
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
+// Only the tuning calls below take these, and they are all gated: an
+// RTL-SDR build keeps the status and request helpers in this module -- the
+// web interface asks for them either way -- but none of the USB plumbing.
+#[cfg(feature = "funcube")]
 use imxrt_usbh::{Endpoint, EndpointDescriptor, InterruptPipe};
 use portable_atomic::{AtomicU32, Ordering};
 
@@ -45,6 +49,7 @@ pub fn is_funcube(vendor: u16, product: u16) -> bool {
 }
 
 /// One command out, one reply in.
+#[cfg(feature = "funcube")]
 async fn exchange<const N: u8>(
     interrupt: &mut InterruptPipe<N>,
     report: &[u8; fcd::REPORT_LEN],
@@ -59,6 +64,7 @@ async fn exchange<const N: u8>(
 /// The identity check is not decoration: a dongle sitting in its bootloader
 /// answers `BL_QUERY` perfectly well and silently ignores every tuning
 /// command, so "it responded" is not the same as "it is ready".
+#[cfg(feature = "funcube")]
 pub async fn query<const N: u8>(
     interrupt: &mut InterruptPipe<N>,
     device: Endpoint,
@@ -138,6 +144,7 @@ pub async fn query<const N: u8>(
 /// the tuned frequency, but if it does not, the wanted signal sits outside
 /// the passband and arrives attenuated -- a receiver that tunes correctly and
 /// hears less than it should, with nothing in its behaviour to say why.
+#[cfg(feature = "funcube")]
 pub async fn rf_filter<const N: u8>(interrupt: &mut InterruptPipe<N>) -> Option<u8> {
     let mut reply = [0u8; fcd::REPORT_LEN];
     let n = exchange(interrupt, &fcd::query(fcd::command::GET_RF_FILTER), &mut reply)
@@ -151,6 +158,7 @@ pub async fn rf_filter<const N: u8>(interrupt: &mut InterruptPipe<N>) -> Option<
 /// Reads back rather than assuming: the synthesiser rounds to what it can
 /// actually produce, so echoing the request back would claim an accuracy the
 /// hardware does not have.
+#[cfg(feature = "funcube")]
 pub async fn tune<const N: u8>(
     interrupt: &mut InterruptPipe<N>,
     hz: u32,
@@ -255,6 +263,7 @@ async fn request(what: Request) -> Option<u32> {
 /// Serves tuning requests for as long as the dongle is present.
 ///
 /// Never returns; the caller races it against device removal.
+#[cfg(feature = "funcube")]
 pub async fn serve<const N: u8>(interrupt: &mut InterruptPipe<N>) -> ! {
     READY.store(1, Ordering::Relaxed);
     loop {
@@ -397,6 +406,7 @@ pub fn stream_stats() -> (u32, u32, u32, u32) {
 /// on the previous attempt at this, on other hardware, a stream that looked
 /// healthy was losing 5% of its frames and the audio was unusable because of
 /// it.
+#[cfg(feature = "funcube")]
 pub async fn stream_iq<const N: u8>(
     host: &mut imxrt_usbh::HostController<N>,
     pipe: &mut imxrt_usbh::ControlPipe<N>,

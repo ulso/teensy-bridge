@@ -216,16 +216,6 @@ pub async fn expire(now_ms: u64) {
 /// of left. Five decimals is about a metre, far finer than ADS-B reports.
 ///
 /// The sign is written separately because a value between -1 and 0 has an
-/// integer part of zero, and printing that alone loses the minus.
-pub fn write_fixed5(out: &mut heapless::String<4096>, value: f32) {
-    use core::fmt::Write;
-    let scaled = (value * 100_000.0) as i32;
-    if scaled < 0 {
-        let _ = out.push('-');
-    }
-    let magnitude = scaled.unsigned_abs();
-    let _ = write!(out, "{}.{:05}", magnitude / 100_000, magnitude % 100_000);
-}
 
 /// Renders the aircraft as JSON.
 ///
@@ -257,9 +247,9 @@ pub async fn to_json(out: &mut heapless::String<4096>) {
         }
         if let (Some(lat), Some(lon)) = (a.latitude, a.longitude) {
             let _ = out.push_str(r#","lat":"#);
-            write_fixed5(out, lat);
+            crate::json::write_fixed5(out, lat);
             let _ = out.push_str(r#","lon":"#);
-            write_fixed5(out, lon);
+            crate::json::write_fixed5(out, lon);
         }
         if let Some(v) = a.ground_speed_kt {
             let _ = write!(out, r#","speed":{}"#, v as i32);

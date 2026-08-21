@@ -16,3 +16,12 @@ defmt = { workspace = true, optional = true }
 
 [features]
 defmt = ["dep:defmt"]
+
+# The EHCI periodic schedule: interrupt and isochronous transfers.
+#
+# Off by default. Building it in adds three queue heads and a 4 KiB-aligned
+# isochronous buffer to the schedule memory in DTCM, which is the scarcest
+# region on this part, and a build with no periodic device to drive gains
+# nothing for them. A device whose endpoints are all bulk -- an RTL-SDR, say --
+# never touches any of it.
+periodic = []

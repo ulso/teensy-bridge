@@ -12,7 +12,6 @@ use embassy_sync::mutex::Mutex;
 use imxrt_ral as ral;
 use imxrt_usbh::{
     class, init_schedule, parse_configuration, BulkPipe, ControlPipe, DeviceInfo, Endpoint,
-    InterruptPipe,
     HostController, HostMemory, PortSpeed, PortState,
 };
 
@@ -105,6 +104,7 @@ static STREAM_MEMORY: imxrt_usbh::StreamMemory = imxrt_usbh::StreamMemory::new()
 /// the controller reaches OCRAM by DMA just as well. `.uninit` because it is
 /// zeroed explicitly below; leaving it in `.bss` would have the startup code
 /// clear sixteen kilobytes it does not need to.
+#[cfg(feature = "funcube")]
 #[unsafe(link_section = ".uninit")]
 static ISO_STREAM_MEMORY: imxrt_usbh::StreamMemory = imxrt_usbh::StreamMemory::new();
 
@@ -119,6 +119,7 @@ fn clear_stream_memory() {
             0,
             core::mem::size_of::<imxrt_usbh::StreamMemory>(),
         );
+        #[cfg(feature = "funcube")]
         core::ptr::write_bytes(
             core::ptr::addr_of!(ISO_STREAM_MEMORY) as *mut u8,
             0,
@@ -183,7 +184,30 @@ pub async fn run(
     // up before the USB cable has even enumerated, so gating on it does
     // nothing at all -- which is exactly the mistake that made this look
     // fixed once and then come back.
-    // Silence the host controller *before* waiting for anything.
+    // Wait for the link before touching the host controller at all.
+    //
+    // Enumeration polls, and doing that while the computer is still
+    // configuring the CDC-NCM interface competes for the executor at exactly
+    // the wrong moment. Starting the controller earlier was tried, to stop a
+    // previous session's schedule running through boot, and made things
+    // measurably worse -- it also starts the host interrupt before the rest
+    // of the system is up.
+    //
+    // Bounded rather than unconditional: if the link never comes up the host
+    // side must still run, or a network problem would hide the USB host
+    // entirely and make it impossible to debug either.
+    match embassy_time::with_timeout(
+        embassy_time::Duration::from_secs(15),
+        stack.wait_link_up(),
+    )
+    .await
+    {
+        Ok(()) => defmt::info!("bridge link up, starting USB host"),
+        Err(_) => defmt::warn!("bridge link not up after 15s, starting USB host anyway"),
+    }
+    embassy_time::Timer::after(embassy_time::Duration::from_millis(500)).await;
+
+    // Bring the host controller up, which also stops and resets it.
     //
     // This used to happen after the link came up, and that was the bug. A
     // software reset -- which is what the link watchdog and the bootloader
@@ -227,31 +251,13 @@ pub async fn run(
         core::future::pending::<()>().await;
     }
 
-    // Now wait for the link, before polling the port.
-    //
-    // The original reason for this wait still holds: enumeration polls, and
-    // doing that while the computer is still configuring the CDC-NCM
-    // interface competes for the executor at exactly the wrong moment. What
-    // changed is that the controller is already silent by the time we get
-    // here, so waiting no longer means leaving a previous session's schedule
-    // running.
-    //
-    // Bounded rather than unconditional: if the link never comes up the host
-    // side must still run, or a network problem would hide the USB host
-    // entirely and make it impossible to debug either.
-    match embassy_time::with_timeout(
-        embassy_time::Duration::from_secs(15),
-        stack.wait_link_up(),
-    )
-    .await
-    {
-        Ok(()) => defmt::info!("bridge link up, starting USB host"),
-        Err(_) => defmt::warn!("bridge link not up after 15s, starting USB host anyway"),
-    }
-    embassy_time::Timer::after(embassy_time::Duration::from_millis(500)).await;
-
     // Builds the control -> bulk IN -> bulk OUT ring and enables the
     // asynchronous schedule.
+    // `interrupt` drives the FUNcube's tuning endpoints and has no user in an
+    // RTL-SDR build, whose device has no periodic endpoints at all. The pipe
+    // is still built: it costs nothing but a binding, and returning a
+    // different shape per feature would push the split into every caller.
+    #[cfg_attr(not(feature = "funcube"), allow(unused_variables, unused_mut))]
     let (mut pipe, mut bulk, mut interrupt) = init_schedule::<2>(&HOST_MEMORY);
 
     // Completion interrupts, enabled before enumeration rather than only for
@@ -274,6 +280,7 @@ pub async fn run(
     // nothing else uses it; both statics live for the program.
     clear_stream_memory();
     let mut stream = unsafe { imxrt_usbh::StreamPipe::<2>::new(&STREAM_MEMORY, HOST_MEMORY.stream_qh()) };
+    #[cfg(feature = "funcube")]
     let mut iso_stream =
         unsafe { imxrt_usbh::StreamPipe::<2>::new(&ISO_STREAM_MEMORY, HOST_MEMORY.iso_qh()) };
 
@@ -352,6 +359,18 @@ pub async fn run(
                                                 info.vendor_id,
                                                 info.product_id,
                                             ) {
+                                                // Recognised in either build;
+                                                // driven only where the
+                                                // periodic schedule was
+                                                // compiled in.
+                                                #[cfg(not(feature = "funcube"))]
+                                                defmt::warn!(
+                                                    "a FUNcube is attached, but this is an \
+                                                     RTL-SDR build -- reflash with \
+                                                     --features funcube"
+                                                );
+                                                #[cfg(feature = "funcube")]
+                                                {
                                                 // Interface 2 is the HID one,
                                                 // per the descriptors this
                                                 // device reports.
@@ -424,6 +443,7 @@ pub async fn run(
                                                     None => defmt::warn!(
                                                         "funcube: no HID interface with interrupt endpoints"
                                                     ),
+                                                }
                                                 }
                                             } else if crate::rtlsdr::is_rtlsdr(
                                                 info.vendor_id,

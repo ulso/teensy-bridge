@@ -14,6 +14,17 @@ CARGO_ARGS=("--release")
 if [[ "${1:-}" == "--debug" ]]; then
     PROFILE_DIR="debug"
     CARGO_ARGS=()
+    shift
+fi
+
+# Which radio to build for. The default is the RTL-SDR; pass --funcube for the
+# other. One board drives one radio -- see the feature comments in
+# firmware/Cargo.toml for why this is settled at build time.
+if [[ "${1:-}" == "--funcube" ]]; then
+    CARGO_ARGS+=("--features" "funcube")
+    echo "building for FUNcube"
+else
+    echo "building for RTL-SDR (pass --funcube for the other)"
 fi
 
 cd "$(dirname "$0")"

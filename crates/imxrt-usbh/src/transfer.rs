@@ -130,7 +130,7 @@ pub struct HostMemory {
     /// buffers so that schedule construction stays in one place -- a queue
     /// head that is not in the ring is invisible to the controller, and that
     /// is a quiet failure rather than a loud one.
-    qh: [AlignedQh; 7],
+    qh: [AlignedQh; QH_COUNT],
     /// SETUP, DATA and STATUS stages of one control transfer.
     qtds: [AlignedQtd; 3],
     /// One descriptor each for bulk IN and bulk OUT.
@@ -145,15 +145,30 @@ pub struct HostMemory {
     /// endpoint is polled continuously while a bulk transfer is in flight;
     /// sharing a descriptor would mean one clobbering the other's overlay
     /// mid-transaction.
+    #[cfg(feature = "periodic")]
     int_qtds: [AlignedQtd; 2],
+    #[cfg(feature = "periodic")]
     int_buffers: [AlignedBuffer; 2],
     /// One descriptor and a full-size buffer for the isochronous endpoint.
+    ///
     /// A full-speed isochronous packet runs to 1023 bytes, and the FUNcube
     /// asks for 792, so the 512-byte bounce buffers above will not do.
+    #[cfg(feature = "periodic")]
     iso_qtd: AlignedQtd,
+    #[cfg(feature = "periodic")]
     iso_buffer: AlignedIsoBuffer,
 }
 
+/// Queue heads in the schedule memory.
+///
+/// Four for the asynchronous ring -- control, bulk IN, bulk OUT, stream --
+/// plus three for the periodic schedule when it is built in.
+#[cfg(feature = "periodic")]
+const QH_COUNT: usize = 7;
+#[cfg(not(feature = "periodic"))]
+const QH_COUNT: usize = 4;
+
+#[cfg(feature = "periodic")]
 #[repr(C, align(4096))]
 struct AlignedIsoBuffer(UnsafeCell<[u8; 1024]>);
 
@@ -166,9 +181,12 @@ mod qh_index {
     /// The two periodic heads. These are *not* in the asynchronous ring: they
     /// are reached from the frame list instead, and linking them into both
     /// would let the controller execute the same queue head twice per frame.
+    #[cfg(feature = "periodic")]
     pub const INT_IN: usize = 4;
+    #[cfg(feature = "periodic")]
     pub const INT_OUT: usize = 5;
     /// The isochronous head, also periodic.
+    #[cfg(feature = "periodic")]
     pub const ISO: usize = 6;
 }
 
@@ -192,7 +210,7 @@ impl Default for HostMemory {
 impl HostMemory {
     pub const fn new() -> Self {
         Self {
-            qh: [const { AlignedQh(UnsafeCell::new(Qh::new())) }; 7],
+            qh: [const { AlignedQh(UnsafeCell::new(Qh::new())) }; QH_COUNT],
             qtds: [
                 AlignedQtd(UnsafeCell::new(Qtd::new())),
                 AlignedQtd(UnsafeCell::new(Qtd::new())),
@@ -207,15 +225,19 @@ impl HostMemory {
                 AlignedBuffer(UnsafeCell::new([0; 512])),
                 AlignedBuffer(UnsafeCell::new([0; 512])),
             ],
+            #[cfg(feature = "periodic")]
             int_qtds: [
                 AlignedQtd(UnsafeCell::new(Qtd::new())),
                 AlignedQtd(UnsafeCell::new(Qtd::new())),
             ],
+            #[cfg(feature = "periodic")]
             int_buffers: [
                 AlignedBuffer(UnsafeCell::new([0; 512])),
                 AlignedBuffer(UnsafeCell::new([0; 512])),
             ],
+            #[cfg(feature = "periodic")]
             iso_qtd: AlignedQtd(UnsafeCell::new(Qtd::new())),
+            #[cfg(feature = "periodic")]
             iso_buffer: AlignedIsoBuffer(UnsafeCell::new([0; 1024])),
         }
     }
@@ -255,21 +277,25 @@ impl HostMemory {
     }
 
     #[allow(clippy::mut_from_ref)]
+    #[cfg(feature = "periodic")]
     fn int_qtd(&self, index: usize) -> &mut Qtd {
         // SAFETY: exclusive by ownership -- see the Sync note above.
         unsafe { &mut *self.int_qtds[index].0.get() }
     }
 
+    #[cfg(feature = "periodic")]
     fn int_buffer_ptr(&self, index: usize) -> *mut u8 {
         self.int_buffers[index].0.get() as *mut u8
     }
 
     #[allow(clippy::mut_from_ref)]
+    #[cfg(feature = "periodic")]
     fn iso_qtd(&self) -> &mut Qtd {
         // SAFETY: exclusive by ownership -- see the Sync note above.
         unsafe { &mut *self.iso_qtd.0.get() }
     }
 
+    #[cfg(feature = "periodic")]
     fn iso_buffer_ptr(&self) -> *mut u8 {
         self.iso_buffer.0.get() as *mut u8
     }
@@ -281,6 +307,7 @@ impl HostMemory {
     /// Already linked into the periodic schedule by `init_schedule`; a queue
     /// head outside the schedule is invisible to the controller, which is a
     /// quiet failure rather than a loud one.
+    #[cfg(feature = "periodic")]
     pub fn iso_qh(&'static self) -> &'static UnsafeCell<Qh> {
         &self.qh[qh_index::ISO].0
     }
@@ -341,32 +368,36 @@ pub fn init_schedule<const N: u8>(
     usb.ASYNCLISTADDR
         .write(mem.qh_at(qh_index::CONTROL) as *const Qh as u32);
 
-    // The periodic schedule. Both interrupt heads are linked into every frame
-    // and left unconfigured; a queue head whose overlay holds no active
-    // descriptor is walked and skipped, so it is safe to install them before a
-    // device is known and configure them afterwards.
-    //
-    // Chained to each other rather than given separate frame-list entries:
-    // each entry holds one pointer, and the controller follows horizontal
-    // links from there.
-    mem.qh_at(qh_index::INT_IN)
-        .set_next_qh(mem.qh_at(qh_index::INT_OUT) as *const Qh);
-    mem.qh_at(qh_index::INT_OUT)
-        .set_next_qh(mem.qh_at(qh_index::ISO) as *const Qh);
-    mem.qh_at(qh_index::ISO).set_terminate_link();
-    for index in [qh_index::INT_IN, qh_index::INT_OUT, qh_index::ISO] {
-        mem.qh_at(index).clean_invalidate();
+    #[cfg(feature = "periodic")]
+    {
+        // The periodic schedule. Both interrupt heads are linked into every frame
+        // and left unconfigured; a queue head whose overlay holds no active
+        // descriptor is walked and skipped, so it is safe to install them before a
+        // device is known and configure them afterwards.
+        //
+        // Chained to each other rather than given separate frame-list entries:
+        // each entry holds one pointer, and the controller follows horizontal
+        // links from there.
+        mem.qh_at(qh_index::INT_IN)
+            .set_next_qh(mem.qh_at(qh_index::INT_OUT) as *const Qh);
+        mem.qh_at(qh_index::INT_OUT)
+            .set_next_qh(mem.qh_at(qh_index::ISO) as *const Qh);
+        mem.qh_at(qh_index::ISO).set_terminate_link();
+        for index in [qh_index::INT_IN, qh_index::INT_OUT, qh_index::ISO] {
+            mem.qh_at(index).clean_invalidate();
+        }
+        let base = crate::periodic::install(
+            &FRAME_LIST,
+            &[(mem.qh_at(qh_index::INT_IN) as *const Qh, 1)],
+        );
+        // `PERIODICLISTBASE` in host mode. The RAL names this register
+        // `DEVICEADDR` because the same offset is the device address in device
+        // mode -- the i.MX RT core is one block that changes meaning wholesale
+        // with `USBMODE`. Writing what looks like a device address here is
+        // correct and is the sort of thing worth saying out loud.
+        usb.DEVICEADDR.write(base);
+
     }
-    let base = crate::periodic::install(
-        &FRAME_LIST,
-        &[(mem.qh_at(qh_index::INT_IN) as *const Qh, 1)],
-    );
-    // `PERIODICLISTBASE` in host mode. The RAL names this register
-    // `DEVICEADDR` because the same offset is the device address in device
-    // mode -- the i.MX RT core is one block that changes meaning wholesale
-    // with `USBMODE`. Writing what looks like a device address here is
-    // correct and is the sort of thing worth saying out loud.
-    usb.DEVICEADDR.write(base);
 
     // The asynchronous schedule always; the periodic one only when something
     // needs it -- see `enable_periodic`.
@@ -885,6 +916,7 @@ pub struct InterruptPipe<const N: u8> {
     configured: bool,
 }
 
+#[cfg(feature = "periodic")]
 impl<const N: u8> InterruptPipe<N> {
     /// Points the interrupt queue heads at a device's endpoints.
     ///
@@ -1003,6 +1035,7 @@ impl<const N: u8> InterruptPipe<N> {
     }
 }
 
+#[cfg(feature = "periodic")]
 impl<const N: u8> InterruptPipe<N> {
     /// Points the isochronous queue head at an endpoint and posts one IN.
     ///
@@ -1083,12 +1116,14 @@ impl<const N: u8> InterruptPipe<N> {
 /// host interrupt and a board that rebooted every couple of seconds. Enabling
 /// it only when there is something to schedule is both the fix and the more
 /// honest description of what it is for.
+#[cfg(feature = "periodic")]
 pub fn enable_periodic<const N: u8>() {
     let usb = crate::regs_usb::<N>();
     usb.USBCMD.write(usb.USBCMD.read() | usbcmd::PSE);
 }
 
 /// Stops the periodic schedule, for when the device that needed it is gone.
+#[cfg(feature = "periodic")]
 pub fn disable_periodic<const N: u8>() {
     let usb = crate::regs_usb::<N>();
     usb.USBCMD.write(usb.USBCMD.read() & !usbcmd::PSE);
