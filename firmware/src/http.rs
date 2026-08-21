@@ -577,7 +577,9 @@ async fn stream_audio(
         // rate through the decimation and rarely lands on exactly 48 kHz.
         // Header carries the rate and whether the pilot is locked, so the
         // page can say "stereo" truthfully rather than reporting what was
-        // asked for.
+        // asked for -- plus the squelch state, which rides in the three bytes
+        // the stereo flag was wasting as a `u32`. Read as bytes on both sides
+        // now, so adding the next flag costs nothing.
         let payload = 8 + block.samples.len() * 2;
         let mut out = [0u8; 12 + crate::audio::BLOCK * 4];
         out[0] = 0x82;
@@ -585,7 +587,13 @@ async fn stream_audio(
         out[2] = (payload >> 8) as u8;
         out[3] = payload as u8;
         out[4..8].copy_from_slice(&block.rate_hz.to_le_bytes());
-        out[8..12].copy_from_slice(&(block.stereo as u32).to_le_bytes());
+        out[8] = block.stereo as u8;
+        // Sampled here rather than carried in the block: this drives a meter,
+        // and a meter wants the current value, not the one from whenever this
+        // block happened to be demodulated.
+        out[9] = crate::audio::squelch_open() as u8;
+        out[10] = crate::audio::squelch_level();
+        out[11] = 0;
         for (i, sample) in block.samples.iter().enumerate() {
             let at = 12 + i * 2;
             out[at..at + 2].copy_from_slice(&sample.to_le_bytes());
@@ -750,6 +758,15 @@ fn handle_command(payload: &[u8]) {
     }
     if let Some(value) = text.strip_prefix('s') {
         crate::audio::set_stereo(value.trim() != "0");
+        return;
+    }
+    if let Some(value) = text.strip_prefix('q') {
+        // Squelch threshold, 0 (open) to 100. Narrow FM only -- see the note
+        // on `NoiseSquelch`.
+        if let Ok(threshold) = value.trim().parse::<u8>() {
+            crate::audio::set_squelch(threshold.min(100));
+            defmt::info!("web: squelch {=u8}", threshold.min(100));
+        }
         return;
     }
     if let Some(name) = text.strip_prefix('m') {

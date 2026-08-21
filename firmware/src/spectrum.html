@@ -103,6 +103,9 @@
   <span class="tag" id="stereostate">—</span>
   <label for="vol">vol</label>
   <input id="vol" type="range" min="0" max="100" value="70" style="width:110px">
+  <label id="sqlabel" for="sq" style="display:none">squelch</label>
+  <input id="sq" type="range" min="0" max="100" value="0" style="width:110px;display:none">
+  <span class="tag" id="sqstate" style="display:none">off</span>
   <span class="tag">offset <b id="offset">0 Hz</b></span>
   <span id="hint">shift-click the spectrum to listen off-centre</span>
 </div>
@@ -586,7 +589,38 @@ function sendMode() {
   if (audioWs && audioWs.readyState === 1) audioWs.send('m' + m);
   if (socket && socket.readyState === 1) socket.send('m' + m);
 }
-el('mode').onchange = sendMode;
+el('mode').onchange = () => { sendMode(); showSquelch(); };
+
+// Squelch, for narrow FM only.
+//
+// Hidden in the other modes rather than disabled, because it does nothing in
+// them: it gates on the hiss a frequency discriminator makes when no carrier
+// is holding it quiet, and AM and sideband have no such measurement. Broadcast
+// FM has one but never needs it -- the carrier is always there.
+function showSquelch() {
+  const on = el('mode').value === 'nfm';
+  for (const id of ['sqlabel', 'sq', 'sqstate']) {
+    el(id).style.display = on ? '' : 'none';
+  }
+}
+
+function sendSquelch() {
+  const v = el('sq').value;
+  if (audioWs && audioWs.readyState === 1) audioWs.send('q' + v);
+  if (v === '0') el('sqstate').textContent = 'off';
+}
+el('sq').oninput = sendSquelch;
+
+// The reading is the measured noise, not the threshold, so the control can be
+// set by looking rather than by guessing: park on an empty channel to see
+// where the noise sits, then on a signal to see where it falls to, and put the
+// threshold between the two.
+function updateSquelch(open, level) {
+  if (el('sq').value === '0') { el('sqstate').textContent = 'off'; return; }
+  el('sqstate').textContent = (open ? 'open' : 'closed') + ' · noise ' + level;
+  el('sqstate').style.opacity = open ? '1' : '0.55';
+}
+showSquelch();
 el('vol').oninput = () => { if (gain) gain.gain.value = el('vol').value / 100; };
 // The low-noise amplifier, on dongles that have one to switch.
 //
@@ -634,12 +668,18 @@ function startAudio() {
     el('listen').textContent = '■ Stop';
     sendMode();
     audioWs.send('s' + (el('stereo').checked ? 1 : 0));
+    // The board comes up with the squelch open; push whatever the slider says
+    // so a reconnect does not silently drop the setting.
+    sendSquelch();
     el('note').textContent = 'listening';
   };
   audioWs.onmessage = ev => {
     const view = new DataView(ev.data);
     const rate = view.getUint32(0, true);
-    const locked = view.getUint32(4, true) !== 0;
+    const locked = view.getUint8(4) !== 0;
+    const squelchOpen = view.getUint8(5) !== 0;
+    const squelchLevel = view.getUint8(6);
+    updateSquelch(squelchOpen, squelchLevel);
     // Always two interleaved channels; a mono source sends the same value to
     // both, so the format never changes mid-stream.
     const n = (ev.data.byteLength - 8) / 4;

@@ -398,6 +398,156 @@ impl Deemphasis {
     }
 }
 
+/// Noise-operated squelch for narrow FM.
+///
+/// # What it measures
+///
+/// Not signal strength. A frequency discriminator fed noise produces a hiss
+/// whose power rises with frequency, and a carrier suppresses it -- the
+/// stronger the carrier, the quieter the discriminator gets. So the useful
+/// measurement is the *noise above the audio band*: loud there means no
+/// signal, quiet there means someone is transmitting. That is why this works
+/// on a weak-but-clean signal where a strength-based gate would still be shut,
+/// and why it needs no reference level for the antenna or the gain setting.
+///
+/// The band above the audio is measured with two cascaded one-pole high-passes
+/// and a rectifier. Two poles rather than one because a single pole only falls
+/// at 6 dB per octave, and speech energy at 3 kHz would leak into a 6 kHz
+/// measurement enough to hold the squelch open on silence.
+///
+/// # Averaging and hang
+///
+/// The rectified noise is averaged with a single time constant in both
+/// directions, because what the decision needs is a mean level. An earlier
+/// version used a fast release and a slow attack, the way a compressor tracks
+/// a peak, and that was wrong in a way worth recording: rectified noise
+/// fluctuates down to nearly zero between samples, so an envelope that falls
+/// quickly and rises slowly settles on the *troughs* rather than the average.
+/// Full-scale hiss then measured as 8 out of 100 and the gate never closed.
+///
+/// Riding through the gaps is the hang timer's job instead: it holds the gate
+/// open after the measurement says to close, so a transmission with pauses in
+/// it stays open throughout rather than chattering on every syllable.
+///
+/// Hysteresis on top of the hang: opening and closing at the same level means
+/// a signal sitting exactly at the threshold toggles on every sample.
+pub struct NoiseSquelch {
+    /// Cascaded low-pass states; the high-pass is the input minus these.
+    lp1: f32,
+    lp2: f32,
+    /// High-pass coefficient, from the cutoff.
+    hp_alpha: f32,
+    /// Smoothed rectified noise.
+    envelope: f32,
+    smoothing: f32,
+    /// 0 = wide open, 100 = tightest. See [`NoiseSquelch::set_threshold`].
+    threshold: u8,
+    open: bool,
+    hang_samples: u32,
+    hang: u32,
+}
+
+/// Where the noise measurement starts, in hertz.
+///
+/// Above speech, below the highest frequency the discriminator can deliver.
+const NOISE_CUTOFF_HZ: f32 = 6_000.0;
+
+/// Rectified noise treated as "fully open squelch", for scaling to 0..100.
+///
+/// Measured, not guessed. A discriminator with no signal produces a phase
+/// step uniform in (-pi, pi] on every sample, which `Fm` scales by
+/// `sample_rate / (2 pi deviation)` -- an amplitude of 4.8 for narrow FM at
+/// 48 kHz. Fed that, the high-pass and rectifier above settle at 0.698, so
+/// that is what 100 means. The first version of this constant was a guess of
+/// 2.0, which put full-scale hiss at 34 out of 100 and left two thirds of the
+/// threshold control doing nothing.
+const NOISE_FULL_SCALE: f32 = 0.70;
+
+impl NoiseSquelch {
+    pub fn new(sample_rate: f32) -> Self {
+        let dt = 1.0 / sample_rate;
+        Self {
+            lp1: 0.0,
+            lp2: 0.0,
+            hp_alpha: 1.0 - libm::expf(-2.0 * PI * NOISE_CUTOFF_HZ * dt),
+            envelope: 1.0,
+            // Fifteen milliseconds: long enough to average the hiss, short
+            // enough that the gate reacts within a syllable.
+            smoothing: 1.0 - libm::expf(-dt / 0.015),
+            threshold: 0,
+            open: true,
+            hang_samples: (sample_rate * 0.25) as u32,
+            hang: 0,
+        }
+    }
+
+    /// Rebuilds for a new sample rate, keeping the threshold.
+    pub fn reconfigure(&mut self, sample_rate: f32) {
+        let threshold = self.threshold;
+        *self = Self::new(sample_rate);
+        self.threshold = threshold;
+    }
+
+    /// 0 leaves the gate open always; 100 demands an almost noiseless signal.
+    pub fn set_threshold(&mut self, threshold: u8) {
+        self.threshold = threshold.min(100);
+    }
+
+    pub fn threshold(&self) -> u8 {
+        self.threshold
+    }
+
+    /// Measured noise, 0 (silent) to 100 (full hiss).
+    pub fn level(&self) -> u8 {
+        let scaled = self.envelope / NOISE_FULL_SCALE * 100.0;
+        scaled.clamp(0.0, 100.0) as u8
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Feeds one discriminator sample and returns whether audio should pass.
+    #[inline]
+    pub fn update(&mut self, discriminated: f32) -> bool {
+        // Two one-pole low-passes, subtracted from the input to give the
+        // high-pass. Cheaper than a biquad and needs no history of the input.
+        self.lp1 += self.hp_alpha * (discriminated - self.lp1);
+        let once = discriminated - self.lp1;
+        self.lp2 += self.hp_alpha * (once - self.lp2);
+        let noise = libm::fabsf(once - self.lp2);
+
+        self.envelope += self.smoothing * (noise - self.envelope);
+
+        // A threshold of zero is off rather than "open at any noise level",
+        // so that the control has a definite disabled position.
+        if self.threshold == 0 {
+            self.open = true;
+            return true;
+        }
+
+        let level = self.level() as i16;
+        let close_above = 100 - self.threshold as i16;
+        if self.open {
+            // Hysteresis of four counts, then the hang timer.
+            if level > close_above + 4 {
+                if self.hang >= self.hang_samples {
+                    self.open = false;
+                    self.hang = 0;
+                } else {
+                    self.hang += 1;
+                }
+            } else {
+                self.hang = 0;
+            }
+        } else if level <= close_above {
+            self.open = true;
+            self.hang = 0;
+        }
+        self.open
+    }
+}
+
 /// Recovers the 38 kHz subcarrier of an FM stereo multiplex.
 ///
 /// # What is in the signal
@@ -1315,5 +1465,85 @@ mod tests {
         assert!(from_iq(255, 255).re > 0.99);
         assert!(from_iq(0, 0).re < -0.99);
     }
-}
 
+    /// A crude deterministic noise source, so the test is repeatable.
+    fn hiss(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*seed >> 8) as f32 / 8_388_608.0 - 1.0
+    }
+
+    const SQ_RATE: f32 = 48_000.0;
+
+    /// Amplitude of a real narrow-FM discriminator with no signal: a phase
+    /// step uniform in (-pi, pi] scaled by `Fm`'s gain at this rate.
+    const SQ_HISS: f32 = PI * (SQ_RATE / (2.0 * PI * 5_000.0));
+
+    #[test]
+    fn noise_reads_high_and_a_clean_tone_reads_low() {
+        let mut squelch = NoiseSquelch::new(SQ_RATE);
+        let mut seed = 1;
+        for _ in 0..SQ_RATE as usize {
+            squelch.update(hiss(&mut seed) * SQ_HISS);
+        }
+        let noisy = squelch.level();
+
+        // A 1 kHz tone is below the 6 kHz measurement band, so it should read
+        // as quiet however loud it is -- that is the whole point of measuring
+        // noise rather than amplitude.
+        let mut squelch = NoiseSquelch::new(SQ_RATE);
+        for n in 0..SQ_RATE as usize {
+            let t = n as f32 / SQ_RATE;
+            squelch.update(libm::sinf(2.0 * PI * 1_000.0 * t));
+        }
+        let clean = squelch.level();
+
+        assert!(noisy > 50, "noise should read high, got {noisy}");
+        assert!(clean < 10, "a 1 kHz tone should read quiet, got {clean}");
+    }
+
+    #[test]
+    fn a_threshold_of_zero_never_closes() {
+        let mut squelch = NoiseSquelch::new(SQ_RATE);
+        squelch.set_threshold(0);
+        let mut seed = 7;
+        for _ in 0..SQ_RATE as usize {
+            assert!(squelch.update(hiss(&mut seed) * SQ_HISS));
+        }
+    }
+
+    #[test]
+    fn it_closes_on_noise_and_reopens_on_signal() {
+        let mut squelch = NoiseSquelch::new(SQ_RATE);
+        squelch.set_threshold(60);
+        let mut seed = 11;
+        for _ in 0..SQ_RATE as usize {
+            squelch.update(hiss(&mut seed) * SQ_HISS);
+        }
+        assert!(!squelch.is_open(), "noise should have closed it");
+
+        for n in 0..SQ_RATE as usize {
+            let t = n as f32 / SQ_RATE;
+            squelch.update(libm::sinf(2.0 * PI * 1_000.0 * t));
+        }
+        assert!(squelch.is_open(), "a clean tone should have reopened it");
+    }
+
+    #[test]
+    fn the_hang_timer_rides_through_a_brief_dropout() {
+        let mut squelch = NoiseSquelch::new(SQ_RATE);
+        squelch.set_threshold(60);
+        // Open on a clean tone first.
+        for n in 0..SQ_RATE as usize {
+            let t = n as f32 / SQ_RATE;
+            squelch.update(libm::sinf(2.0 * PI * 1_000.0 * t));
+        }
+        assert!(squelch.is_open());
+
+        // 50 ms of noise, well inside the 250 ms hang.
+        let mut seed = 13;
+        for _ in 0..(SQ_RATE * 0.05) as usize {
+            squelch.update(hiss(&mut seed) * SQ_HISS);
+        }
+        assert!(squelch.is_open(), "a 50 ms dropout should not close the gate");
+    }
+}

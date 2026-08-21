@@ -16,7 +16,10 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub use demod::Mode;
-use demod::{Am, Deemphasis, FirDecimator, Fm, Nco, RealFirDecimator, Ssb, StereoPilot, TARGET_RATE};
+use demod::{
+    Am, Deemphasis, FirDecimator, Fm, Nco, NoiseSquelch, RealFirDecimator, Ssb, StereoPilot,
+    TARGET_RATE,
+};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 
@@ -101,6 +104,35 @@ pub fn stereo_locked() -> bool {
     STEREO_LOCKED.load(Ordering::Acquire)
 }
 
+/// Squelch threshold, 0 (open) to 100 (tightest), and what it is doing.
+static SQUELCH: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static SQUELCH_OPEN: AtomicBool = AtomicBool::new(true);
+static SQUELCH_LEVEL: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// 0 disables the squelch entirely; higher demands a quieter signal.
+pub fn set_squelch(threshold: u8) {
+    SQUELCH.store(threshold.min(100), Ordering::Release);
+    DIRTY.store(true, Ordering::Release);
+}
+
+pub fn squelch_threshold() -> u8 {
+    SQUELCH.load(Ordering::Acquire)
+}
+
+/// Whether audio is currently passing. Meaningful for narrow FM only.
+pub fn squelch_open() -> bool {
+    SQUELCH_OPEN.load(Ordering::Relaxed)
+}
+
+/// Measured noise above the audio band, 0 (quiet) to 100 (full hiss).
+///
+/// Reported so the threshold can be set by looking at it rather than by
+/// guessing: park on a quiet channel to see where the noise sits, then on a
+/// signal to see where it drops to, and put the threshold between them.
+pub fn squelch_level() -> u8 {
+    SQUELCH_LEVEL.load(Ordering::Relaxed)
+}
+
 pub fn set_mode(mode: Mode) {
     MODE.store(mode.code(), Ordering::Release);
     DIRTY.store(true, Ordering::Release);
@@ -166,6 +198,9 @@ pub struct Chain {
     deemphasis_right: Deemphasis,
     am: Am,
     fm: Fm,
+    /// Noise gate for narrow FM. Runs at the intermediate rate, on the
+    /// discriminator output, because that is where the hiss it measures is.
+    squelch: NoiseSquelch,
     ssb: Ssb,
     mode: Mode,
     input_rate: u32,
@@ -192,6 +227,7 @@ impl Chain {
             deemphasis_right: Deemphasis::new(DEEMPHASIS_TAU, TARGET_RATE as f32),
             am: Am::new(),
             fm: Fm::new(5_000.0, TARGET_RATE as f32),
+            squelch: NoiseSquelch::new(TARGET_RATE as f32),
             ssb: Ssb::new(2_700.0, TARGET_RATE as f32),
             mode: Mode::Nfm,
             input_rate,
@@ -267,6 +303,12 @@ impl Chain {
         STEREO_LOCKED.store(false, Ordering::Release);
         self.fm = Fm::new(self.mode.deviation_hz(), self.if_rate as f32);
         self.am = Am::new();
+        // Rebuilt at the intermediate rate, which is where it is fed, and the
+        // threshold reapplied because rebuilding would otherwise silently
+        // reset the user's setting to zero.
+        self.squelch.reconfigure(self.if_rate as f32);
+        self.squelch.set_threshold(squelch_threshold());
+        SQUELCH_OPEN.store(true, Ordering::Relaxed);
         self.ssb = Ssb::new(self.mode.bandwidth_hz(), self.if_rate as f32);
 
         // Sideband work needs the wanted half shifted across zero *before* the
@@ -368,6 +410,14 @@ impl Chain {
                 Mode::Nfm | Mode::Wfm => self.fm.demodulate(second),
                 Mode::Usb | Mode::Lsb | Mode::Cw => self.ssb.demodulate(second),
             };
+            // Narrow FM only. Broadcast FM is a continuous carrier that never
+            // wants gating, and the measurement has no meaning for AM or
+            // sideband, where there is no discriminator hiss to read. Fed
+            // every intermediate-rate sample rather than every audio sample,
+            // because the noise it looks for lives above the audio band and
+            // decimation is exactly what removes it.
+            let passing = self.mode != Mode::Nfm || self.squelch.update(discriminated);
+
             // Only wide FM carries a stereo multiplex, and only it runs at an
             // intermediate rate high enough to contain the 38 kHz subcarrier.
             let stereo = self.mode == Mode::Wfm && stereo_wanted();
@@ -401,6 +451,14 @@ impl Chain {
                 right = self.deemphasis_right.process(right);
             }
 
+            // Muted here rather than earlier so the de-emphasis filters keep
+            // running on the noise: stopping them would leave stale state to
+            // discharge as a thump the moment the gate reopened.
+            if !passing {
+                left = 0.0;
+                right = 0.0;
+            }
+
             // Clipped rather than wrapped: a loud signal should distort, not
             // invert, which is the difference between "too loud" and "broken".
             let gain = self.mode.gain();
@@ -411,6 +469,11 @@ impl Chain {
 
             if self.filled == BLOCK {
                 self.filled = 0;
+                // Once per block, not per sample: this is for a meter in the
+                // web page, and a store on every intermediate-rate sample
+                // would cost more than the squelch itself.
+                SQUELCH_OPEN.store(passing, Ordering::Relaxed);
+                SQUELCH_LEVEL.store(self.squelch.level(), Ordering::Relaxed);
                 let block = Block {
                     rate_hz: self.output_rate,
                     stereo: stereo_locked(),
