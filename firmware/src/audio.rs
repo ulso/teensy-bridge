@@ -135,8 +135,17 @@ pub struct Chain {
     stage1: FirDecimator<STAGE1_TAPS>,
     stage2: FirDecimator<STAGE2_TAPS>,
     /// Sideband channel filter, run at the IF rate without decimating.
-    /// Only meaningful for SSB and CW; other modes leave it wide.
     channel: FirDecimator<CHANNEL_TAPS>,
+    /// Whether to run it at all.
+    ///
+    /// Not a wide cutoff for the other modes -- skipped entirely. A filter
+    /// with nothing to reject still costs its taps, and this one runs at the
+    /// IF rate: 128 taps at an SSB IF of 48 kHz is six million complex
+    /// multiply-accumulates a second, while the same filter at wide FM's
+    /// 192 kHz IF is twenty-five million, on top of a chain already sized for
+    /// this processor. Leaving it enabled for every mode is what took the
+    /// board down when a preset switched it to WFM.
+    channel_active: bool,
     audio: RealFirDecimator<AUDIO_TAPS>,
     /// Difference channel, decimated alongside the sum.
     audio_diff: RealFirDecimator<AUDIO_TAPS>,
@@ -161,6 +170,7 @@ impl Chain {
             stage1: FirDecimator::new(1, 0.25),
             stage2: FirDecimator::new(1, 0.25),
             channel: FirDecimator::new(1, 0.45),
+            channel_active: false,
             audio: RealFirDecimator::new(1, 0.25),
             audio_diff: RealFirDecimator::new(1, 0.25),
             pilot: StereoPilot::new(TARGET_RATE as f32),
@@ -222,11 +232,10 @@ impl Chain {
         // stage two and run at IF rates where 128 taps would be expensive for
         // no benefit -- wide FM's IF is 240 kHz, where this would cost more
         // than the rest of the chain together.
-        self.channel = if self.mode.is_ssb() {
-            FirDecimator::new(1, (bandwidth / self.if_rate as f32).min(0.45))
-        } else {
-            FirDecimator::new(1, 0.45)
-        };
+        self.channel_active = self.mode.is_ssb();
+        if self.channel_active {
+            self.channel = FirDecimator::new(1, (bandwidth / self.if_rate as f32).min(0.45));
+        }
 
         // Audio stage, needed only when the IF runs above the audio rate.
         let audio_factor = (self.if_rate / TARGET_RATE).max(1) as usize;
@@ -319,8 +328,13 @@ impl Chain {
             let Some(second) = self.stage2.push(first) else {
                 continue;
             };
-            let Some(second) = self.channel.push(second) else {
-                continue;
+            let second = if self.channel_active {
+                match self.channel.push(second) {
+                    Some(filtered) => filtered,
+                    None => continue,
+                }
+            } else {
+                second
             };
 
             let discriminated = match self.mode {

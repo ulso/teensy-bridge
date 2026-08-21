@@ -143,6 +143,14 @@ pub fn current_hz() -> u32 {
     CURRENT_HZ.load(Ordering::Relaxed)
 }
 
+/// What this dongle can actually tune, in hertz.
+///
+/// Two ranges, not one. The Pro+ has a real hole between them: its tuner
+/// covers up to 240 MHz and picks up again at 420 MHz, and asking for
+/// anything in between gives a receiver that reports success and hears
+/// nothing -- which is a far more confusing failure than a refusal.
+pub const COVERAGE: [(u32, u32); 2] = [(150_000, 240_000_000), (420_000_000, 1_900_000_000)];
+
 pub fn is_ready() -> bool {
     READY.load(Ordering::Relaxed) != 0
 }
@@ -174,7 +182,22 @@ pub async fn request_tune(hz: u32) -> Option<u32> {
 pub async fn serve<const N: u8>(interrupt: &mut InterruptPipe<N>) -> ! {
     READY.store(1, Ordering::Relaxed);
     loop {
-        let hz = REQUEST.wait().await;
+        // Two ways in: the FUNcube's own HTTP endpoint, and the spectrum
+        // page's tuning command -- the same one an RTL-SDR would answer.
+        //
+        // Whichever radio is attached should answer it. Before this, the page
+        // could only tune an RTL-SDR, so with a FUNcube plugged in the
+        // frequency box and every preset were silently inert and tuning meant
+        // knowing about a separate URL.
+        let hz = match embassy_futures::select::select(
+            REQUEST.wait(),
+            wait_for_page_tune(),
+        )
+        .await
+        {
+            embassy_futures::select::Either::First(hz) => hz,
+            embassy_futures::select::Either::Second(hz) => hz,
+        };
         match tune(interrupt, hz).await {
             Ok(actual) => {
                 CURRENT_HZ.store(actual, Ordering::Relaxed);
@@ -186,6 +209,19 @@ pub async fn serve<const N: u8>(interrupt: &mut InterruptPipe<N>) -> ! {
                 RESPONSE.signal(0);
             }
         }
+    }
+}
+
+/// Waits for the spectrum page to ask for a frequency.
+///
+/// Polled rather than signalled because the request is left in a slot by
+/// whichever client set it, and an RTL-SDR consumes it the same way.
+async fn wait_for_page_tune() -> u32 {
+    loop {
+        if let Some(hz) = crate::spectrum_feed::take_tune_request() {
+            return hz;
+        }
+        embassy_time::Timer::after(embassy_time::Duration::from_millis(50)).await;
     }
 }
 

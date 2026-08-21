@@ -169,6 +169,24 @@ async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error
             write_response(socket, "text/html; charset=utf-8", INDEX_HTML.as_bytes()).await
         }
         "/api/status" => write_status(socket).await,
+        "/api/tuner" => {
+            use core::fmt::Write as _;
+            let mut body = heapless::String::<256>::new();
+            // What the attached radio can reach, so the page can refuse a
+            // frequency before sending it rather than leaving the user
+            // wondering why a tuned receiver hears nothing.
+            if crate::funcube::is_ready() {
+                let _ = body.push_str(r#"{"device":"funcube","ranges":["#);
+                for (i, (lo, hi)) in crate::funcube::COVERAGE.iter().enumerate() {
+                    let _ = write!(body, "{}[{},{}]", if i == 0 { "" } else { "," }, lo, hi);
+                }
+                let _ = body.push_str("]}");
+            } else {
+                // An RTL-SDR with the usual R820T tuner.
+                let _ = body.push_str(r#"{"device":"rtl-sdr","ranges":[[24000000,1766000000]]}"#);
+            }
+            write_response(socket, "application/json", body.as_bytes()).await
+        }
         _ if target.starts_with("/api/funcube") => funcube_api(socket, target).await,
         "/api/iq" => {
             use core::fmt::Write as _;
@@ -649,6 +667,21 @@ async fn read_client_frame(
 /// Deliberately a tiny text format rather than JSON: the only thing a browser
 /// needs to send is a frequency, and a JSON parser would be more code than the
 /// feature.
+/// Whether the attached radio can reach a frequency.
+///
+/// A FUNcube Dongle Pro+ has a real hole between its two ranges: it covers up
+/// to 240 MHz and picks up again at 420. Tuning into the gap gives a receiver
+/// that reports success and hears nothing, which is a worse failure than a
+/// refusal.
+fn tuner_covers(hz: u32) -> bool {
+    if crate::funcube::is_ready() {
+        return crate::funcube::COVERAGE
+            .iter()
+            .any(|&(lo, hi)| (lo..=hi).contains(&hz));
+    }
+    (24_000_000..=1_766_000_000).contains(&hz)
+}
+
 fn handle_command(payload: &[u8]) {
     let Ok(text) = core::str::from_utf8(payload) else {
         return;
@@ -733,11 +766,16 @@ fn handle_command(payload: &[u8]) {
     }
     if let Some(value) = text.strip_prefix('f') {
         if let Ok(hz) = value.trim().parse::<u32>() {
-            // Range-checked here so a stray click cannot ask the tuner for
-            // something it will refuse, which would look like the display
-            // freezing.
-            if (24_000_000..=1_800_000_000).contains(&hz) {
+            // Range-checked against the radio that is actually attached, not
+            // against a constant. This used to accept 24 MHz to 1.8 GHz --
+            // an RTL-SDR's coverage -- and silently drop everything else, so
+            // with a FUNcube plugged in the whole of HF was discarded here
+            // without a word. The page checks too, but a check in the page is
+            // a courtesy and this one is the guard.
+            if tuner_covers(hz) {
                 spectrum_feed::request_tune(hz);
+            } else {
+                defmt::warn!("web: {=u32} Hz is outside the attached radio's range", hz);
             }
         }
     }

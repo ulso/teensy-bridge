@@ -79,7 +79,8 @@
   <button data-step="1">+1 MHz</button>
   <span class="preset">
     <button data-f="103.3">103.3</button>
-    <button data-f="99.3">99.3</button>
+    <button data-f="9.6">9.6</button>
+    <button data-f="7.1">7.1</button>
     <button id="adsbtoggle">ADS-B</button>
     <button id="aistoggle">AIS</button>
     <button data-f="433.92">433.92</button>
@@ -323,10 +324,30 @@ function drawFall(bins) {
 
 let socket = null, lastCentre = 0, lastRate = 0, currentOffset = 0;
 
+let tuner = { device: null, ranges: [[150e3, 1900e6]] };
+
+fetch('/api/tuner').then(r => r.json()).then(t => { tuner = t; }).catch(() => {});
+
+function inCoverage(hz) {
+  return tuner.ranges.some(([lo, hi]) => hz >= lo && hz <= hi);
+}
+
+function describeCoverage() {
+  const mhz = v => (v / 1e6).toFixed(v < 1e6 ? 3 : 1).replace(/\.0$/, '');
+  return tuner.ranges.map(([lo, hi]) => mhz(lo) + '–' + mhz(hi) + ' MHz').join(', ');
+}
+
 function tune(target) {
   const value = Math.round(target);
   if (!socket || socket.readyState !== 1) return;
-  if (value < 24e6 || value > 1800e6) { el('note').textContent = 'out of range (24 MHz – 1.8 GHz)'; return; }
+  // Checked against what the attached radio actually covers, fetched from
+  // the board. Hardcoding a range here means the page is wrong for one of
+  // the two dongles whichever numbers are chosen -- and a FUNcube Pro+ has a
+  // hole between 240 and 420 MHz that no single range can express.
+  if (!inCoverage(value)) {
+    el('note').textContent = 'out of range for the ' + (tuner.device || 'attached') + ': ' + describeCoverage();
+    return;
+  }
   socket.send('f' + value);
   el('freq').value = (value / 1e6).toFixed(3).replace(/0+$/,'').replace(/\.$/,'');
   adsbCheck(value);
