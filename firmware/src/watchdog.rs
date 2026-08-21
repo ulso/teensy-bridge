@@ -22,10 +22,11 @@
 //! to call. The block is four 16-bit registers and the sequence is fixed.
 
 /// WDOG1 on the i.MX RT1060.
-const WDOG1: usize = 0x400B_8000;
-const WCR: usize = WDOG1; // control
-const WSR: usize = WDOG1 + 0x02; // service
-const WMCR: usize = WDOG1 + 0x08; // miscellaneous
+const BASE: usize = 0x400B_8000;
+const WCR: usize = BASE; // control
+const WSR: usize = BASE + 0x02; // service
+const WICR: usize = BASE + 0x06; // interrupt control
+const WMCR: usize = BASE + 0x08; // miscellaneous
 
 /// Watchdog enable. Once set it cannot be cleared by software, which is the
 /// point of it.
@@ -36,6 +37,19 @@ const WCR_WDE: u16 = 1 << 2;
 /// Long enough that no ordinary stall trips it -- enumeration and the DSP's
 /// worst buffer are far below it -- and short enough to be useful.
 const TIMEOUT: u16 = 7;
+
+/// `WICR.WIE`, with an interrupt one half-second before the reset.
+///
+/// The interrupt is the useful half of this. A watchdog that only resets says
+/// that the board stopped; one that interrupts first says *where* it stopped,
+/// because the handler can read the program counter the exception pushed --
+/// which is the loop that was refusing to yield.
+///
+/// Nothing is logged from that handler. The UART it would log through is the
+/// one `defmt` owns, and an interrupt handler writing to it is the re-entrancy
+/// hazard `serial_cmd` documents avoiding. The record goes to `.uninit`
+/// instead, with no lock and no peripheral, and the next boot prints it.
+const WICR_ENABLE: u16 = (1 << 15) | 1;
 
 /// Starts the watchdog. Cannot be undone.
 ///
@@ -49,6 +63,9 @@ pub unsafe fn start() {
         // sixteen seconds after boot unless it is switched off. It is not the
         // watchdog and is not wanted.
         core::ptr::write_volatile(WMCR as *mut u16, 0);
+
+        // Before `WCR`, because these fields are write-once after reset.
+        core::ptr::write_volatile(WICR as *mut u16, WICR_ENABLE);
 
         // Read-modify-write rather than a fresh value: `WCR` also holds the
         // bits that decide whether the reset lines are asserted, and they are
@@ -67,5 +84,39 @@ pub fn feed() {
     unsafe {
         core::ptr::write_volatile(WSR as *mut u16, 0x5555);
         core::ptr::write_volatile(WSR as *mut u16, 0xAAAA);
+    }
+}
+
+/// Captures the interrupted program counter when the watchdog is about to fire.
+///
+/// Naked, and a trampoline, because the value wanted is the stack pointer *as
+/// the exception left it*. Any ordinary function prologue moves it first, so
+/// there would be no way to find the frame from inside Rust. `EXC_RETURN` bit
+/// 2 says which stack the frame is on.
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn WDOG1() {
+    core::arch::naked_asm!(
+        "tst lr, #4",
+        "ite eq",
+        "mrseq r0, msp",
+        "mrsne r0, psp",
+        "b {stalled}",
+        stalled = sym stalled,
+    )
+}
+
+/// Records the stall. Returns normally, so the watchdog still does the reset
+/// and `SRSR` still reports `WATCHDOG1` on the way back up.
+unsafe extern "C" fn stalled(frame: *const u32) {
+    // The exception frame is r0, r1, r2, r3, r12, lr, pc, xpsr.
+    let (lr, pc) = unsafe { (frame.add(5).read_volatile(), frame.add(6).read_volatile()) };
+    crate::faultlog::record(crate::faultlog::STALL, pc, lr);
+
+    // Clear the interrupt, or it re-enters continuously for the half second
+    // before the reset and the board spends it servicing this instead.
+    unsafe {
+        let current = core::ptr::read_volatile(WICR as *const u16);
+        core::ptr::write_volatile(WICR as *mut u16, current | (1 << 14));
     }
 }

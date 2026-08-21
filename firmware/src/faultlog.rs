@@ -32,17 +32,22 @@ pub struct Record {
     phase: u32,
 }
 
-pub const KIND: [&str; 5] = [
+pub const KIND: [&str; 6] = [
     "hard fault",
     "bus fault",
     "usage fault",
     "memory management",
     "panic",
+    "stall",
 ];
 
 /// [`KIND`] index for a panic, which is not a hardware fault but is recorded
 /// the same way so it survives the reset that follows it.
 pub const PANIC: u32 = 4;
+
+/// [`KIND`] index for a watchdog pre-reset stall, where the processor was
+/// still running but the executor had not been scheduled for seconds.
+pub const STALL: u32 = 5;
 
 /// What the breadcrumb values mean.
 pub const PHASE: [&str; 10] = [
@@ -137,6 +142,18 @@ pub fn report() {
     // SAFETY: as above.
     unsafe { (*RECORD.0.get()).magic = 0 };
 
+    if r.kind == STALL {
+        // The PC here is the instruction the watchdog interrupted, which is
+        // the loop that was refusing to yield -- the whole point of taking the
+        // interrupt half a second before the reset instead of just resetting.
+        defmt::error!(
+            "STALL BEFORE RESET: pc={=u32:#010x} lr={=u32:#010x} during {=str}",
+            r.pc,
+            r.lr,
+            PHASE[(r.phase as usize).min(PHASE.len() - 1)]
+        );
+        return;
+    }
     if r.kind == PANIC {
         // `pc` carries the panic's source line: a panic has no faulting
         // address, and the line is what actually locates it.

@@ -339,6 +339,8 @@ fn main() -> ! {
     //
     // SAFETY: called once, and `watchdog_feed` is spawned below.
     unsafe { watchdog::start() };
+    // SAFETY: the handler only records to `.uninit` and clears its own status.
+    unsafe { cortex_m::peripheral::NVIC::unmask(imxrt_ral::Interrupt::WDOG1) };
 
     defmt::info!("boot: starting executor");
     diag::stage(8);
