@@ -157,10 +157,24 @@ fn report_flexram() {
 
 /// Logs the panic over the UART, then blinks, so the cause is visible whether
 /// or not the FTDI dongle is connected.
+/// Records the panic and reboots, rather than logging it and halting.
+///
+/// Halting was worse than useless on a board with no screen: the network goes
+/// with it, so the board simply vanishes and needs the button pressed to come
+/// back. Worse, the logging came first, and `defmt` takes a lock -- so a panic
+/// raised while that lock was held deadlocked the handler and printed nothing
+/// at all, which is exactly what enabling ADS-B looked like: no message, no
+/// reset, no serial, nothing.
+///
+/// So the record is written first, with no locks and no logging, and the board
+/// resets. The next boot prints it. The panic's source line goes in the `pc`
+/// field, since a panic has no faulting address and the line is what locates
+/// it.
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    defmt::error!("PANIC: {}", defmt::Display2Format(info));
-    diag::panic_blink()
+    let line = info.location().map_or(0, |l| l.line());
+    faultlog::record(faultlog::PANIC, line, 0);
+    cortex_m::peripheral::SCB::sys_reset()
 }
 
 /// Same idea for faults: the default handler spins silently, which looks
@@ -237,6 +251,7 @@ mod rtl_tcp;
 mod rtlsdr;
 mod spectrum_feed;
 mod stack;
+mod watchdog;
 mod serial_bridge;
 mod serial_cmd;
 mod services;
@@ -318,6 +333,13 @@ fn main() -> ! {
     // so the blink codes unambiguous.
     defmt::info!("boot: building USB device and network stack");
     let net = usb_net::build(instances, seed);
+    // Armed here, after everything that could legitimately take seconds --
+    // clock setup, USB device construction -- and immediately before the
+    // executor, whose stalling is the thing being guarded against.
+    //
+    // SAFETY: called once, and `watchdog_feed` is spawned below.
+    unsafe { watchdog::start() };
+
     defmt::info!("boot: starting executor");
     diag::stage(8);
 
@@ -336,7 +358,23 @@ fn main() -> ! {
             spawner.spawn(http::run(stack).unwrap());
         }
         spawner.spawn(serial_cmd::run().unwrap());
+        spawner.spawn(watchdog_feed().unwrap());
     })
+}
+
+/// Restarts the watchdog, and does nothing else.
+///
+/// Its own task on purpose. Folding this into any task that does real work
+/// would mean the watchdog is fed by a task that could itself be the one
+/// stuck, and a watchdog fed from inside the stall is no watchdog at all.
+/// Half a second against a four-second timeout leaves room for the executor to
+/// be merely busy without being stalled.
+#[embassy_executor::task]
+async fn watchdog_feed() {
+    loop {
+        Timer::after(Duration::from_millis(500)).await;
+        watchdog::feed();
+    }
 }
 
 /// Reports how deep the stack has ever been.

@@ -32,10 +32,20 @@ pub struct Record {
     phase: u32,
 }
 
-pub const KIND: [&str; 4] = ["hard fault", "bus fault", "usage fault", "memory management"];
+pub const KIND: [&str; 5] = [
+    "hard fault",
+    "bus fault",
+    "usage fault",
+    "memory management",
+    "panic",
+];
+
+/// [`KIND`] index for a panic, which is not a hardware fault but is recorded
+/// the same way so it survives the reset that follows it.
+pub const PANIC: u32 = 4;
 
 /// What the breadcrumb values mean.
-pub const PHASE: [&str; 8] = [
+pub const PHASE: [&str; 10] = [
     "none",
     "usb device interrupt",
     "usb host interrupt",
@@ -44,6 +54,8 @@ pub const PHASE: [&str; 8] = [
     "audio",
     "http",
     "sample stream",
+    "adsb decode",
+    "ais decode",
 ];
 
 struct Cell(UnsafeCell<Record>);
@@ -125,6 +137,16 @@ pub fn report() {
     // SAFETY: as above.
     unsafe { (*RECORD.0.get()).magic = 0 };
 
+    if r.kind == PANIC {
+        // `pc` carries the panic's source line: a panic has no faulting
+        // address, and the line is what actually locates it.
+        defmt::error!(
+            "PANIC BEFORE RESET: line {=u32} during {=str}",
+            r.pc,
+            PHASE[(r.phase as usize).min(PHASE.len() - 1)]
+        );
+        return;
+    }
     defmt::error!(
         "FAULT BEFORE RESET: {=str} during {=str} | pc={=u32:#010x} lr={=u32:#010x} cfsr={=u32:#010x} hfsr={=u32:#010x} far={=u32:#010x}",
         KIND[(r.kind as usize).min(KIND.len() - 1)],
