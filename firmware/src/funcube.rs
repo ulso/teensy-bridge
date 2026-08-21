@@ -127,6 +127,20 @@ pub async fn query<const N: u8>(
     }
 }
 
+/// Reads the RF pre-filter the dongle has selected.
+///
+/// The Pro+ switches a band filter ahead of its mixer. It normally follows
+/// the tuned frequency, but if it does not, the wanted signal sits outside
+/// the passband and arrives attenuated -- a receiver that tunes correctly and
+/// hears less than it should, with nothing in its behaviour to say why.
+pub async fn rf_filter<const N: u8>(interrupt: &mut InterruptPipe<N>) -> Option<u8> {
+    let mut reply = [0u8; fcd::REPORT_LEN];
+    let n = exchange(interrupt, &fcd::query(fcd::command::GET_RF_FILTER), &mut reply)
+        .await
+        .ok()?;
+    fcd::value_u8(&reply[..n], fcd::command::GET_RF_FILTER).ok()
+}
+
 /// Tunes the dongle, returning the frequency it reports afterwards.
 ///
 /// Reads back rather than assuming: the synthesiser rounds to what it can
@@ -224,7 +238,16 @@ pub async fn serve<const N: u8>(interrupt: &mut InterruptPipe<N>) -> ! {
         match tune(interrupt, hz).await {
             Ok(actual) => {
                 CURRENT_HZ.store(actual, Ordering::Relaxed);
-                defmt::info!("funcube: tuned to {=u32} Hz", actual);
+                // Read after every tune, so the filter's behaviour can be seen
+                // against frequency rather than inferred.
+                match rf_filter(interrupt).await {
+                    Some(f) => defmt::info!(
+                        "funcube: tuned to {=u32} Hz, rf filter {=u8}",
+                        actual,
+                        f
+                    ),
+                    None => defmt::info!("funcube: tuned to {=u32} Hz", actual),
+                }
                 RESPONSE.signal(actual);
             }
             Err(e) => {
