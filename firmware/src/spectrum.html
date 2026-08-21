@@ -99,6 +99,7 @@
     <option value="cw">CW</option>
   </select>
   <label><input type="checkbox" id="stereo" checked> stereo</label>
+  <label id="lnabox" style="display:none"><input type="checkbox" id="lna"> LNA</label>
   <span class="tag" id="stereostate">—</span>
   <label for="vol">vol</label>
   <input id="vol" type="range" min="0" max="100" value="70" style="width:110px">
@@ -326,7 +327,7 @@ let socket = null, lastCentre = 0, lastRate = 0, currentOffset = 0;
 
 let tuner = { device: null, ranges: [[150e3, 1900e6]] };
 
-fetch('/api/tuner').then(r => r.json()).then(t => { tuner = t; }).catch(() => {});
+fetch('/api/tuner').then(r => r.json()).then(t => { tuner = t; refreshLna(); }).catch(() => {});
 
 function inCoverage(hz) {
   return tuner.ranges.some(([lo, hi]) => hz >= lo && hz <= hi);
@@ -587,6 +588,32 @@ function sendMode() {
 }
 el('mode').onchange = sendMode;
 el('vol').oninput = () => { if (gain) gain.gain.value = el('vol').value / 100; };
+// The low-noise amplifier, on dongles that have one to switch.
+//
+// Shown only when the attached radio is a FUNcube, and its state is read from
+// the dongle rather than assumed -- the setting lives in the hardware, and it
+// survives a tune but not a power cycle.
+//
+// Worth knowing before reaching for it: on HF it does not improve anything.
+// Measured on this receiver, switching it on lifted the noise floor by 23.5 dB
+// and the signal by the same 23.5 dB, leaving the signal-to-noise ratio
+// unchanged -- because below 30 MHz the noise arrives on the antenna rather
+// than being made by the receiver. Above 30 MHz that stops being true and the
+// amplifier starts to earn its place.
+function refreshLna() {
+  if (tuner.device !== 'funcube') return;
+  fetch('/api/funcube').then(r => r.json()).then(d => {
+    el('lnabox').style.display = '';
+    el('lna').checked = !!d.lna;
+  }).catch(() => {});
+}
+
+el('lna').onchange = () => {
+  fetch('/api/funcube?lna=' + (el('lna').checked ? 1 : 0))
+    .then(() => refreshLna())
+    .catch(() => {});
+};
+
 el('stereo').onchange = () => {
   const on = el('stereo').checked;
   if (audioWs && audioWs.readyState === 1) audioWs.send('s' + (on ? 1 : 0));

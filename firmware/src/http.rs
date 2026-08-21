@@ -279,9 +279,18 @@ async fn funcube_api(
         return write_response(socket, "application/json", body.as_bytes()).await;
     }
 
-    let requested = target
-        .split_once('?')
-        .and_then(|(_, query)| query_number(query, "hz"));
+    let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+    if let Some(value) = query_number(query, "lna") {
+        let body = match value {
+            Ok(v) => match crate::funcube::request_lna(v != 0).await {
+                Some(1) => r#"{"ok":true}"#,
+                _ => r#"{"ok":false,"error":"lna request failed"}"#,
+            },
+            Err(()) => r#"{"ok":false,"error":"bad value","parameter":"lna"}"#,
+        };
+        return write_response(socket, "application/json", body.as_bytes()).await;
+    }
+    let requested = query_number(query, "hz");
 
     match requested {
         Some(Err(())) => {
@@ -298,8 +307,9 @@ async fn funcube_api(
         None => {
             let _ = write!(
                 body,
-                r#"{{"ok":true,"frequencyHz":{}}}"#,
-                crate::funcube::current_hz()
+                r#"{{"ok":true,"frequencyHz":{},"lna":{}}}"#,
+                crate::funcube::current_hz(),
+                crate::funcube::lna_on()
             );
         }
     }

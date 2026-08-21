@@ -106,7 +106,12 @@ pub async fn query<const N: u8>(
         if exchange(interrupt, &fcd::set_u8(set, value), &mut reply).await.is_ok() {
             if let Ok(n) = exchange(interrupt, &fcd::query(get), &mut reply).await {
                 match fcd::value_u8(&reply[..n], get) {
-                    Ok(read) => defmt::info!("funcube: {=str} gain {=u8}", name, read),
+                    Ok(read) => {
+                        if set == fcd::command::SET_LNA_GAIN {
+                            LNA_ON.store(read as u32, Ordering::Relaxed);
+                        }
+                        defmt::info!("funcube: {=str} gain {=u8}", name, read);
+                    }
                     Err(_) => defmt::warn!("funcube: {=str} readback failed", name),
                 }
             }
@@ -166,8 +171,14 @@ pub async fn tune<const N: u8>(
 // a single endpoint pair and a strict request/reply protocol on it, so
 // serialising is not a limitation but a description of the hardware.
 
-/// A tuning request, in hertz.
-static REQUEST: Signal<CriticalSectionRawMutex, u32> = Signal::new();
+/// A request for the dongle.
+#[derive(Clone, Copy)]
+pub enum Request {
+    Tune(u32),
+    Lna(bool),
+}
+
+static REQUEST: Signal<CriticalSectionRawMutex, Request> = Signal::new();
 /// The frequency the dongle reported afterwards, or zero for a failure.
 static RESPONSE: Signal<CriticalSectionRawMutex, u32> = Signal::new();
 
@@ -175,6 +186,16 @@ static RESPONSE: Signal<CriticalSectionRawMutex, u32> = Signal::new();
 static CURRENT_HZ: AtomicU32 = AtomicU32::new(0);
 /// Whether a dongle is attached and answering.
 static READY: AtomicU32 = AtomicU32::new(0);
+/// Whether the low-noise amplifier is on, as last read back from the dongle.
+///
+/// Read back rather than remembered: the setting lives in the dongle, and a
+/// host that assumes what it set is a host that shows the wrong state after
+/// anything else has touched it.
+static LNA_ON: AtomicU32 = AtomicU32::new(0);
+
+pub fn lna_on() -> bool {
+    LNA_ON.load(Ordering::Relaxed) != 0
+}
 
 pub fn current_hz() -> u32 {
     CURRENT_HZ.load(Ordering::Relaxed)
@@ -194,6 +215,24 @@ pub fn is_ready() -> bool {
 
 /// Asks for a retune and waits for the dongle's own answer.
 pub async fn request_tune(hz: u32) -> Option<u32> {
+    request(Request::Tune(hz)).await
+}
+
+/// Switches the low-noise amplifier.
+///
+/// Switchable rather than forced on, because whether it helps depends
+/// entirely on the band. Above about 30 MHz it does: the receiver's own noise
+/// sets the floor. On HF it usually does not -- atmospheric and man-made
+/// noise arriving on the antenna is far louder than anything the receiver
+/// adds, so gain lifts signal and noise together and buys nothing, while
+/// costing dynamic range in a band full of very strong broadcast signals,
+/// where the price is intermodulation that looks like signals which are not
+/// there.
+pub async fn request_lna(on: bool) -> Option<u32> {
+    request(Request::Lna(on)).await
+}
+
+async fn request(what: Request) -> Option<u32> {
     if !is_ready() {
         return None;
     }
@@ -201,7 +240,7 @@ pub async fn request_tune(hz: u32) -> Option<u32> {
     // USB task had already signalled it; otherwise this call would collect the
     // previous exchange's result and report it as its own.
     RESPONSE.reset();
-    REQUEST.signal(hz);
+    REQUEST.signal(what);
     match embassy_time::with_timeout(
         embassy_time::Duration::from_secs(2),
         RESPONSE.wait(),
@@ -226,14 +265,50 @@ pub async fn serve<const N: u8>(interrupt: &mut InterruptPipe<N>) -> ! {
         // could only tune an RTL-SDR, so with a FUNcube plugged in the
         // frequency box and every preset were silently inert and tuning meant
         // knowing about a separate URL.
-        let hz = match embassy_futures::select::select(
+        let what = match embassy_futures::select::select(
             REQUEST.wait(),
             wait_for_page_tune(),
         )
         .await
         {
-            embassy_futures::select::Either::First(hz) => hz,
-            embassy_futures::select::Either::Second(hz) => hz,
+            embassy_futures::select::Either::First(request) => request,
+            embassy_futures::select::Either::Second(hz) => Request::Tune(hz),
+        };
+
+        let hz = match what {
+            Request::Tune(hz) => hz,
+            Request::Lna(on) => {
+                let mut reply = [0u8; fcd::REPORT_LEN];
+                let ok = exchange(
+                    interrupt,
+                    &fcd::set_u8(fcd::command::SET_LNA_GAIN, on as u8),
+                    &mut reply,
+                )
+                .await
+                .is_ok();
+                // Read back rather than trusting the write.
+                let confirmed = match exchange(
+                    interrupt,
+                    &fcd::query(fcd::command::GET_LNA_GAIN),
+                    &mut reply,
+                )
+                .await
+                {
+                    Ok(n) => fcd::value_u8(&reply[..n], fcd::command::GET_LNA_GAIN).ok(),
+                    Err(_) => None,
+                };
+                if let Some(value) = confirmed {
+                    LNA_ON.store(value as u32, Ordering::Relaxed);
+                }
+                defmt::info!(
+                    "funcube: lna {=bool} ({=str}), reads {=u8}",
+                    on,
+                    if ok { "ok" } else { "failed" },
+                    confirmed.unwrap_or(255)
+                );
+                RESPONSE.signal(if ok { 1 } else { 0 });
+                continue;
+            }
         };
         match tune(interrupt, hz).await {
             Ok(actual) => {
