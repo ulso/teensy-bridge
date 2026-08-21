@@ -17,4 +17,4 @@ DEFMT_LOG = "debug"
 # fault handler's own working space and the board simply reset instead of
 # printing the hard fault it normally would. The large buffers now live in
 # OCRAM rather than on the stack, so this is margin rather than a workaround.
-TEENSY4_STACK_SIZE = "49152"
+TEENSY4_STACK_SIZE = "61440"

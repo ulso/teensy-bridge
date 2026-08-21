@@ -85,6 +85,11 @@ static PEAK_LEVEL: AtomicU32 = AtomicU32::new(0);
 static REJECTED: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_enabled(on: bool) {
+    if on && crate::audio::is_listening() {
+        // As for ADS-B: the audio stops, and unexplained silence reads as a
+        // fault. See the note at the audio call in `rtl_tcp::idle_pump`.
+        defmt::info!("ais: suspending audio, they do not fit together");
+    }
     if on {
         // ADS-B costs about two thirds of a core on its own and this costs a
         // large fraction of the rest, so the two together do not fit. Running
@@ -134,6 +139,20 @@ struct Channel {
 }
 
 impl Channel {
+    /// Replaces every field for a new rate, without building a `Channel`.
+    ///
+    /// Field by field deliberately: `*self = Channel::new(..)` would put a
+    /// second 5,752-byte channel on the stack while the assignment ran, which
+    /// is the cost this exists to avoid.
+    fn reconfigure(&mut self, offset_hz: f32, sample_rate_hz: u32, decimation: usize) {
+        self.nco = Nco::new();
+        self.nco.set_frequency(-offset_hz, sample_rate_hz as f32);
+        self.filter = FirDecimator::new(decimation, 12_000.0 / sample_rate_hz as f32);
+        self.discriminator = Fm::new(2_400.0, CHANNEL_RATE_HZ as f32);
+        self.sync = BitSync::new(CHANNEL_RATE_HZ);
+        self.framer = Framer::new();
+    }
+
     fn new(offset_hz: f32) -> Self {
         let mut nco = Nco::new();
         // Mixing *down* by the channel's offset, so the oscillator runs at
@@ -169,14 +188,41 @@ impl Receiver {
         }
     }
 
-    /// Rebuilds for a new sample rate.
+    /// Rebuilds in place for a new sample rate.
     ///
     /// Only 2.4 Msps gives a whole number of samples per symbol, so anything
     /// else is refused rather than decoded badly -- a receiver that silently
     /// produces nothing is harder to diagnose than one that says why.
-    pub fn new_after(previous: Self, sample_rate_hz: u32) -> Self {
-        drop(previous);
-        Self::at_rate(sample_rate_hz)
+    ///
+    /// In place, and not by assigning a freshly built one, because a
+    /// `Receiver` is 11,504 bytes: returning one by value puts two or three
+    /// copies of it on the stack at once for the duration of the assignment.
+    /// This is what enabling ADS-B used to do -- it changes the rate, which
+    /// rebuilt this -- and it took the stack from 37% to 98% and then over the
+    /// end of DTCM, hard-faulting at `far=0x1ffffb70`. Each field is replaced
+    /// separately so the largest temporary is one field, not one receiver.
+    pub fn reconfigure(&mut self, sample_rate_hz: u32) {
+        let Some(decimation) = decimation_for(sample_rate_hz) else {
+            defmt::warn!(
+                "ais: {=u32} Hz does not divide to {=u32}; the symbol period \
+                 would be fractional and the bit clock cannot lock",
+                sample_rate_hz,
+                CHANNEL_RATE_TARGET_HZ
+            );
+            for (channel, offset_hz) in self.channels.iter_mut().zip(CHANNEL_OFFSETS_HZ) {
+                channel.reconfigure(offset_hz, SAMPLE_RATE_HZ, DECIMATION);
+            }
+            return;
+        };
+        for (channel, offset_hz) in self.channels.iter_mut().zip(CHANNEL_OFFSETS_HZ) {
+            channel.reconfigure(offset_hz, sample_rate_hz, decimation);
+        }
+        defmt::info!(
+            "ais: {=u32} Hz decimated by {=usize} to {=u32} Hz",
+            sample_rate_hz,
+            decimation,
+            CHANNEL_RATE_TARGET_HZ
+        );
     }
 
     /// Builds a receiver for whatever rate the attached radio delivers.

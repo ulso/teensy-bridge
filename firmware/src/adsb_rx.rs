@@ -50,6 +50,12 @@ pub fn set_enabled(on: bool) {
         defmt::info!("adsb: switching AIS off, they do not fit together");
         crate::ais_rx::set_enabled(false);
     }
+    if on && crate::audio::is_listening() {
+        // Said out loud because the audio simply stops, and silence with no
+        // explanation reads as a fault. See the note at the audio call in
+        // `rtl_tcp::idle_pump` for the measurement behind it.
+        defmt::info!("adsb: suspending audio, they do not fit together either");
+    }
     ENABLED.store(on, Ordering::Release);
 }
 
@@ -187,14 +193,17 @@ impl Receiver {
 }
 
 impl Receiver {
-    /// Rebuilds for a new sample rate, reusing the buffer the old one held.
+    /// Rebuilds in place for a new sample rate, keeping the buffer it holds.
     ///
-    /// Takes the previous receiver by value so the claim is transferred rather
-    /// than contended: dropping it first and constructing a new one would work
-    /// too, but only by accident of ordering.
-    pub fn new_after(previous: Self, sample_rate_hz: u32) -> Self {
-        drop(previous);
-        Self::new(sample_rate_hz)
+    /// In place rather than by assigning a fresh receiver: the claim on
+    /// `POWER` then never has to be released and retaken, so there is no
+    /// ordering to get wrong, and nothing is copied through the stack. See the
+    /// note on `ais_rx::Receiver::reconfigure` for why that matters here.
+    pub fn reconfigure(&mut self, sample_rate_hz: u32) {
+        self.demod = Demodulator::new(sample_rate_hz);
+        self.power.fill(0);
+        self.carried = 0;
+        self.span = frame_samples(sample_rate_hz as f32 / 1_000_000.0);
     }
 }
 

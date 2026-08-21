@@ -279,8 +279,8 @@ async fn idle_pump(
             // thing. `reconfigure` also keeps the selected mode, which
             // rebuilding would have reset to NFM.
             chain.reconfigure(rate);
-            adsb = crate::adsb_rx::Receiver::new_after(adsb, rate);
-            ais = crate::ais_rx::Receiver::new_after(ais, rate);
+            adsb.reconfigure(rate);
+            ais.reconfigure(rate);
         }
 
         let inverted = tuner.as_ref().is_some_and(|t| t.spectrum_inverted());
@@ -290,7 +290,27 @@ async fn idle_pump(
                 // Audio takes every sample -- a skipped buffer is an audible
                 // gap -- while the spectrum is rate-limited.
                 crate::faultlog::phase(5);
-                if crate::audio::is_listening() {
+                // Not while ADS-B is decoding. ADS-B alone measures 832 parts
+                // per thousand of the processor at 2.4 Msps -- 710 us for
+                // every 2048-byte buffer -- and the audio chain on top of that
+                // exceeds what there is. The sample loop then never waits for
+                // a buffer that has not already arrived, and an await that is
+                // always ready never yields, so the executor starves: no
+                // network, no serial console, no fault and no reset. That is
+                // precisely what pressing the ADS-B button used to do.
+                //
+                // AIS is the same story, measured the same way: with a
+                // listener attached it took a watchdog reset within ten
+                // seconds. Both decoders must have every buffer -- a skipped
+                // one is a missed aircraft or a missed vessel, not a slower
+                // update -- so the audio is what gives way.
+                //
+                // Nothing much is lost by it. Enabling ADS-B retunes the radio
+                // to 1090 MHz, and AIS to 162 MHz, where the audio would be an
+                // unmodulated carrier and a burst of GMSK respectively.
+                let decoding =
+                    crate::adsb_rx::is_enabled() || crate::ais_rx::is_enabled();
+                if crate::audio::is_listening() && !decoding {
                     let started = crate::cycles::now();
                     chain.process(&buf[..n]);
                     crate::cycles::AUDIO.record(started);
@@ -301,6 +321,7 @@ async fn idle_pump(
                     // 120 microseconds, so a skipped buffer is a missed
                     // aircraft rather than a slower update.
                     let started = crate::cycles::now();
+                    crate::faultlog::phase(8);
                     adsb.process(&buf[..n], Instant::now().as_millis()).await;
                     crate::cycles::ADSB.record(started);
                     if last_expiry.elapsed() >= Duration::from_secs(5) {
@@ -313,6 +334,7 @@ async fn idle_pump(
                     // 26.7 ms and skipping one loses a vessel's report rather
                     // than delaying it.
                     let started = crate::cycles::now();
+                    crate::faultlog::phase(9);
                     ais.process(&buf[..n], Instant::now().as_millis()).await;
                     crate::cycles::AIS.record(started);
                     if last_ais_expiry.elapsed() >= Duration::from_secs(30) {
