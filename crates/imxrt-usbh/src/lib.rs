@@ -235,6 +235,23 @@ impl<const N: u8> HostController<N> {
         // halted, which the reset above guarantees.
         usb.USBMODE.write(usbmode::CM_HOST);
 
+        // What the controller says about itself.
+        //
+        // This decides how full-speed isochronous has to be built. Standard
+        // EHCI reaches a full-speed device only through a transaction
+        // translator, using split-transaction descriptors; a core that runs
+        // its port at full speed natively does not. HCSPARAMS bit 4 (PPC) and
+        // the companion-controller fields say which this is, and HCCPARAMS
+        // reports whether the frame list length is programmable -- both are
+        // cheaper to read than to infer.
+        defmt::info!(
+            "host caps: HCSPARAMS={=u32:#010x} HCCPARAMS={=u32:#010x} HWHOST={=u32:#010x} ID={=u32:#010x}",
+            usb.HCSPARAMS.read(),
+            usb.HCCPARAMS.read(),
+            usb.HWHOST.read(),
+            usb.ID.read()
+        );
+
         // Interrupt threshold 0: report completions immediately rather than
         // batching them across microframes.
         usb.USBCMD.write(0);
@@ -648,6 +665,35 @@ impl<const N: u8> HostController<N> {
     /// talk to a HID device at all -- and for something like a tuner, where
     /// the reports are commands rather than a stream, it is entirely
     /// sufficient.
+    /// Selects an alternate setting on an interface.
+    ///
+    /// A USB audio streaming interface advertises alternate 0 with no
+    /// endpoints at all and the real one on a later alternate. Selecting the
+    /// wrong alternate gives a device that is configured, reports no error,
+    /// and never sends a sample.
+    pub async fn set_interface(
+        &mut self,
+        pipe: &mut ControlPipe<N>,
+        endpoint: Endpoint,
+        interface: u8,
+        alternate: u8,
+    ) -> Result<(), Error> {
+        pipe.transfer(
+            endpoint,
+            SetupPacket {
+                // Standard request, host to device, to an interface.
+                request_type: 0x01,
+                request: request::SET_INTERFACE,
+                value: alternate as u16,
+                index: interface as u16,
+                length: 0,
+            },
+            &mut [],
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn hid_set_report(
         &mut self,
         pipe: &mut ControlPipe<N>,

@@ -194,3 +194,57 @@ pub fn detached() {
     READY.store(0, Ordering::Relaxed);
     CURRENT_HZ.store(0, Ordering::Relaxed);
 }
+
+/// Finds out whether this controller can drive the dongle's I/Q endpoint.
+///
+/// The streaming endpoint lives on alternate 1 of interface 1; alternate 0 has
+/// no endpoints at all, so the alternate has to be selected before anything
+/// will be sent. Selecting the wrong one gives a device that is configured,
+/// reports no error, and never sends a sample.
+pub async fn probe_iq<const N: u8>(
+    host: &mut imxrt_usbh::HostController<N>,
+    pipe: &mut imxrt_usbh::ControlPipe<N>,
+    interrupt: &mut InterruptPipe<N>,
+    endpoint: Endpoint,
+    iso_in: imxrt_usbh::EndpointDescriptor,
+    interface: u8,
+    alternate: u8,
+) {
+    if let Err(e) = host.set_interface(pipe, endpoint, interface, alternate).await {
+        defmt::warn!("funcube: SET_INTERFACE {=u8}/{=u8} failed: {}", interface, alternate, e);
+        return;
+    }
+    defmt::info!(
+        "funcube: selected interface {=u8} alternate {=u8}, probing ep {=u8:#04x} for {=u16} bytes",
+        interface,
+        alternate,
+        iso_in.address,
+        iso_in.max_packet_size
+    );
+
+    // Several attempts: the first frame after selecting an alternate is often
+    // empty while the device starts its converter, and one timeout would be
+    // read as "this cannot work" when it means "not yet".
+    for attempt in 1..=5u32 {
+        match interrupt
+            .iso_probe(endpoint, iso_in, embassy_time::Duration::from_millis(200))
+            .await
+        {
+            Ok(0) => defmt::info!("funcube: iso probe {=u32}: zero-length packet", attempt),
+            Ok(n) => {
+                let mut head = [0u8; 16];
+                interrupt.iso_bytes(&mut head);
+                defmt::info!(
+                    "funcube: iso probe {=u32}: {=usize} bytes: {=[u8]:#04x}",
+                    attempt,
+                    n,
+                    &head[..12]
+                );
+                return;
+            }
+            Err(e) => defmt::warn!("funcube: iso probe {=u32} failed: {}", attempt, e),
+        }
+        embassy_time::Timer::after(embassy_time::Duration::from_millis(20)).await;
+    }
+    defmt::warn!("funcube: no isochronous data through a queue head; iTDs are needed");
+}

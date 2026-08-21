@@ -315,6 +315,26 @@ pub async fn run(
                                                             hid.interrupt_out,
                                                         )
                                                         .await;
+
+                                                        // Does this controller
+                                                        // drive isochronous
+                                                        // through a queue
+                                                        // head? Asked once,
+                                                        // before the tuner
+                                                        // takes over the pipe.
+                                                        if let Some(iso) = cfg.iso_in {
+                                                            crate::funcube::probe_iq(
+                                                                &mut host,
+                                                                &mut pipe,
+                                                                &mut interrupt,
+                                                                endpoint,
+                                                                iso.endpoint,
+                                                                iso.interface,
+                                                                iso.alternate,
+                                                            )
+                                                            .await;
+                                                        }
+
                                                         // Serve tuning until
                                                         // the dongle is
                                                         // unplugged. `select`

@@ -69,6 +69,10 @@ impl EndpointDescriptor {
     pub fn is_interrupt(self) -> bool {
         self.transfer_type() == transfer_type::INTERRUPT
     }
+
+    pub fn is_isochronous(self) -> bool {
+        self.transfer_type() == transfer_type::ISOCHRONOUS
+    }
 }
 
 /// The endpoints of one interface.
@@ -106,6 +110,24 @@ pub struct ConfigurationInfo {
     /// same interface: on a FUNcube the streaming and control functions are
     /// distinct, and selecting one by class would lose the other.
     pub hid_interface: Option<InterfaceInfo>,
+    /// The isochronous IN endpoint that carries streamed samples, with the
+    /// interface and alternate it belongs to.
+    ///
+    /// The alternate matters as much as the endpoint. An audio streaming
+    /// interface advertises alternate 0 with no endpoints at all, so the
+    /// endpoint alone is not enough to use it -- a host that selects the
+    /// wrong alternate gets a device that is configured, reports no error,
+    /// and never sends a sample.
+    pub iso_in: Option<IsoEndpoint>,
+}
+
+/// An isochronous IN endpoint and where it lives.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct IsoEndpoint {
+    pub interface: u8,
+    pub alternate: u8,
+    pub endpoint: EndpointDescriptor,
 }
 
 /// Walks a descriptor run, yielding `(type, body)` for each entry.
@@ -164,6 +186,7 @@ pub fn parse_configuration(data: &[u8], prefer_class: Option<u8>) -> Option<Conf
         value: data[5],
         data_interface: None,
         hid_interface: None,
+        iso_in: None,
     };
 
     let mut current: Option<InterfaceInfo> = None;
@@ -200,6 +223,18 @@ pub fn parse_configuration(data: &[u8], prefer_class: Option<u8>) -> Option<Conf
                             iface.bulk_in.get_or_insert(ep);
                         } else {
                             iface.bulk_out.get_or_insert(ep);
+                        }
+                    } else if ep.is_isochronous() && ep.is_in() {
+                        // Recorded straight into the configuration rather than
+                        // the interface, because the useful fact is which
+                        // alternate to select, and the alternate is a property
+                        // of the interface descriptor this endpoint follows.
+                        if info.iso_in.is_none() && iface.alternate != 0 {
+                            info.iso_in = Some(IsoEndpoint {
+                                interface: iface.number,
+                                alternate: iface.alternate,
+                                endpoint: ep,
+                            });
                         }
                     } else if ep.is_interrupt() {
                         if ep.is_in() {

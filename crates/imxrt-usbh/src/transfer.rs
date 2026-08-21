@@ -58,6 +58,11 @@ pub mod request {
     pub const GET_DESCRIPTOR: u8 = 6;
     pub const SET_ADDRESS: u8 = 5;
     pub const SET_CONFIGURATION: u8 = 9;
+    /// Selects an alternate setting. Needed by any device whose streaming
+    /// endpoint lives on a non-zero alternate, which is every USB audio
+    /// device: alternate 0 is the zero-bandwidth one, present precisely so a
+    /// host can park the interface without giving up its bus allocation.
+    pub const SET_INTERFACE: u8 = 11;
 }
 
 /// Descriptor types.
@@ -125,7 +130,7 @@ pub struct HostMemory {
     /// buffers so that schedule construction stays in one place -- a queue
     /// head that is not in the ring is invisible to the controller, and that
     /// is a quiet failure rather than a loud one.
-    qh: [AlignedQh; 6],
+    qh: [AlignedQh; 7],
     /// SETUP, DATA and STATUS stages of one control transfer.
     qtds: [AlignedQtd; 3],
     /// One descriptor each for bulk IN and bulk OUT.
@@ -142,7 +147,15 @@ pub struct HostMemory {
     /// mid-transaction.
     int_qtds: [AlignedQtd; 2],
     int_buffers: [AlignedBuffer; 2],
+    /// One descriptor and a full-size buffer for the isochronous endpoint.
+    /// A full-speed isochronous packet runs to 1023 bytes, and the FUNcube
+    /// asks for 792, so the 512-byte bounce buffers above will not do.
+    iso_qtd: AlignedQtd,
+    iso_buffer: AlignedIsoBuffer,
 }
+
+#[repr(C, align(4096))]
+struct AlignedIsoBuffer(UnsafeCell<[u8; 1024]>);
 
 /// Index of each queue head within [`HostMemory::qh`].
 mod qh_index {
@@ -155,6 +168,8 @@ mod qh_index {
     /// would let the controller execute the same queue head twice per frame.
     pub const INT_IN: usize = 4;
     pub const INT_OUT: usize = 5;
+    /// The isochronous head, also periodic.
+    pub const ISO: usize = 6;
 }
 
 // SAFETY: a `HostController` owns its `HostMemory` exclusively; the cells exist
@@ -177,7 +192,7 @@ impl Default for HostMemory {
 impl HostMemory {
     pub const fn new() -> Self {
         Self {
-            qh: [const { AlignedQh(UnsafeCell::new(Qh::new())) }; 6],
+            qh: [const { AlignedQh(UnsafeCell::new(Qh::new())) }; 7],
             qtds: [
                 AlignedQtd(UnsafeCell::new(Qtd::new())),
                 AlignedQtd(UnsafeCell::new(Qtd::new())),
@@ -200,6 +215,8 @@ impl HostMemory {
                 AlignedBuffer(UnsafeCell::new([0; 512])),
                 AlignedBuffer(UnsafeCell::new([0; 512])),
             ],
+            iso_qtd: AlignedQtd(UnsafeCell::new(Qtd::new())),
+            iso_buffer: AlignedIsoBuffer(UnsafeCell::new([0; 1024])),
         }
     }
 
@@ -246,6 +263,18 @@ impl HostMemory {
     fn int_buffer_ptr(&self, index: usize) -> *mut u8 {
         self.int_buffers[index].0.get() as *mut u8
     }
+
+    #[allow(clippy::mut_from_ref)]
+    fn iso_qtd(&self) -> &mut Qtd {
+        // SAFETY: exclusive by ownership -- see the Sync note above.
+        unsafe { &mut *self.iso_qtd.0.get() }
+    }
+
+    fn iso_buffer_ptr(&self) -> *mut u8 {
+        self.iso_buffer.0.get() as *mut u8
+    }
+
+    pub const MAX_ISO_LEN: usize = 1024;
 
     #[allow(clippy::mut_from_ref)]
     fn qtd(&self, index: usize) -> &mut Qtd {
@@ -313,8 +342,10 @@ pub fn init_schedule<const N: u8>(
     // links from there.
     mem.qh_at(qh_index::INT_IN)
         .set_next_qh(mem.qh_at(qh_index::INT_OUT) as *const Qh);
-    mem.qh_at(qh_index::INT_OUT).set_terminate_link();
-    for index in [qh_index::INT_IN, qh_index::INT_OUT] {
+    mem.qh_at(qh_index::INT_OUT)
+        .set_next_qh(mem.qh_at(qh_index::ISO) as *const Qh);
+    mem.qh_at(qh_index::ISO).set_terminate_link();
+    for index in [qh_index::INT_IN, qh_index::INT_OUT, qh_index::ISO] {
         mem.qh_at(index).clean_invalidate();
     }
     let base = crate::periodic::install(
@@ -939,6 +970,74 @@ impl<const N: u8> InterruptPipe<N> {
         // SAFETY: bounded by both the posted length and the caller's buffer.
         unsafe { core::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), copy) };
         Ok(copy)
+    }
+}
+
+impl<const N: u8> InterruptPipe<N> {
+    /// Points the isochronous queue head at an endpoint and posts one IN.
+    ///
+    /// A probe rather than a streaming interface, and deliberately so: it is
+    /// not obvious that this works at all.
+    ///
+    /// EHCI describes isochronous transfers with iTDs, not queue heads, and
+    /// reaches a full-speed device only through a transaction translator. This
+    /// core has neither -- `HCSPARAMS` reports no companion controller, and
+    /// the port runs at full speed natively. Full-speed *interrupt* transfers
+    /// already work here through a plain queue head with no split-transaction
+    /// fields, which standard EHCI would not allow either, so the question is
+    /// whether isochronous behaves the same way.
+    ///
+    /// The reason to doubt it: a queue head has no transfer-type field, so the
+    /// controller treats it as control, bulk or interrupt and waits for a
+    /// handshake. Isochronous endpoints do not send one. If that is how this
+    /// core behaves, this returns a timeout and the answer is that iTDs are
+    /// needed after all -- which is worth one experiment to find out rather
+    /// than a day of speculative descriptor work.
+    pub async fn iso_probe(
+        &mut self,
+        device: Endpoint,
+        iso_in: crate::EndpointDescriptor,
+        timeout: Duration,
+    ) -> Result<usize, Error> {
+        let mem = self.mem;
+        let qh = mem.qh_at(qh_index::ISO);
+        qh.configure(
+            device.address,
+            iso_in.number(),
+            device.qh_speed(),
+            iso_in.max_packet_size,
+            false,
+            false,
+            false,
+        );
+        crate::periodic::set_interrupt_schedule(qh, crate::periodic::S_MASK_FRAME_START);
+        qh.clean_invalidate();
+
+        let len = (iso_in.max_packet_size as usize).min(HostMemory::MAX_ISO_LEN);
+        let ptr = mem.iso_buffer_ptr();
+        let qtd = mem.iso_qtd();
+
+        dcache::clean_invalidate(ptr as usize, HostMemory::MAX_ISO_LEN);
+        qtd.prepare(pid::IN, ptr, len, false, true);
+        qtd.set_terminate();
+        qtd.clean_invalidate();
+
+        qh.queue(qtd as *const Qtd);
+        qh.clean_invalidate();
+
+        wait_for_qtd_timeout::<N>(qtd, qh, timeout).await?;
+
+        let received = len - qtd.bytes_remaining();
+        dcache::invalidate(ptr as usize, HostMemory::MAX_ISO_LEN);
+        Ok(received)
+    }
+
+    /// The first bytes of the last isochronous packet, for inspection.
+    pub fn iso_bytes(&self, out: &mut [u8]) {
+        let ptr = self.mem.iso_buffer_ptr();
+        let n = out.len().min(HostMemory::MAX_ISO_LEN);
+        // SAFETY: bounded by the buffer length.
+        unsafe { core::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), n) };
     }
 }
 
