@@ -183,19 +183,27 @@ pub async fn run(
     // up before the USB cable has even enumerated, so gating on it does
     // nothing at all -- which is exactly the mistake that made this look
     // fixed once and then come back.
-    match embassy_time::with_timeout(
-        embassy_time::Duration::from_secs(15),
-        stack.wait_link_up(),
-    )
-    .await
-    {
-        Ok(()) => defmt::info!("bridge link up, starting USB host"),
-        Err(_) => defmt::warn!("bridge link not up after 15s, starting USB host anyway"),
-    }
-
-    // Let the link settle before competing for the executor with it.
-    embassy_time::Timer::after(embassy_time::Duration::from_millis(500)).await;
-
+    // Silence the host controller *before* waiting for anything.
+    //
+    // This used to happen after the link came up, and that was the bug. A
+    // software reset -- which is what the link watchdog and the bootloader
+    // entry both perform -- does not reset the USB host controller. It wakes
+    // into the new firmware exactly as the old one left it: running, periodic
+    // schedule enabled, frame list still pointing at the previous queue heads,
+    // isochronous ring still armed. It then goes on fetching descriptors and
+    // writing samples into OCRAM at 768 KB/s all the way through boot --
+    // straight across the window where the *device* controller is enumerating
+    // with the host computer.
+    //
+    // The symptom was the computer enabling the CDC-NCM data interface and
+    // withdrawing it a few milliseconds later, two attachments in five, which
+    // looked for a long time like a fault in the network class. It appeared
+    // only once this firmware could stream continuously; before that the host
+    // side did short transfers that finish on their own.
+    //
+    // `Host::new` stops and resets the controller as its first act, so simply
+    // doing it here rather than later is the whole fix.
+    //
     // SAFETY: nothing else in this firmware touches USB2 or USBPHY2. The BSP
     // drops those instances during board setup rather than handing them out,
     // so there is no token to take.
@@ -218,6 +226,29 @@ pub async fn run(
         STATUS.store(status::CONTROLLER_ERROR, Ordering::Relaxed);
         core::future::pending::<()>().await;
     }
+
+    // Now wait for the link, before polling the port.
+    //
+    // The original reason for this wait still holds: enumeration polls, and
+    // doing that while the computer is still configuring the CDC-NCM
+    // interface competes for the executor at exactly the wrong moment. What
+    // changed is that the controller is already silent by the time we get
+    // here, so waiting no longer means leaving a previous session's schedule
+    // running.
+    //
+    // Bounded rather than unconditional: if the link never comes up the host
+    // side must still run, or a network problem would hide the USB host
+    // entirely and make it impossible to debug either.
+    match embassy_time::with_timeout(
+        embassy_time::Duration::from_secs(15),
+        stack.wait_link_up(),
+    )
+    .await
+    {
+        Ok(()) => defmt::info!("bridge link up, starting USB host"),
+        Err(_) => defmt::warn!("bridge link not up after 15s, starting USB host anyway"),
+    }
+    embassy_time::Timer::after(embassy_time::Duration::from_millis(500)).await;
 
     // Builds the control -> bulk IN -> bulk OUT ring and enables the
     // asynchronous schedule.
@@ -330,6 +361,11 @@ pub async fn run(
                                                 // the note in `funcube`.
                                                 match cfg.hid_interface {
                                                     Some(hid) => {
+                                                        // Only now is there
+                                                        // anything for the
+                                                        // periodic schedule
+                                                        // to do.
+                                                        imxrt_usbh::enable_periodic::<2>();
                                                         crate::funcube::query(
                                                             &mut interrupt,
                                                             endpoint,

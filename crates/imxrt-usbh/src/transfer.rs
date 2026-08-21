@@ -367,7 +367,10 @@ pub fn init_schedule<const N: u8>(
     // with `USBMODE`. Writing what looks like a device address here is
     // correct and is the sort of thing worth saying out loud.
     usb.DEVICEADDR.write(base);
-    usb.USBCMD.write(usb.USBCMD.read() | usbcmd::ASE | usbcmd::PSE);
+
+    // The asynchronous schedule always; the periodic one only when something
+    // needs it -- see `enable_periodic`.
+    usb.USBCMD.write(usb.USBCMD.read() | usbcmd::ASE);
 
     (
         ControlPipe { mem },
@@ -1066,6 +1069,29 @@ impl<const N: u8> InterruptPipe<N> {
         // SAFETY: bounded by the buffer length.
         unsafe { core::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), n) };
     }
+}
+
+/// Starts the periodic schedule.
+///
+/// Deliberately not done at initialisation. The periodic schedule is walked
+/// every microframe forever once enabled, and until a device that needs it is
+/// attached its queue heads are unconfigured -- zero endpoint, zero maximum
+/// packet size, zero multiplier. A device with no periodic endpoints, such as
+/// an RTL-SDR, has no use for any of it.
+///
+/// Left running regardless, that produced an imprecise bus fault inside the
+/// host interrupt and a board that rebooted every couple of seconds. Enabling
+/// it only when there is something to schedule is both the fix and the more
+/// honest description of what it is for.
+pub fn enable_periodic<const N: u8>() {
+    let usb = crate::regs_usb::<N>();
+    usb.USBCMD.write(usb.USBCMD.read() | usbcmd::PSE);
+}
+
+/// Stops the periodic schedule, for when the device that needed it is gone.
+pub fn disable_periodic<const N: u8>() {
+    let usb = crate::regs_usb::<N>();
+    usb.USBCMD.write(usb.USBCMD.read() & !usbcmd::PSE);
 }
 
 /// Polls a descriptor to completion.

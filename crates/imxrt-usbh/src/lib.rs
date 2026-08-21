@@ -49,7 +49,8 @@ pub use descriptors::{
 };
 pub use regs::PortSpeed;
 pub use transfer::{
-    descriptor_type, init_schedule, request, BulkPipe, ControlPipe, Endpoint, HostMemory,
+    descriptor_type, disable_periodic, enable_periodic, init_schedule, request, BulkPipe,
+    ControlPipe, Endpoint, HostMemory,
     InterruptPipe,
     SetupPacket,
 };
