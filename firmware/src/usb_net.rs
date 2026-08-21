@@ -6,10 +6,14 @@
 
 use embassy_executor::Spawner;
 use embassy_net::{Ipv4Address, Ipv4Cidr, Runner as NetRunner, Stack, StackResources};
-use embassy_usb::class::cdc_ncm::embassy_net::{
+// The local copy of the class, not embassy-usb's. See `crates/cdc-ncm`: it is
+// the same code apart from sending CONNECTION_SPEED_CHANGE, without which
+// macOS withdraws the data interface a few tens of milliseconds after
+// enabling it, roughly two attachments in five.
+use cdc_ncm::embassy_net::{
     Device, Runner as NcmRunner, State as NetDeviceState,
 };
-use embassy_usb::class::cdc_ncm::{CdcNcmClass, State as NcmState};
+use cdc_ncm::{CdcNcmClass, State as NcmState};
 use embassy_usb::{Builder, Config, UsbDevice};
 use embassy_usb_imxrt::{Driver, EndpointMemory, Instances, Speed, State as UsbState};
 use static_cell::{ConstStaticCell, StaticCell};

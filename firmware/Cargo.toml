@@ -27,6 +27,7 @@ embassy-sync.workspace = true
 embassy-futures.workspace = true
 
 embassy-usb.workspace = true
+cdc-ncm.workspace = true
 embassy-net.workspace = true
 
 edge-dhcp.workspace = true

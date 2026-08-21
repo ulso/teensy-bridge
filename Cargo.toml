@@ -10,6 +10,7 @@ members = [
     "crates/spectrum",
     "crates/demod",
     "crates/fcd",
+    "crates/cdc-ncm",
     "crates/adsb",
     "crates/ais",
 ]
@@ -78,6 +79,7 @@ rand_core = { version = "0.10", default-features = false }
 bridge-core = { path = "crates/bridge-core" }
 embassy-time-imxrt = { path = "crates/embassy-time-imxrt" }
 embassy-usb-imxrt = { path = "crates/embassy-usb-imxrt", features = ["defmt"] }
+cdc-ncm = { path = "crates/cdc-ncm", features = ["defmt"] }
 imxrt-usbh = { path = "crates/imxrt-usbh", features = ["defmt"] }
 
 [profile.dev]

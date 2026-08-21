@@ -88,6 +88,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cdc-ncm"
+version = "0.1.0"
+dependencies = [
+ "defmt",
+ "embassy-futures",
+ "embassy-net-driver-channel",
+ "embassy-usb",
+ "embassy-usb-driver",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1248,6 +1259,7 @@ dependencies = [
  "adsb",
  "ais",
  "bridge-core",
+ "cdc-ncm",
  "cortex-m",
  "cortex-m-rt",
  "defmt",

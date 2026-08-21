@@ -375,6 +375,14 @@ pub async fn run(
                                                                 .await;
                                                             }
                                                         }
+                                                        // Take the periodic
+                                                        // pipes out of
+                                                        // service before the
+                                                        // next device is
+                                                        // enumerated into the
+                                                        // same address.
+                                                        iso_stream.stop();
+                                                        interrupt.stop();
                                                         crate::funcube::detached();
                                                     }
                                                     None => defmt::warn!(

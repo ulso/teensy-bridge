@@ -314,6 +314,17 @@ impl Qh {
         self.overlay.token.write(0);
     }
 
+    /// Clears the overlay so the controller finds nothing to execute.
+    ///
+    /// Not a halt in the error sense: this queue head stays in the schedule
+    /// and stays valid, it simply has no work. That is the state a queue head
+    /// should be left in when its device is unplugged.
+    pub fn halt(&mut self) {
+        self.current_qtd.write(0);
+        self.overlay = Qtd::new();
+        self.overlay.token.write(0);
+    }
+
     /// Ends a horizontal-link chain.
     ///
     /// The asynchronous ring is circular and never terminates; a periodic

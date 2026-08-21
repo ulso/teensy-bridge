@@ -1,0 +1,16 @@
+[package]
+name = "cdc-ncm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "CDC-NCM device class, with the CONNECTION_SPEED_CHANGE notification macOS requires"
+
+[dependencies]
+embassy-usb = { workspace = true }
+embassy-usb-driver = { workspace = true }
+embassy-net-driver-channel = { workspace = true }
+embassy-futures = { workspace = true }
+defmt = { workspace = true, optional = true }
+
+[features]
+defmt = ["dep:defmt"]

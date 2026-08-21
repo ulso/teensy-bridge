@@ -917,6 +917,24 @@ impl<const N: u8> InterruptPipe<N> {
         self.configured = int_in.is_some() || int_out.is_some();
     }
 
+    /// Takes both interrupt queue heads out of service.
+    ///
+    /// Same reasoning as `StreamPipe::stop`: the descriptors name a device
+    /// address that the next device to enumerate will be given.
+    pub fn stop(&mut self) {
+        for index in [qh_index::INT_IN, qh_index::INT_OUT, qh_index::ISO] {
+            let qh = self.mem.qh_at(index);
+            qh.halt();
+            qh.clean_invalidate();
+        }
+        for index in 0..2 {
+            let qtd = self.mem.int_qtd(index);
+            qtd.deactivate();
+            qtd.clean_invalidate();
+        }
+        self.configured = false;
+    }
+
     /// Sends one report on the interrupt OUT endpoint.
     pub async fn write(&mut self, data: &[u8]) -> Result<usize, Error> {
         if !self.configured {

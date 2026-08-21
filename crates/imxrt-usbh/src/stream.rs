@@ -355,6 +355,33 @@ impl<const N: u8> StreamPipe<N> {
         self.delivered
     }
 
+    /// Takes the stream out of the schedule.
+    ///
+    /// Must be called when the device goes away. The queue head stays linked
+    /// -- unlinking a live schedule needs the doorbell handshake and is not
+    /// worth it -- but every descriptor is deactivated, and a queue head with
+    /// no active descriptor is walked and skipped.
+    ///
+    /// Leaving it armed is not harmless. The descriptors still name a device
+    /// address and endpoint, and the next device to enumerate is given the
+    /// same address: an RTL-SDR's bulk data endpoint is endpoint 1 IN, which
+    /// is exactly what a FUNcube's isochronous endpoint was. The controller
+    /// would then drive one endpoint from two queue heads in two different
+    /// schedules.
+    pub fn stop(&mut self) {
+        for index in 0..RING_SLOTS {
+            let qtd = self.mem.qtd(index);
+            qtd.deactivate();
+            qtd.set_terminate();
+            qtd.clean_invalidate();
+        }
+        let qh = self.qh();
+        qh.halt();
+        qh.clean_invalidate();
+        self.running = false;
+        self.state = RingState::new();
+    }
+
     pub fn is_running(&self) -> bool {
         self.running
     }
