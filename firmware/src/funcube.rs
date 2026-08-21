@@ -92,6 +92,29 @@ pub async fn query<const N: u8>(
         }
     }
 
+    // Switch the front end on.
+    //
+    // The dongle keeps these across a tune but not across power, and this
+    // firmware never set them -- so after a cold start the LNA and mixer gain
+    // were whatever the last host left them at, which for a freshly powered
+    // dongle is off. That is a receiver that works and is deaf, which looks
+    // like a bad antenna or an empty band rather than a setting.
+    for (name, set, get, value) in [
+        ("lna", fcd::command::SET_LNA_GAIN, fcd::command::GET_LNA_GAIN, 1u8),
+        ("mixer", fcd::command::SET_MIXER_GAIN, fcd::command::GET_MIXER_GAIN, 1u8),
+    ] {
+        if exchange(interrupt, &fcd::set_u8(set, value), &mut reply).await.is_ok() {
+            if let Ok(n) = exchange(interrupt, &fcd::query(get), &mut reply).await {
+                match fcd::value_u8(&reply[..n], get) {
+                    Ok(read) => defmt::info!("funcube: {=str} gain {=u8}", name, read),
+                    Err(_) => defmt::warn!("funcube: {=str} readback failed", name),
+                }
+            }
+        } else {
+            defmt::warn!("funcube: could not set {=str}", name);
+        }
+    }
+
     match exchange(interrupt, &fcd::query(fcd::command::GET_FREQ_HZ), &mut reply).await {
         Ok(n) => match fcd::frequency_hz(&reply[..n]) {
             Ok(hz) => {
@@ -306,6 +329,10 @@ pub async fn stream_iq<const N: u8>(
     // 192 kHz of 16-bit I/Q. The chain decimates from here.
     const SAMPLE_RATE_HZ: u32 = 192_000;
     let mut chain = crate::audio::Chain::new(SAMPLE_RATE_HZ);
+    // 192 kHz divides by 2 to the 96 kHz the AIS demodulator wants, so both
+    // channels fit with no resampling. Unlike ADS-B, which needs a megabit a
+    // second of pulse timing and cannot be done in this bandwidth at all.
+    let mut ais = crate::ais_rx::Receiver::at_rate(SAMPLE_RATE_HZ);
 
     let mut buf = [0u8; 4096];
     let mut window = embassy_time::Instant::now();
@@ -333,6 +360,10 @@ pub async fn stream_iq<const N: u8>(
                 // Only when someone is listening. The chain is not free, and
                 // running it for nobody would spend a fifth of the core on
                 // audio that is thrown away.
+                if crate::ais_rx::is_enabled() {
+                    ais.process_iq16(&buf[..n], embassy_time::Instant::now().as_millis())
+                        .await;
+                }
                 if crate::audio::is_listening() {
                     // Timed, because this chain has now overrun the processor
                     // twice -- once when a filter ran for a mode that did not

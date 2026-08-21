@@ -28,12 +28,34 @@ pub const FREQUENCY_HZ: u32 = 162_000_000;
 /// The sample rate the demodulator is built around. See the module note.
 pub const SAMPLE_RATE_HZ: u32 = 2_400_000;
 
+/// Rate the demodulator runs at, whatever the radio delivers.
+///
+/// Ten samples per 9600-baud symbol. Everything downstream -- the
+/// discriminator, the bit clock, the framing -- is built for this rate, so a
+/// different front end changes only how far the input is decimated to reach
+/// it. From an RTL-SDR's 2.4 Msps that is a factor of 25; from a FUNcube's
+/// 192 kHz it is 2.
+pub const CHANNEL_RATE_TARGET_HZ: u32 = 96_000;
+
 /// Channel offsets from [`FREQUENCY_HZ`]: AIS 1 at 161.975, AIS 2 at 162.025.
 const CHANNEL_OFFSETS_HZ: [f32; 2] = [-25_000.0, 25_000.0];
 
 /// 2.4 MHz to 96 kHz.
 const DECIMATION: usize = 25;
 const CHANNEL_RATE_HZ: u32 = SAMPLE_RATE_HZ / DECIMATION as u32;
+
+/// Whether a sample rate reaches the channel rate by whole-number decimation.
+///
+/// A fractional factor would need resampling, and a symbol period that is not
+/// a whole number of samples defeats the bit clock -- so an unusable rate is
+/// refused rather than approximated.
+pub const fn decimation_for(sample_rate_hz: u32) -> Option<usize> {
+    if sample_rate_hz % CHANNEL_RATE_TARGET_HZ == 0 {
+        Some((sample_rate_hz / CHANNEL_RATE_TARGET_HZ) as usize)
+    } else {
+        None
+    }
+}
 
 /// Taps in the channel filter.
 ///
@@ -154,23 +176,70 @@ impl Receiver {
     /// produces nothing is harder to diagnose than one that says why.
     pub fn new_after(previous: Self, sample_rate_hz: u32) -> Self {
         drop(previous);
-        if sample_rate_hz != SAMPLE_RATE_HZ {
-            defmt::warn!(
-                "ais: {=u32} Hz gives a fractional symbol period; AIS needs {=u32}",
-                sample_rate_hz,
-                SAMPLE_RATE_HZ
-            );
-        }
-        Self::new()
+        Self::at_rate(sample_rate_hz)
     }
 
-    /// Feeds one buffer of interleaved unsigned IQ.
+    /// Builds a receiver for whatever rate the attached radio delivers.
+    pub fn at_rate(sample_rate_hz: u32) -> Self {
+        let Some(decimation) = decimation_for(sample_rate_hz) else {
+            defmt::warn!(
+                "ais: {=u32} Hz does not divide to {=u32}; the symbol period \
+                 would be fractional and the bit clock cannot lock",
+                sample_rate_hz,
+                CHANNEL_RATE_TARGET_HZ
+            );
+            return Self::new();
+        };
+        let mut receiver = Self::new();
+        for (channel, offset_hz) in receiver.channels.iter_mut().zip(CHANNEL_OFFSETS_HZ) {
+            channel.nco.set_frequency(-offset_hz, sample_rate_hz as f32);
+            // Twelve kilohertz of passband: an AIS channel is 25 kHz wide and
+            // the filter is symmetric about the channel centre.
+            channel.filter =
+                FirDecimator::new(decimation, 12_000.0 / sample_rate_hz as f32);
+        }
+        defmt::info!(
+            "ais: {=u32} Hz decimated by {=usize} to {=u32} Hz",
+            sample_rate_hz,
+            decimation,
+            CHANNEL_RATE_TARGET_HZ
+        );
+        receiver
+    }
+
+    /// Feeds one buffer of interleaved unsigned 8-bit IQ.
     pub async fn process(&mut self, iq: &[u8], now_ms: u64) {
+        self.process_with(iq, 2, |p| from_iq(p[0], p[1]), now_ms).await
+    }
+
+    /// Feeds 16-bit signed IQ, as a FUNcube sends it.
+    pub async fn process_iq16(&mut self, iq: &[u8], now_ms: u64) {
+        self.process_with(
+            iq,
+            4,
+            |p| {
+                demod::from_iq16(
+                    i16::from_le_bytes([p[0], p[1]]),
+                    i16::from_le_bytes([p[2], p[3]]),
+                )
+            },
+            now_ms,
+        )
+        .await
+    }
+
+    async fn process_with(
+        &mut self,
+        iq: &[u8],
+        stride: usize,
+        decode: impl Fn(&[u8]) -> demod::C32,
+        now_ms: u64,
+    ) {
         let mut body = [0u8; MAX_PAYLOAD_BYTES];
         let mut found: Option<usize> = None;
 
-        for pair in iq.chunks_exact(2) {
-            let sample = from_iq(pair[0], pair[1]);
+        for pair in iq.chunks_exact(stride) {
+            let sample = decode(pair);
             for channel in self.channels.iter_mut() {
                 let mixed = sample.mul(channel.nco.next());
                 let Some(low) = channel.filter.push(mixed) else {
