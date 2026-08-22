@@ -25,23 +25,39 @@ use embassy_sync::mutex::Mutex;
 /// Midway between the two AIS channels, so one tuning covers both.
 pub const FREQUENCY_HZ: u32 = 162_000_000;
 
-/// The sample rate the demodulator is built around. See the module note.
-pub const SAMPLE_RATE_HZ: u32 = 2_400_000;
+/// The sample rate asked of the radio when AIS is switched on.
+///
+/// AIS occupies about 75 kHz -- two 25 kHz channels 50 kHz apart -- so the
+/// 2.4 Msps this used to request was thirty times more spectrum than the
+/// decoder looks at, and every one of those samples still cost an oscillator
+/// step, a complex multiply and a ring-buffer write, per channel. That is what
+/// starved the executor: the watchdog's stall record pointed straight at
+/// `FirDecimator::push`.
+///
+/// Splitting the decimation into two stages was the obvious-looking fix and
+/// would have made it worse. The 48-tap dot product already runs only on
+/// output samples, 96,000 a second rather than 2.4 million, so a second stage
+/// adds pushes and taps without removing any. The cost is per *input* sample,
+/// and the only way to cut it is to take fewer of them.
+///
+/// 288 kHz is a multiple of the channel rate, so the symbol period stays a
+/// whole number of samples, and it is inside the radio's lower rate range.
+pub const SAMPLE_RATE_HZ: u32 = 288_000;
 
 /// Rate the demodulator runs at, whatever the radio delivers.
 ///
 /// Ten samples per 9600-baud symbol. Everything downstream -- the
 /// discriminator, the bit clock, the framing -- is built for this rate, so a
 /// different front end changes only how far the input is decimated to reach
-/// it. From an RTL-SDR's 2.4 Msps that is a factor of 25; from a FUNcube's
+/// it. From an RTL-SDR's 288 kHz that is a factor of 3; from a FUNcube's
 /// 192 kHz it is 2.
 pub const CHANNEL_RATE_TARGET_HZ: u32 = 96_000;
 
 /// Channel offsets from [`FREQUENCY_HZ`]: AIS 1 at 161.975, AIS 2 at 162.025.
 const CHANNEL_OFFSETS_HZ: [f32; 2] = [-25_000.0, 25_000.0];
 
-/// 2.4 MHz to 96 kHz.
-const DECIMATION: usize = 25;
+/// Derived, so the two cannot drift apart.
+const DECIMATION: usize = (SAMPLE_RATE_HZ / CHANNEL_RATE_TARGET_HZ) as usize;
 const CHANNEL_RATE_HZ: u32 = SAMPLE_RATE_HZ / DECIMATION as u32;
 
 /// Whether a sample rate reaches the channel rate by whole-number decimation.
@@ -85,11 +101,6 @@ static PEAK_LEVEL: AtomicU32 = AtomicU32::new(0);
 static REJECTED: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_enabled(on: bool) {
-    if on && crate::audio::is_listening() {
-        // As for ADS-B: the audio stops, and unexplained silence reads as a
-        // fault. See the note at the audio call in `rtl_tcp::idle_pump`.
-        defmt::info!("ais: suspending audio, they do not fit together");
-    }
     if on {
         // ADS-B costs about two thirds of a core on its own and this costs a
         // large fraction of the rest, so the two together do not fit. Running

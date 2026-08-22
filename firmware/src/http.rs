@@ -716,9 +716,11 @@ fn handle_command(payload: &[u8]) {
         let on = value.trim() != "0";
         crate::ais_rx::set_enabled(on);
         if on {
-            // 2.4 Msps gives exactly 250 samples per 9600-baud symbol, and so
-            // ten per symbol after decimating by 25. At 2.048 it is 213.33 and
-            // the fraction would have to be resampled away.
+            // Deliberately low. The decoder needs ten samples per 9600-baud
+            // symbol, which the 96 kHz channel rate gives; the input rate only
+            // has to be a whole multiple of that. Asking for 2.4 Msps, as this
+            // used to, bought thirty times more spectrum than AIS occupies and
+            // cost enough per sample to starve the executor.
             crate::spectrum_feed::request_rate(crate::ais_rx::SAMPLE_RATE_HZ);
             // Ships are distant and the signal narrow, so sensitivity wins
             // over headroom, as with ADS-B.

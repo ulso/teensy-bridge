@@ -299,18 +299,14 @@ async fn idle_pump(
                 // network, no serial console, no fault and no reset. That is
                 // precisely what pressing the ADS-B button used to do.
                 //
-                // AIS is the same story, measured the same way: with a
-                // listener attached it took a watchdog reset within ten
-                // seconds. Both decoders must have every buffer -- a skipped
-                // one is a missed aircraft or a missed vessel, not a slower
-                // update -- so the audio is what gives way.
+                // AIS is not in that list any more. It used to be, when it
+                // was fed 2.4 Msps and could not keep up either; at 288 kHz it
+                // costs 306 parts per thousand and leaves room to listen to
+                // the marine channel while decoding it, which is worth having.
                 //
-                // Nothing much is lost by it. Enabling ADS-B retunes the radio
-                // to 1090 MHz, and AIS to 162 MHz, where the audio would be an
-                // unmodulated carrier and a burst of GMSK respectively.
-                let decoding =
-                    crate::adsb_rx::is_enabled() || crate::ais_rx::is_enabled();
-                if crate::audio::is_listening() && !decoding {
+                // Nothing much is lost when ADS-B does take the audio: it
+                // retunes to 1090 MHz, where there is nothing to listen to.
+                if crate::audio::is_listening() && !crate::adsb_rx::is_enabled() {
                     let started = crate::cycles::now();
                     chain.process(&buf[..n]);
                     crate::cycles::AUDIO.record(started);
