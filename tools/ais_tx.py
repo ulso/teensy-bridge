@@ -49,9 +49,16 @@ CHANNELS = {"a": 161_975_000, "b": 162_025_000}
 LO_OFFSET_HZ = 200_000
 
 #: The transmitter will not ask for more than this, whatever it is told.
-MAX_GAIN_DB = -60.0
-#: Hardware minimum, and the default: about -90 dBm out, which is still a
-#: strong signal down a cable with no path loss to speak of.
+#:
+#: A Pluto reaches roughly +7 dBm flat out, so -40 dB of attenuation puts it
+#: near -33 dBm. That is far below the +10 dBm a FUNcube front end is rated to
+#: survive, and below the -20 dBm where it stops being linear -- but it is a
+#: very strong signal for a receiver on the end of a cable with no path loss.
+MAX_GAIN_DB = -40.0
+#: Hardware minimum, and the default. It is not a useful transmit level: it
+#: was chosen as a safe starting point and turned out to be some seventy
+#: decibels below what a receiver on the far end of a cable can hear, which is
+#: worth knowing before concluding that a decoder is broken.
 MIN_GAIN_DB = -89.75
 
 
