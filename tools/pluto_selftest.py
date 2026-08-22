@@ -26,6 +26,24 @@ TONE_HZ = 100_000
 TX_GAIN_DB = -20
 
 
+
+def tx_lo_power(sdr, on: bool):
+    """Powers the transmit oscillator up or down.
+
+    It defaults to down, and pushing a buffer does not raise it -- which is a
+    quiet way to appear to transmit while emitting nothing at all. Every
+    measurement then reads as a weak or missing signal: the receiver's noise
+    floor still lifts a little from the board's own broadband hash, the
+    spectrum shows something, and only the absence of any change with transmit
+    gain gives it away.
+
+    Found the hard way. With the oscillator down a tone measured 8 dB above the
+    noise floor through a direct wire; with it up, 97 dB.
+    """
+    lo = next(c for c in sdr._ctx.find_device("ad9361-phy").channels
+              if c.output and c.id == "altvoltage1")
+    lo.attrs["powerdown"].value = "0" if on else "1"
+
 def measure(sdr, tone):
     sdr.rx()
     x = sdr.rx()
@@ -60,6 +78,7 @@ def main(uri="ip:pluto.local", lo=161_975_000):
             sdr.tx_destroy_buffer()
             sdr.tx_cyclic_buffer = True
             sdr.tx(cw)
+            tx_lo_power(sdr, True)
             time.sleep(0.5)
             snr, peak = measure(sdr, TONE_HZ)
             results[label] = snr
@@ -79,6 +98,7 @@ def main(uri="ip:pluto.local", lo=161_975_000):
             phy.debug_attrs["loopback"].value = "0"
         except Exception:
             pass
+        tx_lo_power(sdr, False)
         sdr.tx_destroy_buffer()
         sdr.tx_hardwaregain_chan0 = -89.75
 
