@@ -287,6 +287,14 @@ static EXECUTOR: StaticCell<Executor> = StaticCell::new();
 fn main() -> ! {
     stack::paint();
 
+    // The two boards differ in pin count and in what is brought out, but not
+    // in the parts this firmware uses: the same processor, the same 512 KiB of
+    // FlexRAM, the same OCRAM, and the log UART on the same two pins. A 4.0
+    // has no Ethernet or SD, neither of which is touched here, and its USB
+    // host lines come out on pads underneath rather than on a header.
+    #[cfg(feature = "board-t40")]
+    let mut board = bsp::board::t40(bsp::board::instances());
+    #[cfg(not(feature = "board-t40"))]
     let mut board = bsp::board::t41(bsp::board::instances());
 
     // Logging first, so anything that fails below actually says so. LPUART6 is
