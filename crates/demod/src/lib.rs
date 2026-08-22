@@ -398,6 +398,66 @@ impl Deemphasis {
     }
 }
 
+/// Removes the constant term from an I/Q stream.
+///
+/// # Why the audio path needs this
+///
+/// A quadrature receiver leaks its own local oscillator into its mixer, and
+/// that leakage lands at exactly zero hertz -- the middle of the tuned span --
+/// as a steady offset on I and Q. It is not a signal and it never goes away.
+///
+/// In AM it is harmless: the magnitude of a constant is a constant, and the
+/// audio high-pass removes it. In FM it corrupts the discriminator's idea of
+/// where the phasor is. In CW and sideband it is audible and maddening,
+/// because those modes translate the tuned centre to a fixed audio pitch: the
+/// leakage arrives as a tone that sits at the same frequency however the radio
+/// is tuned and whatever is on the air. Measured on a FUNcube Dongle at seven
+/// tunings from 7 to 50 MHz, it was 701 Hz at forty thousand times the noise
+/// floor, identical at every one of them.
+///
+/// # Why it is applied before the mixer
+///
+/// The offset is at the tuner's centre, so it is at zero hertz only until the
+/// oscillator moves everything. Removing it afterwards would notch whatever
+/// the listener had tuned to instead of the leakage.
+///
+/// The consequence is a notch at the exact centre of the span. That is
+/// unavoidable -- the leakage and a signal there are indistinguishable -- and
+/// it is why receivers of this kind are listened to slightly off-centre, which
+/// the offset control exists for.
+pub struct DcBlock {
+    mean: C32,
+    alpha: f32,
+}
+
+/// Corner frequency of the notch, in hertz.
+///
+/// Wide enough to follow the drift of a warming front end, narrow enough that
+/// the hole it leaves is a fraction of the narrowest channel here.
+const DC_CORNER_HZ: f32 = 50.0;
+
+impl DcBlock {
+    pub fn new(sample_rate: f32) -> Self {
+        Self {
+            mean: C32::default(),
+            alpha: 1.0 - libm::expf(-2.0 * PI * DC_CORNER_HZ / sample_rate),
+        }
+    }
+
+    /// Rebuilds for a new rate, keeping the estimate: the offset belongs to
+    /// the hardware, which has not changed.
+    pub fn reconfigure(&mut self, sample_rate: f32) {
+        self.alpha = 1.0 - libm::expf(-2.0 * PI * DC_CORNER_HZ / sample_rate);
+    }
+
+    #[inline]
+    pub fn process(&mut self, sample: C32) -> C32 {
+        self.mean.re += self.alpha * (sample.re - self.mean.re);
+        self.mean.im += self.alpha * (sample.im - self.mean.im);
+        C32::new(sample.re - self.mean.re, sample.im - self.mean.im)
+    }
+}
+
 /// Noise-operated squelch for narrow FM.
 ///
 /// # What it measures
@@ -1655,5 +1715,41 @@ mod tests {
             assert!(idle > 90, "{name}: an idle channel read {idle}");
             assert!(signal < 15, "{name}: a signal read {signal}");
         }
+    }
+
+    #[test]
+    fn the_dc_blocker_removes_a_constant_and_keeps_a_tone() {
+        const RATE: f32 = 192_000.0;
+        let offset = C32::new(0.30, -0.20);
+
+        let mut block = DcBlock::new(RATE);
+        let mut last = C32::default();
+        for _ in 0..(RATE as usize) {
+            last = block.process(offset);
+        }
+        assert!(
+            last.re.abs() < 0.001 && last.im.abs() < 0.001,
+            "a constant should settle to nothing, got {} {}",
+            last.re,
+            last.im
+        );
+
+        // A tone well above the corner passes at full amplitude, offset or not.
+        let mut block = DcBlock::new(RATE);
+        let mut peak: f32 = 0.0;
+        for n in 0..(RATE as usize) {
+            let t = n as f32 / RATE;
+            let phase = 2.0 * PI * 5_000.0 * t;
+            let s = C32::new(libm::cosf(phase) + offset.re, libm::sinf(phase) + offset.im);
+            let out = block.process(s);
+            // Skip the settling of the mean estimate.
+            if n > RATE as usize / 2 {
+                peak = peak.max(libm::sqrtf(out.re * out.re + out.im * out.im));
+            }
+        }
+        assert!(
+            (peak - 1.0).abs() < 0.05,
+            "a 5 kHz tone should survive, peak was {peak}"
+        );
     }
 }

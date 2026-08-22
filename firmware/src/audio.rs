@@ -17,8 +17,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub use demod::Mode;
 use demod::{
-    Am, Deemphasis, FirDecimator, Fm, Nco, NoiseSquelch, RealFirDecimator, Ssb, StereoPilot,
-    TARGET_RATE,
+    Am, DcBlock, Deemphasis, FirDecimator, Fm, Nco, NoiseSquelch, RealFirDecimator, Ssb,
+    StereoPilot, TARGET_RATE,
 };
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
@@ -163,6 +163,9 @@ pub fn flush() {
 
 /// The processing chain, owned by the sample loop.
 pub struct Chain {
+    /// Removes the receiver's own oscillator leakage, before anything else
+    /// moves it away from zero. See [`DcBlock`].
+    dc: DcBlock,
     nco: Nco,
     stage1: FirDecimator<STAGE1_TAPS>,
     stage2: FirDecimator<STAGE2_TAPS>,
@@ -213,6 +216,7 @@ pub struct Chain {
 impl Chain {
     pub fn new(input_rate: u32) -> Self {
         let mut chain = Self {
+            dc: DcBlock::new(input_rate as f32),
             nco: Nco::new(),
             stage1: FirDecimator::new(1, 0.25),
             stage2: FirDecimator::new(1, 0.25),
@@ -303,6 +307,7 @@ impl Chain {
         STEREO_LOCKED.store(false, Ordering::Release);
         self.fm = Fm::new(self.mode.deviation_hz(), self.if_rate as f32);
         self.am = Am::new();
+        self.dc.reconfigure(input_rate as f32);
         // Rebuilt at the intermediate rate, which is where it is fed, and the
         // threshold reapplied because rebuilding would otherwise silently
         // reset the user's setting to zero.
@@ -377,7 +382,10 @@ impl Chain {
         for pair in iq.chunks_exact(stride) {
             // Conjugated for the lower sideband, which mirrors the spectrum
             // and turns it into an upper-sideband problem.
-            let sample = Ssb::prepare(decode(pair), lower);
+            //
+            // Blocked before the oscillator, not after: the leakage is at the
+            // tuned centre, and the oscillator is what moves it somewhere else.
+            let sample = Ssb::prepare(self.dc.process(decode(pair)), lower);
             let mixed = sample.mul(self.nco.next());
 
             let first = if self.stage1_active {
