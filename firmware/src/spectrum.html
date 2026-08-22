@@ -654,13 +654,39 @@ el('stereo').onchange = () => {
   if (socket && socket.readyState === 1) socket.send('s' + (on ? 1 : 0));
 };
 
-function startAudio() {
-  // Created on a click: browsers refuse to start audio without one.
-  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+// Builds the audio context, at the stream's own sample rate where the browser
+// will allow it.
+//
+// The rate matters. A context runs at the output device's rate unless told
+// otherwise, and a buffer created at any other rate is resampled -- one buffer
+// at a time, with no filter state carried across, so every block boundary
+// becomes a small discontinuity. At a block rate of 100 Hz that is a 100 Hz
+// buzz and its harmonics laid over everything, present at every frequency and
+// in every mode, because it has nothing to do with the radio. The board's
+// audio rate follows the dongle: exactly 48 kHz from a FUNcube, but 48761 Hz
+// from an RTL-SDR at 2.048 Msps, which no sound card will ever match.
+//
+// Asking for a rate can be refused, so the result is checked rather than
+// assumed and the mismatch is reported instead of being silently endured.
+function buildContext(rate) {
+  const Ctor = window.AudioContext || window.webkitAudioContext;
+  if (audioCtx) { try { audioCtx.close(); } catch (e) {} }
+  try {
+    audioCtx = new Ctor({ sampleRate: rate });
+  } catch (e) {
+    audioCtx = new Ctor();
+  }
   gain = audioCtx.createGain();
   gain.gain.value = el('vol').value / 100;
   gain.connect(audioCtx.destination);
   playAt = 0;
+  return audioCtx.sampleRate;
+}
+
+function startAudio() {
+  // Created on a click: browsers refuse to start audio without one. The rate
+  // is not known until the first block arrives, so this one is provisional.
+  buildContext(48000);
 
   audioWs = new WebSocket(`ws://${location.host}/audio`);
   audioWs.binaryType = 'arraybuffer';
@@ -680,6 +706,17 @@ function startAudio() {
     const squelchOpen = view.getUint8(5) !== 0;
     const squelchLevel = view.getUint8(6);
     updateSquelch(squelchOpen, squelchLevel);
+    // Rebuilt if the board is not sending at the rate this context runs at --
+    // once, on the first block or whenever the dongle's rate changes, rather
+    // than resampling every block for the life of the stream.
+    if (audioCtx.sampleRate !== rate) {
+      const got = buildContext(rate);
+      el('note').textContent = got === rate
+        ? 'listening'
+        : `listening (device is ${got} Hz, stream is ${rate} Hz)`;
+      return;
+    }
+
     // Always two interleaved channels; a mono source sends the same value to
     // both, so the format never changes mid-stream.
     const n = (ev.data.byteLength - 8) / 4;
