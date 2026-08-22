@@ -440,6 +440,27 @@ pub struct NoiseSquelch {
     /// Smoothed rectified noise.
     envelope: f32,
     smoothing: f32,
+    /// What an open squelch measures on *this* receiver, learned as it runs.
+    ///
+    /// It is learned only while the gate is shut -- that is, only from audio
+    /// believed to be hiss -- and then averaged evenly in both directions.
+    ///
+    /// Two asymmetric versions came before this and both drifted. Following
+    /// the envelope up quickly and down slowly makes a peak follower: it
+    /// settles well above the average of a fluctuating signal, so the ordinary
+    /// reading sinks and a threshold that worked when it was set does not a
+    /// few minutes later. Measured on a FUNcube at 150 MHz, the median reading
+    /// fell from 100 to 67 over three minutes.
+    ///
+    /// The asymmetry existed to stop a long transmission dragging the
+    /// reference down to the signal's own quiet level, which would shut the
+    /// gate in the middle of it. Learning only while shut achieves that
+    /// directly and without the bias -- a transmission opens the gate, which
+    /// suspends the learning, so there is nothing to drag -- and an even
+    /// average then converges on what an idle channel measures rather than on
+    /// its loudest excursion.
+    reference: f32,
+    reference_track: f32,
     /// 0 = wide open, 100 = tightest. See [`NoiseSquelch::set_threshold`].
     threshold: u8,
     open: bool,
@@ -452,16 +473,25 @@ pub struct NoiseSquelch {
 /// Above speech, below the highest frequency the discriminator can deliver.
 const NOISE_CUTOFF_HZ: f32 = 6_000.0;
 
-/// Rectified noise treated as "fully open squelch", for scaling to 0..100.
+/// The reference starts at nothing and is learned upwards.
 ///
-/// Measured, not guessed. A discriminator with no signal produces a phase
-/// step uniform in (-pi, pi] on every sample, which `Fm` scales by
-/// `sample_rate / (2 pi deviation)` -- an amplitude of 4.8 for narrow FM at
-/// 48 kHz. Fed that, the high-pass and rectifier above settle at 0.698, so
-/// that is what 100 means. The first version of this constant was a guess of
-/// 2.0, which put full-scale hiss at 34 out of 100 and left two thirds of the
-/// threshold control doing nothing.
-const NOISE_FULL_SCALE: f32 = 0.70;
+/// It began as 0.70, measured from an RTL-SDR, and that was wrong twice over.
+/// It is not a property of frequency modulation but of the receiver in front
+/// of it: a FUNcube Dongle, with a real analogue front end and a 16-bit
+/// converter, is roughly twenty times quieter, so against a fixed 0.70 its
+/// idle channel measured a *median of 5* out of 100 and the gate never closed
+/// at all. Switching the LNA moves it too.
+///
+/// Starting high was the second mistake, because the reference only falls with
+/// a twenty-second time constant: a guess that is too high takes minutes to
+/// decay, and every retune reset it to the guess again. Starting at zero costs
+/// nothing, since the rise is half a second -- an idle channel is measured
+/// almost immediately, and a channel that is busy at that moment corrects
+/// itself the first time it goes quiet.
+const INITIAL_REFERENCE: f32 = 0.0;
+
+/// The reference must never reach zero, or the level becomes a division by it.
+const MIN_REFERENCE: f32 = 1e-6;
 
 impl NoiseSquelch {
     pub fn new(sample_rate: f32) -> Self {
@@ -474,6 +504,8 @@ impl NoiseSquelch {
             // Fifteen milliseconds: long enough to average the hiss, short
             // enough that the gate reacts within a syllable.
             smoothing: 1.0 - libm::expf(-dt / 0.015),
+            reference: INITIAL_REFERENCE,
+            reference_track: 1.0 - libm::expf(-dt / 3.0),
             threshold: 0,
             open: true,
             hang_samples: (sample_rate * 0.25) as u32,
@@ -481,11 +513,19 @@ impl NoiseSquelch {
         }
     }
 
-    /// Rebuilds for a new sample rate, keeping the threshold.
+    /// Rebuilds for a new sample rate, keeping the threshold and what it has
+    /// learned about the receiver.
+    ///
+    /// The reference survives deliberately. It describes the front end, not
+    /// the mode or the rate, and this is called on every retune -- so
+    /// discarding it meant the squelch spent its life re-learning and never
+    /// arriving, which is most of why it did not work on a FUNcube.
     pub fn reconfigure(&mut self, sample_rate: f32) {
         let threshold = self.threshold;
+        let reference = self.reference;
         *self = Self::new(sample_rate);
         self.threshold = threshold;
+        self.reference = reference;
     }
 
     /// 0 leaves the gate open always; 100 demands an almost noiseless signal.
@@ -497,10 +537,15 @@ impl NoiseSquelch {
         self.threshold
     }
 
-    /// Measured noise, 0 (silent) to 100 (full hiss).
+    /// Measured noise, 0 (silent) to 100 (as loud as this receiver's hiss).
     pub fn level(&self) -> u8 {
-        let scaled = self.envelope / NOISE_FULL_SCALE * 100.0;
+        let scaled = self.envelope / self.reference.max(MIN_REFERENCE) * 100.0;
         scaled.clamp(0.0, 100.0) as u8
+    }
+
+    /// What an open squelch currently measures, for diagnostics.
+    pub fn reference(&self) -> f32 {
+        self.reference
     }
 
     pub fn is_open(&self) -> bool {
@@ -520,9 +565,12 @@ impl NoiseSquelch {
         self.envelope += self.smoothing * (noise - self.envelope);
 
         // A threshold of zero is off rather than "open at any noise level",
-        // so that the control has a definite disabled position.
+        // so that the control has a definite disabled position. The reference
+        // is still learned, so that turning the squelch on works immediately
+        // instead of needing a quiet channel first.
         if self.threshold == 0 {
             self.open = true;
+            self.learn();
             return true;
         }
 
@@ -544,7 +592,18 @@ impl NoiseSquelch {
             self.open = true;
             self.hang = 0;
         }
+
+        // Only while shut: see the note on `reference`.
+        if !self.open {
+            self.learn();
+        }
         self.open
+    }
+
+    /// Moves the reference towards what is currently being measured.
+    #[inline]
+    fn learn(&mut self) {
+        self.reference += self.reference_track * (self.envelope - self.reference);
     }
 }
 
@@ -1490,7 +1549,26 @@ mod tests {
         // A 1 kHz tone is below the 6 kHz measurement band, so it should read
         // as quiet however loud it is -- that is the whole point of measuring
         // noise rather than amplitude.
+        //
+        // Shown hiss first, because the reading is a proportion of what this
+        // receiver's idle channel measures rather than an absolute scale. A
+        // squelch that has never heard hiss has no reference to be quiet
+        // against, and asking it is meaningless rather than merely untested.
+        //
+        // With a threshold set, too: the reference is learned only while the
+        // gate is shut, so with the squelch switched off it would follow the
+        // tone down and the reading would climb back towards full scale. That
+        // is correct behaviour and makes the reading meaningless in the one
+        // state where nothing reads it.
         let mut squelch = NoiseSquelch::new(SQ_RATE);
+        squelch.set_threshold(60);
+        let mut seed = 3;
+        for _ in 0..SQ_RATE as usize {
+            // At this receiver's hiss amplitude, not unity: the reading is a
+            // proportion of it, so warming up on something quieter than the
+            // real thing flatters the tone by the same factor.
+            squelch.update(hiss(&mut seed) * SQ_HISS);
+        }
         for n in 0..SQ_RATE as usize {
             let t = n as f32 / SQ_RATE;
             squelch.update(libm::sinf(2.0 * PI * 1_000.0 * t));
@@ -1532,18 +1610,50 @@ mod tests {
     fn the_hang_timer_rides_through_a_brief_dropout() {
         let mut squelch = NoiseSquelch::new(SQ_RATE);
         squelch.set_threshold(60);
-        // Open on a clean tone first.
+        // Idle first, so the reference is learned and the gate is shut, then a
+        // signal to open it -- the order a receiver actually meets them in.
+        let mut seed = 13;
+        for _ in 0..SQ_RATE as usize {
+            squelch.update(hiss(&mut seed) * SQ_HISS);
+        }
+        assert!(!squelch.is_open(), "hiss should have shut the gate");
         for n in 0..SQ_RATE as usize {
             let t = n as f32 / SQ_RATE;
             squelch.update(libm::sinf(2.0 * PI * 1_000.0 * t));
         }
-        assert!(squelch.is_open());
+        assert!(squelch.is_open(), "a signal should have opened it");
 
         // 50 ms of noise, well inside the 250 ms hang.
-        let mut seed = 13;
         for _ in 0..(SQ_RATE * 0.05) as usize {
             squelch.update(hiss(&mut seed) * SQ_HISS);
         }
         assert!(squelch.is_open(), "a 50 ms dropout should not close the gate");
+    }
+
+    #[test]
+    fn the_reading_adapts_to_a_quieter_receiver() {
+        // The same channel through two front ends an order of magnitude apart
+        // in noise -- an RTL-SDR and something like a FUNcube. Both are idle,
+        // so both must read as idle, and a signal must still read as a signal
+        // on either. Against a fixed scale the quieter one read 2 to 88 where
+        // the louder read 96 to 100, and its squelch never closed at all.
+        for (name, amp) in [("loud front end", SQ_HISS), ("quiet front end", SQ_HISS / 10.0)] {
+            let mut squelch = NoiseSquelch::new(SQ_RATE);
+            let mut seed = 5;
+            // Seconds, not minutes: the reference rises in half a second.
+            for _ in 0..(SQ_RATE as usize * 3) {
+                squelch.update(hiss(&mut seed) * amp);
+            }
+            let idle = squelch.level();
+
+            for n in 0..SQ_RATE as usize {
+                let t = n as f32 / SQ_RATE;
+                squelch.update(libm::sinf(2.0 * PI * 1_000.0 * t) * amp);
+            }
+            let signal = squelch.level();
+
+            assert!(idle > 90, "{name}: an idle channel read {idle}");
+            assert!(signal < 15, "{name}: a signal read {signal}");
+        }
     }
 }
