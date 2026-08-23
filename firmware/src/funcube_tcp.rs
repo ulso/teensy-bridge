@@ -30,7 +30,6 @@
 use embassy_net::tcp::TcpSocket;
 use embassy_net::Stack;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Timer};
 use rtl2832::rtl_tcp as proto;
 
@@ -50,7 +49,7 @@ pub const PORT: u16 = crate::rtl_tcp::PORT;
 const QUEUE_LEN: usize = 8192;
 
 /// Bits discarded turning 16-bit samples into the 8 bits rtl_tcp carries.
-/// See the note where it is applied.
+/// See [`drain`], where it is applied.
 const SAMPLE_SHIFT: u32 = 4;
 
 #[repr(C, align(4))]
@@ -77,6 +76,61 @@ pub fn is_streaming() -> bool {
     STREAMING.load(Ordering::Relaxed)
 }
 
+/// Working buffer for whichever server is running, in OCRAM.
+///
+/// One buffer, not one per task: these live in the tasks' futures, which are
+/// in DTCM, and DTCM here has tens of bytes spare -- two of them overflowed
+/// the link by 588 bytes. Only one FUNcube server has a client at a time in
+/// practice, since only one radio is attached and a client picks a protocol.
+#[unsafe(link_section = ".uninit")]
+static SCRATCH: [Ocram<512>; 2] = [
+    Ocram(core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit())),
+    Ocram(core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit())),
+];
+
+/// The raw server's own socket buffers.
+///
+/// Its own, and not the rtl_tcp pair, because a server holds those while it is
+/// merely *listening* -- so whichever task started first took them and the
+/// other port could never be reached at all. Sixteen kilobytes of transmit is
+/// twenty milliseconds at this radio's rate, which is ample; the rtl_tcp
+/// path's 256 KiB is sized for an RTL-SDR's twenty times the data.
+const RAW_TX_LEN: usize = 16 * 1024;
+const RAW_RX_LEN: usize = 512;
+
+#[unsafe(link_section = ".uninit")]
+static RAW_TX: Ocram<RAW_TX_LEN> = Ocram(core::cell::UnsafeCell::new(
+    core::mem::MaybeUninit::uninit(),
+));
+#[unsafe(link_section = ".uninit")]
+static RAW_RX: Ocram<RAW_RX_LEN> = Ocram(core::cell::UnsafeCell::new(
+    core::mem::MaybeUninit::uninit(),
+));
+
+fn raw_buffers() -> (&'static mut [u8], &'static mut [u8]) {
+    // SAFETY: one raw server task, and it is the only user.
+    unsafe {
+        let tx = RAW_TX.0.get() as *mut u8;
+        let rx = RAW_RX.0.get() as *mut u8;
+        core::ptr::write_bytes(tx, 0, RAW_TX_LEN);
+        core::ptr::write_bytes(rx, 0, RAW_RX_LEN);
+        (
+            core::slice::from_raw_parts_mut(tx, RAW_TX_LEN),
+            core::slice::from_raw_parts_mut(rx, RAW_RX_LEN),
+        )
+    }
+}
+
+/// # Safety
+///
+/// Each index belongs to exactly one server task: 0 to the rtl_tcp bridge,
+/// 1 to the raw stream. They listen on different ports with their own sockets
+/// and can both have a client at once, so they cannot share one.
+fn scratch(which: usize) -> &'static mut [u8] {
+    // SAFETY: exclusive to the server holding the socket buffers.
+    unsafe { core::slice::from_raw_parts_mut(SCRATCH[which].0.get() as *mut u8, 512) }
+}
+
 fn queue() -> *mut u8 {
     QUEUE.0.get() as *mut u8
 }
@@ -92,35 +146,33 @@ pub fn offer(iq16: &[u8]) {
     }
     let mut head = HEAD.load(Ordering::Relaxed);
     let tail = TAIL.load(Ordering::Acquire);
-    for pair in iq16.chunks_exact(2) {
+    for &byte in iq16 {
         let next = (head + 1) % QUEUE_LEN;
         if next == tail {
             break; // full; the rest of this buffer is dropped
         }
-        // Signed 16-bit to offset binary eight-bit.
-        //
-        // Shifted by four, not eight. Taking the top byte is the obvious
-        // conversion and produces a stream of one constant value: measured on
-        // a quiet channel this radio peaks at about 165 counts of 32768, some
-        // 46 dB below full scale, so the top eight bits are all sign. Four
-        // puts that noise floor at ten counts of 127, near where an RTL-SDR
-        // sits, which is what a client's waterfall is scaled for.
-        //
-        // The cost is headroom: anything past 2032 counts clips, about 22 dB
-        // above the noise floor. That is inherent to eight bits, and is why
-        // the amplifier rather than this is the gain control.
-        let sample = i16::from_le_bytes([pair[0], pair[1]]);
-        let scaled = (sample >> SAMPLE_SHIFT).clamp(-128, 127) as i8;
+        // Stored exactly as the radio sent it: signed 16-bit little-endian,
+        // interleaved. Both servers read from here, and the one that needs
+        // eight-bit samples converts on the way out -- keeping the ring in the
+        // radio's own format is what lets the raw port hand them over
+        // untouched.
         // SAFETY: `head` is this writer's own index and stays short of `tail`.
-        unsafe { queue().add(head).write((scaled as u8) ^ 0x80) };
+        unsafe { queue().add(head).write(byte) };
         head = next;
     }
     HEAD.store(head, Ordering::Release);
     WAKE.signal(());
 }
 
-/// Copies out whatever is queued, up to `out.len()`.
-fn drain(out: &mut [u8]) -> usize {
+/// How many bytes are queued.
+fn queued() -> usize {
+    let head = HEAD.load(Ordering::Acquire);
+    let tail = TAIL.load(Ordering::Relaxed);
+    (head + QUEUE_LEN - tail) % QUEUE_LEN
+}
+
+/// Copies out raw bytes, exactly as the radio sent them.
+pub fn drain_raw(out: &mut [u8]) -> usize {
     let head = HEAD.load(Ordering::Acquire);
     let mut tail = TAIL.load(Ordering::Relaxed);
     let mut n = 0;
@@ -134,24 +186,68 @@ fn drain(out: &mut [u8]) -> usize {
     n
 }
 
+/// Copies out samples converted to the eight bits rtl_tcp carries.
+///
+/// Four bytes in, two out: one 16-bit I and Q become one byte each.
+///
+/// Shifted by four, not eight. Taking the top byte is the obvious conversion
+/// and produces a stream of one constant value: measured on a quiet channel
+/// this radio peaks at about 165 counts of 32768, some 46 dB below full scale,
+/// so the top eight bits are all sign. Four puts that noise floor at ten
+/// counts of 127, near where an RTL-SDR's sits, which is what a client's
+/// waterfall is scaled for. The cost is clipping about 22 dB above the noise,
+/// which is inherent to eight bits and is why the amplifier rather than this
+/// is the gain control.
+fn drain(out: &mut [u8]) -> usize {
+    let head = HEAD.load(Ordering::Acquire);
+    let mut tail = TAIL.load(Ordering::Relaxed);
+    let mut n = 0;
+    while n + 1 < out.len() && (head + QUEUE_LEN - tail) % QUEUE_LEN >= 4 {
+        let mut raw = [0u8; 4];
+        for byte in raw.iter_mut() {
+            // SAFETY: `tail` trails `head`, which the writer published above.
+            *byte = unsafe { queue().add(tail).read() };
+            tail = (tail + 1) % QUEUE_LEN;
+        }
+        for (k, pair) in raw.chunks_exact(2).enumerate() {
+            let sample = i16::from_le_bytes([pair[0], pair[1]]);
+            let scaled = (sample >> SAMPLE_SHIFT).clamp(-128, 127) as i8;
+            out[n + k] = (scaled as u8) ^ 0x80;
+        }
+        n += 2;
+    }
+    TAIL.store(tail, Ordering::Release);
+    n
+}
+
 /// Serves one client at a time, for as long as a FUNcube is attached.
 #[embassy_executor::task]
 pub async fn run(stack: Stack<'static>) -> ! {
-    loop {
-        // Nothing to serve until a dongle is answering, and the buffers belong
-        // to the RTL-SDR path until then.
-        while !crate::funcube::is_ready() {
-            Timer::after(Duration::from_millis(500)).await;
+    // Nothing to serve until a dongle is answering, and the buffers belong to
+    // the RTL-SDR path until then.
+    while !crate::funcube::is_ready() {
+        Timer::after(Duration::from_millis(500)).await;
+    }
+    let (tx, rx) = loop {
+        match crate::rtl_tcp::try_claim_buffers() {
+            Some(pair) => break pair,
+            None => Timer::after(Duration::from_millis(500)).await,
         }
+    };
 
-        let (tx, rx) = crate::rtl_tcp::claim_buffers();
-        let mut socket = TcpSocket::new(stack, rx, tx);
-        socket.set_timeout(None);
-        defmt::info!("funcube: rtl_tcp listening on port {=u16}", PORT);
+    // One socket, reused, and claimed once. Building a fresh one per
+    // connection takes another handle from the stack's pool every time and
+    // eventually starves every other service on the board -- `rtl_tcp` says
+    // so in as many words, and this was written with a socket per loop
+    // anyway. The symptom was both of these ports refusing connections after
+    // a few clients had come and gone.
+    let mut socket = TcpSocket::new(stack, rx, tx);
+    socket.set_timeout(None);
+    defmt::info!("funcube: rtl_tcp listening on port {=u16}", PORT);
 
+    loop {
         if socket.accept(PORT).await.is_err() {
             socket.abort();
-            crate::rtl_tcp::release_buffers();
             continue;
         }
         defmt::info!("funcube: rtl_tcp client connected");
@@ -160,7 +256,7 @@ pub async fn run(stack: Stack<'static>) -> ! {
         // settings, which is what the low-noise amplifier offers.
         let greeting = proto::greeting(proto::tuner_type::UNKNOWN, 2);
         if socket.write(&greeting).await.is_err() {
-            finish(&mut socket);
+            socket.abort();
             continue;
         }
 
@@ -171,25 +267,17 @@ pub async fn run(stack: Stack<'static>) -> ! {
 
         let result = serve(&mut socket).await;
         STREAMING.store(false, Ordering::Relaxed);
-        if let Err(()) = result {
+        if result.is_err() {
             defmt::info!("funcube: rtl_tcp client gone");
         }
-        finish(&mut socket);
+        socket.abort();
     }
-}
-
-fn finish(socket: &mut TcpSocket<'_>) {
-    socket.abort();
-    crate::rtl_tcp::release_buffers();
 }
 
 async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), ()> {
     let mut command = [0u8; proto::COMMAND_LEN];
     let mut filled = 0usize;
-    // Half a kilobyte, and the size is not arbitrary: this lives in the task's
-    // future, which is in DTCM, and DTCM here has tens of bytes to spare. A
-    // FUNcube frame converts to 390 bytes, so one pass carries a frame anyway.
-    let mut out = [0u8; 512];
+    let out = scratch(0);
 
     while crate::funcube::is_ready() {
         // Commands first, and checked rather than raced.
@@ -223,7 +311,7 @@ async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), ()> {
         // able to tune. Samples are dropped instead, which is what a client
         // that cannot keep up should get.
         if socket.send_queue() + out.len() <= crate::rtl_tcp::TX_LEN {
-            let n = drain(&mut out);
+            let n = drain(out);
             if n > 0 {
                 if socket.write(&out[..n]).await.is_err() {
                     return Err(());
@@ -281,3 +369,74 @@ async fn apply(cmd: proto::Command) {
         other => defmt::info!("funcube: rtl_tcp ignoring {}", other),
     }
 }
+
+
+/// Serves the radio's own samples, unconverted, on a second port.
+///
+/// # Why a second protocol at all
+///
+/// Because rtl_tcp cannot carry this radio. It is defined around unsigned
+/// eight-bit samples at a rate the client chooses from an RTL-SDR's list, and
+/// a FUNcube is sixteen bits at 192 kHz. Bridging it means throwing away half
+/// the resolution and then either interpolating tenfold to a rate a client
+/// will accept or leaving the client to starve -- SDR++ asked for 2.4 Msps,
+/// received a twelfth of that, and howled until it crashed.
+///
+/// SDR++'s network source takes a raw stream instead: no greeting, no
+/// commands, just interleaved samples in a format and at a rate the operator
+/// states. That is exactly what this radio produces, so this port hands its
+/// bytes over untouched -- full sixteen bits, native rate, nothing computed.
+///
+/// Set the source to Int16 at 192000 and point it here. Tuning is not part of
+/// this protocol; use the web interface, or the rtl_tcp port, for that.
+#[embassy_executor::task]
+pub async fn run_raw(stack: Stack<'static>) -> ! {
+    while !crate::funcube::is_ready() {
+        Timer::after(Duration::from_millis(500)).await;
+    }
+    let (tx, rx) = raw_buffers();
+    // One socket, reused -- see the note in `run`.
+    let mut socket = TcpSocket::new(stack, rx, tx);
+    socket.set_timeout(None);
+    defmt::info!("funcube: raw 16-bit I/Q listening on port {=u16}", RAW_PORT);
+
+    let out = scratch(1);
+    loop {
+        if socket.accept(RAW_PORT).await.is_err() {
+            socket.abort();
+            continue;
+        }
+        defmt::info!(
+            "funcube: raw client connected -- {=u32} Hz, signed 16-bit interleaved",
+            crate::funcube::SAMPLE_RATE_HZ
+        );
+
+        TAIL.store(HEAD.load(Ordering::Acquire), Ordering::Release);
+        STREAMING.store(true, Ordering::Relaxed);
+
+        while crate::funcube::is_ready() {
+            // Only when there is room: a write against a full buffer waits for
+            // the client, and a client that stops reading would otherwise
+            // wedge this task.
+            if socket.send_queue() + out.len() <= RAW_TX_LEN {
+                let n = drain_raw(out);
+                if n > 0 {
+                    if socket.write(&out[..n]).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            } else {
+                TAIL.store(HEAD.load(Ordering::Acquire), Ordering::Release);
+            }
+            WAKE.wait().await;
+        }
+
+        STREAMING.store(false, Ordering::Relaxed);
+        defmt::info!("funcube: raw client gone");
+        socket.abort();
+    }
+}
+
+/// Where the unconverted stream is served.
+pub const RAW_PORT: u16 = 1235;

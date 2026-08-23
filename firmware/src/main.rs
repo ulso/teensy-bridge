@@ -371,6 +371,8 @@ fn main() -> ! {
         }
         #[cfg(feature = "funcube")]
         spawner.spawn(funcube_tcp::run(stack).unwrap());
+        #[cfg(feature = "funcube")]
+        spawner.spawn(funcube_tcp::run_raw(stack).unwrap());
         spawner.spawn(serial_cmd::run().unwrap());
         spawner.spawn(watchdog_feed().unwrap());
     })
