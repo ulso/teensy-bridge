@@ -33,6 +33,11 @@ use embassy_sync::signal::Signal;
 use imxrt_usbh::{Endpoint, EndpointDescriptor, InterruptPipe};
 use portable_atomic::{AtomicU32, Ordering};
 
+/// The rate a FUNcube converts at. Fixed in the hardware: nothing selects it,
+/// and an rtl_tcp client asking for another is told no in the log and nowhere
+/// else, because the protocol has no way to answer back.
+pub const SAMPLE_RATE_HZ: u32 = 192_000;
+
 /// Microchip's vendor ID, which the dongle's PIC uses.
 pub const VENDOR_ID: u16 = 0x04d8;
 pub const PRODUCT_ID: u16 = 0xfb31;
@@ -435,7 +440,7 @@ pub async fn stream_iq<const N: u8>(
     );
 
     // 192 kHz of 16-bit I/Q. The chain decimates from here.
-    const SAMPLE_RATE_HZ: u32 = 192_000;
+    use crate::funcube::SAMPLE_RATE_HZ;
     let mut chain = crate::audio::Chain::new(SAMPLE_RATE_HZ);
     // 192 kHz divides by 2 to the 96 kHz the AIS demodulator wants, so both
     // channels fit with no resampling. Unlike ADS-B, which needs a megabit a
@@ -468,6 +473,10 @@ pub async fn stream_iq<const N: u8>(
                 // Only when someone is listening. The chain is not free, and
                 // running it for nobody would spend a fifth of the core on
                 // audio that is thrown away.
+                // Offered before the demodulators, so a client sees the
+                // samples whatever else is or is not switched on. Costs
+                // nothing when nobody is connected.
+                crate::funcube_tcp::offer(&buf[..n]);
                 if crate::ais_rx::is_enabled() {
                     ais.process_iq16(&buf[..n], embassy_time::Instant::now().as_millis())
                         .await;

@@ -244,6 +244,8 @@ mod audio;
 mod cycles;
 mod diag;
 mod funcube;
+#[cfg(feature = "funcube")]
+mod funcube_tcp;
 mod faultlog;
 mod http;
 mod json;
@@ -367,6 +369,8 @@ fn main() -> ! {
         for _ in 0..http::LISTENERS {
             spawner.spawn(http::run(stack).unwrap());
         }
+        #[cfg(feature = "funcube")]
+        spawner.spawn(funcube_tcp::run(stack).unwrap());
         spawner.spawn(serial_cmd::run().unwrap());
         spawner.spawn(watchdog_feed().unwrap());
     })

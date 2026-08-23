@@ -36,7 +36,7 @@ pub const PORT: u16 = 1234;
 /// belong in the region holding everything latency-sensitive. OCRAM is a
 /// little slower per access and entirely adequate for a buffer smoltcp
 /// memcpys through.
-const TX_LEN: usize = 256 * 1024;
+pub(crate) const TX_LEN: usize = 256 * 1024;
 /// Receive buffer. Commands are five bytes; this only needs to absorb a burst.
 const RX_LEN: usize = 2048;
 
@@ -66,7 +66,7 @@ static CLAIMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool:
 /// `run` is called again each time a dongle is attached, so this must be
 /// reusable -- but only sequentially. The flag turns an accidental second
 /// concurrent caller into a panic rather than two aliasing `&mut` slices.
-fn claim_buffers() -> (&'static mut [u8], &'static mut [u8]) {
+pub(crate) fn claim_buffers() -> (&'static mut [u8], &'static mut [u8]) {
     use core::sync::atomic::Ordering;
     assert!(
         !CLAIMED.swap(true, Ordering::AcqRel),
@@ -86,7 +86,7 @@ fn claim_buffers() -> (&'static mut [u8], &'static mut [u8]) {
     }
 }
 
-fn release_buffers() {
+pub(crate) fn release_buffers() {
     CLAIMED.store(false, core::sync::atomic::Ordering::Release);
 }
 
