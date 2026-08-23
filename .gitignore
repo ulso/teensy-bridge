@@ -1,3 +1,6 @@
 /target
 **/*.rs.bk
 *.hex
+
+# Python bytecode from the bench tools.
+__pycache__/
