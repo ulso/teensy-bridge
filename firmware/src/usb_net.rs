@@ -96,6 +96,13 @@ pub fn build(instances: Instances<1>, seed: u64) -> NetParts {
 
     // CDC-NCM is a multi-interface function, so the descriptors need an
     // interface association. Without this, Windows binds the wrong driver.
+    //
+    // Describing this as a plain CDC device instead -- class 0x02, no
+    // association, which is what the class crate recommends and what a
+    // single-function device arguably ought to say -- was tried against the
+    // intermittent link failure, on the theory that macOS is strict about
+    // composite descriptors. It made no difference whatsoever: 7 failures in
+    // 20 boots either way. Not worth losing Windows for.
     config.composite_with_iads = true;
     config.device_class = 0xef;
     config.device_sub_class = 0x02;
