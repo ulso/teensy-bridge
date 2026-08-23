@@ -36,7 +36,7 @@ pub const PORT: u16 = 1234;
 /// belong in the region holding everything latency-sensitive. OCRAM is a
 /// little slower per access and entirely adequate for a buffer smoltcp
 /// memcpys through.
-pub(crate) const TX_LEN: usize = 256 * 1024;
+const TX_LEN: usize = 256 * 1024;
 /// Receive buffer. Commands are five bytes; this only needs to absorb a burst.
 const RX_LEN: usize = 2048;
 
@@ -66,29 +66,12 @@ static CLAIMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool:
 /// `run` is called again each time a dongle is attached, so this must be
 /// reusable -- but only sequentially. The flag turns an accidental second
 /// concurrent caller into a panic rather than two aliasing `&mut` slices.
-/// Takes the socket buffers if they are free.
-///
-/// There is one pair and OCRAM has no room for a second, so whichever server
-/// wants them waits for the other to finish. Only one client is served at a
-/// time either way.
-pub(crate) fn try_claim_buffers() -> Option<(&'static mut [u8], &'static mut [u8])> {
-    use core::sync::atomic::Ordering;
-    if CLAIMED.swap(true, Ordering::AcqRel) {
-        return None;
-    }
-    Some(claim_inner())
-}
-
-pub(crate) fn claim_buffers() -> (&'static mut [u8], &'static mut [u8]) {
+fn claim_buffers() -> (&'static mut [u8], &'static mut [u8]) {
     use core::sync::atomic::Ordering;
     assert!(
         !CLAIMED.swap(true, Ordering::AcqRel),
         "rtl_tcp socket buffers claimed twice"
     );
-    claim_inner()
-}
-
-fn claim_inner() -> (&'static mut [u8], &'static mut [u8]) {
     // SAFETY: exclusive by the flag above; zeroed in place without a
     // stack-sized temporary.
     unsafe {
@@ -103,7 +86,7 @@ fn claim_inner() -> (&'static mut [u8], &'static mut [u8]) {
     }
 }
 
-pub(crate) fn release_buffers() {
+fn release_buffers() {
     CLAIMED.store(false, core::sync::atomic::Ordering::Release);
 }
 
