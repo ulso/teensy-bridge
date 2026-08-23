@@ -70,10 +70,14 @@ static WAKE: embassy_sync::signal::Signal<CriticalSectionRawMutex, ()> =
 
 /// Whether a client is connected, so the sample loop does not convert samples
 /// nobody will read.
-static STREAMING: AtomicBool = AtomicBool::new(false);
+/// How many clients are connected, across both ports.
+///
+/// A count and not a flag: the two servers share the queue, and with a flag
+/// the first client to disconnect switched the feed off for the other one.
+static CLIENTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 pub fn is_streaming() -> bool {
-    STREAMING.load(Ordering::Relaxed)
+    CLIENTS.load(Ordering::Relaxed) > 0
 }
 
 /// Working buffer for whichever server is running, in OCRAM.
@@ -263,10 +267,10 @@ pub async fn run(stack: Stack<'static>) -> ! {
         // Start from empty, so a client is not handed samples from before it
         // connected.
         TAIL.store(HEAD.load(Ordering::Acquire), Ordering::Release);
-        STREAMING.store(true, Ordering::Relaxed);
+        CLIENTS.fetch_add(1, Ordering::Relaxed);
 
         let result = serve(&mut socket).await;
-        STREAMING.store(false, Ordering::Relaxed);
+        CLIENTS.fetch_sub(1, Ordering::Relaxed);
         if result.is_err() {
             defmt::info!("funcube: rtl_tcp client gone");
         }
@@ -412,7 +416,7 @@ pub async fn run_raw(stack: Stack<'static>) -> ! {
         );
 
         TAIL.store(HEAD.load(Ordering::Acquire), Ordering::Release);
-        STREAMING.store(true, Ordering::Relaxed);
+        CLIENTS.fetch_add(1, Ordering::Relaxed);
 
         while crate::funcube::is_ready() {
             // Only when there is room: a write against a full buffer waits for
@@ -432,7 +436,7 @@ pub async fn run_raw(stack: Stack<'static>) -> ! {
             WAKE.wait().await;
         }
 
-        STREAMING.store(false, Ordering::Relaxed);
+        CLIENTS.fetch_sub(1, Ordering::Relaxed);
         defmt::info!("funcube: raw client gone");
         socket.abort();
     }
