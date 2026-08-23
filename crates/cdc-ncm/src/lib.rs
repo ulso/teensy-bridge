@@ -371,43 +371,28 @@ impl<'d, D: Driver<'d>> CdcNcmClass<'d, D> {
             ],
         );
 
-        // Polled every millisecond, not every 255.
+        // Polled every millisecond -- and this time it really is.
         //
         // Upstream asks for 255, which on a high-speed bus becomes 1024
-        // microframes -- 128 ms between polls. Every notification this
-        // interface sends then waits up to 128 ms for the host to collect it,
-        // and they queue behind each other at that rate: measured on an
-        // analyser, NETWORK_CONNECTION arrived 75 ms after the host enabled
+        // microframes: 128 ms between polls. Every notification then waits up
+        // to 128 ms to be collected and they queue behind each other, measured
+        // on an analyser as NETWORK_CONNECTION 75 ms after the host enabled
         // the data interface and CONNECTION_SPEED_CHANGE 128 ms after that.
+        // macOS does not wait that long.
         //
-        // macOS does not wait. In the failing cases it withdrew the data
-        // interface 2.8 and 11.4 ms after enabling it -- before any
-        // notification could possibly arrive. A notification the host has
-        // stopped listening for is not a notification.
+        // The fix for that asked for 1, believing it meant a millisecond. It
+        // does not. `bInterval` on a high-speed interrupt endpoint is an
+        // exponent -- the period is 2^(bInterval-1) microframes -- so 1 is a
+        // single microframe, 125 microseconds, eight times more often than
+        // intended and eight times the reserved bandwidth. 4 is the value that
+        // means one millisecond.
         //
-        // Eight bytes once per millisecond is nothing on a bus already
-        // carrying network traffic.
-        // Sixteen bytes wide, not eight, and that is the difference between
-        // this link coming up and not.
-        //
-        // CONNECTION_SPEED_CHANGE is sixteen bytes: eight of header and eight
-        // of bitrates. On an eight-byte endpoint it has to go as two packets,
-        // and a host reads interrupt notifications one packet at a time -- so
-        // macOS received a header announcing eight bytes of payload, and then,
-        // separately, eight bytes of raw bitrate which it parsed as a fresh
-        // notification header. On a 480 Mbit/s link those bytes begin 0x00
-        // 0x65, which is not a notification type at all.
-        //
-        // This did *not* fix the intermittent link failure, and the comment
-        // is left saying so. Sending it as two packets looked like the cause
-        // -- in one failing boot the host withdrew the interface between them
-        // -- but across twenty boots afterwards the failure rate did not
-        // improve, and the gap between the two notifications turned out not to
-        // correlate with the outcome at all: successful boots ranged from 2 to
-        // 18 ms, failures from 2 to 16. One packet is still the right shape
-        // for a sixteen-byte notification, so it stays; it is simply not the
-        // bug.
-        let comm_ep = alt.endpoint_interrupt_in(None, 16, 1);
+        // It is not the bug. Measured over twenty boots at a true
+        // millisecond: seven failures, against thirteen in thirty-four at
+        // 125 microseconds. The correction stands because the descriptor now
+        // says what it means and asks for an eighth of the bandwidth, not
+        // because it fixed anything.
+        let comm_ep = alt.endpoint_interrupt_in(None, 16, 4);
 
         // Data interface
         let mut iface = func.interface();
