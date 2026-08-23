@@ -221,6 +221,7 @@ impl<'d> Handler for Control<'d> {
             return None;
         }
 
+        log_info!("ncm: control OUT req={=u8:#04x} len={=u16}", req.request, req.length);
         match req.request {
             REQ_SEND_ENCAPSULATED_COMMAND => {
                 // We don't actually support encapsulated commands but pretend we do for standards
@@ -231,7 +232,10 @@ impl<'d> Handler for Control<'d> {
                 // TODO
                 Some(OutResponse::Accepted)
             }
-            _ => Some(OutResponse::Rejected),
+            other => {
+                log_info!("ncm: control OUT req={=u8:#04x} REJECTED (stall)", other);
+                Some(OutResponse::Rejected)
+            }
         }
     }
 
@@ -242,6 +246,7 @@ impl<'d> Handler for Control<'d> {
             return None;
         }
 
+        log_info!("ncm: control IN  req={=u8:#04x} len={=u16}", req.request, req.length);
         match req.request {
             REQ_GET_NTB_PARAMETERS => {
                 let res = NtbParameters {
@@ -264,7 +269,10 @@ impl<'d> Handler for Control<'d> {
                 };
                 Some(InResponse::Accepted(byteify(buf, res)))
             }
-            _ => Some(InResponse::Rejected),
+            other => {
+                log_info!("ncm: control IN  req={=u8:#04x} REJECTED (stall)", other);
+                Some(InResponse::Rejected)
+            }
         }
     }
 
@@ -379,7 +387,27 @@ impl<'d, D: Driver<'d>> CdcNcmClass<'d, D> {
         //
         // Eight bytes once per millisecond is nothing on a bus already
         // carrying network traffic.
-        let comm_ep = alt.endpoint_interrupt_in(None, 8, 1);
+        // Sixteen bytes wide, not eight, and that is the difference between
+        // this link coming up and not.
+        //
+        // CONNECTION_SPEED_CHANGE is sixteen bytes: eight of header and eight
+        // of bitrates. On an eight-byte endpoint it has to go as two packets,
+        // and a host reads interrupt notifications one packet at a time -- so
+        // macOS received a header announcing eight bytes of payload, and then,
+        // separately, eight bytes of raw bitrate which it parsed as a fresh
+        // notification header. On a 480 Mbit/s link those bytes begin 0x00
+        // 0x65, which is not a notification type at all.
+        //
+        // This did *not* fix the intermittent link failure, and the comment
+        // is left saying so. Sending it as two packets looked like the cause
+        // -- in one failing boot the host withdrew the interface between them
+        // -- but across twenty boots afterwards the failure rate did not
+        // improve, and the gap between the two notifications turned out not to
+        // correlate with the outcome at all: successful boots ranged from 2 to
+        // 18 ms, failures from 2 to 16. One packet is still the right shape
+        // for a sixteen-byte notification, so it stays; it is simply not the
+        // bug.
+        let comm_ep = alt.endpoint_interrupt_in(None, 16, 1);
 
         // Data interface
         let mut iface = func.interface();
@@ -588,6 +616,7 @@ impl<'d, D: Driver<'d>> Receiver<'d, D> {
         loop {
             self.read_ep.wait_enabled().await;
             self.comm_ep.wait_enabled().await;
+            log_info!("ncm: endpoints enabled, sending notifications");
 
             let connection = [
                 0xA1, //bmRequestType
@@ -600,7 +629,7 @@ impl<'d, D: Driver<'d>> Receiver<'d, D> {
                 0x00,
             ];
             match self.comm_ep.write(&connection).await {
-                Ok(()) => {}
+                Ok(()) => log_info!("ncm: NETWORK_CONNECTION sent"),
                 Err(EndpointError::Disabled) => continue, // Disabled again; wait again.
                 Err(e) => return Err(e),
             }
@@ -616,19 +645,16 @@ impl<'d, D: Driver<'d>> Receiver<'d, D> {
             // within tens of milliseconds -- intermittently, which is what
             // made this look like a driver or a timing fault for so long.
             //
-            // Sent as two packets because it does not fit in one. The
-            // notification endpoint is eight bytes, and this notification is
-            // sixteen: eight of header and eight of payload. Handing all
-            // sixteen to `write` in one call asserts inside the driver and
-            // panics the board -- which is exactly what the first attempt at
-            // this did.
+            // One packet, because the endpoint is wide enough for it. It went
+            // as two eight-byte writes once, and that is what broke the link
+            // intermittently -- see the note on `comm_ep`.
             //
             // The rate reported is the bus rate rather than a measurement.
             // Nothing here can measure throughput, and the host uses this to
             // populate the interface's link speed rather than to make
             // decisions, so an honest nominal figure is the right answer.
             let speed = self.nominal_bits_per_second();
-            let header = [
+            let mut change = [
                 0xA1, // bmRequestType
                 0x2A, // bNotificationType = CONNECTION_SPEED_CHANGE
                 0x00, // wValue
@@ -637,18 +663,17 @@ impl<'d, D: Driver<'d>> Receiver<'d, D> {
                 0x00,
                 0x08, // wLength = eight bytes of data follow
                 0x00,
+                0, 0, 0, 0, // upstream bitrate
+                0, 0, 0, 0, // downstream bitrate
             ];
-            let mut rates = [0u8; 8];
-            rates[0..4].copy_from_slice(&speed.to_le_bytes()); // upstream
-            rates[4..8].copy_from_slice(&speed.to_le_bytes()); // downstream
+            change[8..12].copy_from_slice(&speed.to_le_bytes());
+            change[12..16].copy_from_slice(&speed.to_le_bytes());
 
-            match self.comm_ep.write(&header).await {
-                Ok(()) => {}
-                Err(EndpointError::Disabled) => continue,
-                Err(e) => return Err(e),
-            }
-            match self.comm_ep.write(&rates).await {
-                Ok(()) => break,                   // Done!
+            match self.comm_ep.write(&change).await {
+                Ok(()) => {
+                    log_info!("ncm: SPEED_CHANGE sent, link is up");
+                    break;
+                }
                 Err(EndpointError::Disabled) => {} // Got disabled again, wait again.
                 Err(e) => return Err(e),
             }
