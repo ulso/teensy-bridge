@@ -68,7 +68,12 @@ def main():
         bg_usb2_capture_config(bg, BG_USB2_CAPTURE_REALTIME)
         bg_usb2_target_config(bg, BG_USB2_AUTO_SPEED_DETECT)
         bg_usb_configure(bg, BG_USB_CAPTURE_USB2, BG_USB_TRIGGER_MODE_IMMEDIATE)
-        bg_usb2_hw_filter_config(bg, BG_USB2_HW_FILTER_SELF)
+        # No hardware filter. `BG_USB2_HW_FILTER_SELF` sounds like it removes
+        # only the analyser's own traffic; on this setup it removed every
+        # device packet and left nothing but frame starts -- 62,413 SOF and
+        # zero of anything else, against 6.5 million packets with it off. Two
+        # captures were written off as miswired because of it.
+        bg_usb2_hw_filter_config(bg, 0)
         if bg_enable(bg, BG_PROTOCOL_USB) != BG_OK:
             raise SystemExit("could not enable capture")
 

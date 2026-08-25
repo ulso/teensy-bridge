@@ -367,7 +367,29 @@ impl<'d, D: Driver<'d>> CdcNcmClass<'d, D> {
                 CDC_TYPE_NCM, // bDescriptorSubtype
                 0x00,         // bcdNCMVersion
                 0x01,         // |
-                0,            // bmNetworkCapabilities
+                // bmNetworkCapabilities: bit 0 claims SetEthernetPacketFilter.
+                //
+                // A lie, and a deliberate one. This interface does not
+                // implement that request and stalls it, which is exactly what
+                // the claim is for.
+                //
+                // macOS has a bug -- Apple's own r.170072016, introduced while
+                // fixing something else -- where an NCM device declaring no
+                // capabilities at all is enabled and then withdrawn again:
+                // SET_INTERFACE to alternate 1, then back to 0 a few
+                // milliseconds later, with no re-enable and no explanation.
+                // Roughly half the time, and never on Linux or Windows.
+                //
+                // Claiming the bit puts macOS on a different path: it sends
+                // SetEthernetPacketFilter, this stalls it, and its existing
+                // fallback for that failure carries on correctly. Apple's
+                // developer support gave this as the workaround.
+                //
+                // Everything measured before finding that -- the notification
+                // format and timing, the endpoint interval, the descriptor
+                // class, an empty opening NTB -- moved the failure rate not at
+                // all, because none of them were ever the cause.
+                1,
             ],
         );
 
@@ -454,6 +476,22 @@ pub struct Sender<'d, D: Driver<'d>> {
 }
 
 impl<'d, D: Driver<'d>> Sender<'d, D> {
+    /// Sends an NTB carrying no datagrams.
+    ///
+    /// # Why an empty block is worth sending
+    ///
+    /// macOS gives a freshly enabled data interface about twelve milliseconds
+    /// to put something on the bulk IN endpoint, and withdraws it if nothing
+    /// arrives. Measured on an analyser across six bring-ups: the two that
+    /// survived first sent at 5.8 and 11.9 ms, and the four that were
+    /// withdrawn sent at 13.0 ms, 15.1 ms, and twice not at all. The host
+    /// polls hard while it waits -- a hundred thousand IN tokens in 250 ms,
+    /// every one of them NAKed -- so it is plainly waiting for an answer.
+    ///
+    /// Whether the network stack happens to have a packet ready that soon is
+    /// chance, which is why this failed on roughly one boot in three and why
+    /// nothing in the descriptors or the notifications correlated with it.
+    /// An empty NTB is a legal answer and costs 28 bytes.
     /// Write a packet.
     ///
     /// This waits until the packet is successfully stored in the CDC-NCM endpoint buffers.
