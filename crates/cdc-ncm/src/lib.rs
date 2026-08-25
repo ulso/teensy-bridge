@@ -389,6 +389,12 @@ impl<'d, D: Driver<'d>> CdcNcmClass<'d, D> {
                 // format and timing, the endpoint interval, the descriptor
                 // class, an empty opening NTB -- moved the failure rate not at
                 // all, because none of them were ever the cause.
+                //
+                // Claiming a capability and then stalling the request it
+                // invites is the sort of thing that can upset a different
+                // host, so it was checked: Windows 11 Pro still binds the
+                // device and still carries traffic, with no fault flagged
+                // against the adapter.
                 1,
             ],
         );
