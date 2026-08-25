@@ -392,9 +392,13 @@ impl<'d, D: Driver<'d>> CdcNcmClass<'d, D> {
                 //
                 // Claiming a capability and then stalling the request it
                 // invites is the sort of thing that can upset a different
-                // host, so it was checked: Windows 11 Pro still binds the
-                // device and still carries traffic, with no fault flagged
-                // against the adapter.
+                // host, so every host to hand was checked rather than
+                // reasoned about. Windows 11 Pro binds the device with no
+                // fault flagged against the adapter; Linux (Raspberry Pi 5)
+                // is unchanged, as expected, since it never had the problem;
+                // and iOS and iPadOS bring the link up markedly faster than
+                // before, which follows -- they share the macOS driver and so
+                // carried the same bug.
                 1,
             ],
         );
