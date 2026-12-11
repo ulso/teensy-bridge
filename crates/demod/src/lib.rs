@@ -82,10 +82,55 @@ pub fn from_iq16(i: i16, q: i16) -> C32 {
 
 // ── Oscillator ──────────────────────────────────────────────────────────────
 
-/// Quarter-wave sine table. A full table would be four times the size for no
-/// extra information, and the symmetry costs one comparison per lookup.
+/// One full turn of sine, in 1024 steps.
 const SINE_BITS: usize = 10;
 const SINE_LEN: usize = 1 << SINE_BITS;
+
+/// The sine table every oscillator reads, computed when the crate is built.
+///
+/// Each `Nco` used to carry its own copy: five of them on the board -- the
+/// audio chain's, the stereo pilot's, the sideband shifter's and one per AIS
+/// channel -- which is twenty kilobytes of identical numbers in the scarcest
+/// memory there is. Worse, each was built on the stack on its way into place,
+/// four kilobytes at a time inside constructors that were already large, and
+/// the stack is what ran out.
+///
+/// Placed in `.data` on the board, which the linker puts in tightly coupled
+/// memory, rather than `.rodata`, which it puts in the slower OCRAM: two
+/// lookups a sample at two million samples a second is no place for a slow
+/// read. On the host it stays wherever the compiler puts it.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".data.demod_sine"))]
+static SINE: [f32; SINE_LEN] = sine_table();
+
+const fn sine_table() -> [f32; SINE_LEN] {
+    let mut table = [0.0f32; SINE_LEN];
+    let mut i = 0;
+    while i < SINE_LEN {
+        table[i] = const_sin(2.0 * core::f64::consts::PI * i as f64 / SINE_LEN as f64) as f32;
+        i += 1;
+    }
+    table
+}
+
+/// Sine of `x` in `[0, 2pi)`, for building the table at compile time, where
+/// `libm` cannot be called.
+///
+/// Folded to `[-pi, pi]` and summed as a Taylor series to the 33rd power, whose
+/// next term is below 1e-20 there -- far past the f32 the table stores.
+const fn const_sin(x: f64) -> f64 {
+    let pi = core::f64::consts::PI;
+    let x = if x > pi { x - 2.0 * pi } else { x };
+    let x2 = x * x;
+    let mut term = x;
+    let mut sum = x;
+    let mut n = 1;
+    while n <= 16 {
+        term = -term * x2 / ((2 * n) * (2 * n + 1)) as f64;
+        sum += term;
+        n += 1;
+    }
+    sum
+}
 
 /// Complex oscillator for shifting a signal in frequency.
 ///
@@ -95,20 +140,11 @@ const SINE_LEN: usize = 1 << SINE_BITS;
 pub struct Nco {
     phase: u32,
     step: u32,
-    table: [f32; SINE_LEN],
 }
 
 impl Nco {
-    pub fn new() -> Self {
-        let mut table = [0.0f32; SINE_LEN];
-        for (i, v) in table.iter_mut().enumerate() {
-            *v = libm::sinf(2.0 * PI * i as f32 / SINE_LEN as f32);
-        }
-        Self {
-            phase: 0,
-            step: 0,
-            table,
-        }
+    pub const fn new() -> Self {
+        Self { phase: 0, step: 0 }
     }
 
     /// Sets the shift in hertz. Negative moves a signal above the centre down
@@ -120,7 +156,7 @@ impl Nco {
 
     #[inline(always)]
     fn sine(&self, phase: u32) -> f32 {
-        self.table[(phase >> (32 - SINE_BITS)) as usize]
+        SINE[(phase >> (32 - SINE_BITS)) as usize]
     }
 
     /// Next oscillator sample, advancing the phase.
@@ -1824,4 +1860,21 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn the_compile_time_sine_table_matches_libm() {
+        for (i, &v) in SINE.iter().enumerate() {
+            let want = libm::sinf(2.0 * PI * i as f32 / SINE_LEN as f32);
+            assert!(
+                (v - want).abs() < 1e-6,
+                "entry {i}: table {v}, libm {want}"
+            );
+        }
+        // The four quarter points exactly, which the series must not smear.
+        assert_eq!(SINE[0], 0.0);
+        assert_eq!(SINE[SINE_LEN / 4], 1.0);
+        assert!(SINE[SINE_LEN / 2].abs() < 1e-7);
+        assert_eq!(SINE[3 * SINE_LEN / 4], -1.0);
+    }
+
 }
