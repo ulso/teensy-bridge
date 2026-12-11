@@ -52,10 +52,11 @@ tests, and three of the four look identical from the outside (a dead board):
 
 The Teensy has no SWD probe attached by default, so defmt/RTT is silent. The
 firmware blinks pin 13 instead: counted bursts at each boot stage, then a
-brief blip every two seconds once the executor is running. A panic flickers
-fast; a hard fault blinks slowly at 50% duty. Keep those three patterns
-obviously distinct — an earlier version used 700 ms for the fault against a
-500 ms heartbeat, and they were impossible to tell apart by eye.
+brief blip every two seconds once the executor is running, and a hard fault
+blinks slowly at 50% duty. Keep those patterns obviously distinct — an earlier
+version used 700 ms for the fault against a 500 ms heartbeat, and they were
+impossible to tell apart by eye. A panic does not blink: it records its source
+line and resets, and the next boot prints what happened.
 
 `embassy_usb_imxrt::diagnostics::<1>()` returns a snapshot of the controller
 (enable count, bus resets, SETUP packets, run/stop, connect status, speed) for
@@ -187,8 +188,10 @@ adding logging to the SDR streaming path.
 This matters more than it sounds. Both bugs that cost real time in this project
 — a hard fault before USB started, and a busy loop starving the executor —
 happen where a network-based log cannot reach: too early, or with the stack
-already starved. A blocking UART still gets the message out, and the panic and
-hard-fault handlers log through it before falling back to blink codes.
+already starved. A blocking UART still gets the message out. The hard-fault
+handler logs through it before falling back to its blink code; panics and the
+other faults are recorded in RAM that survives the reset, and reported on the
+next boot.
 
 ## Tests
 
