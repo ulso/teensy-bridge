@@ -545,24 +545,37 @@ async fn stream_audio(
 
     // Anything already queued belongs to a previous listener.
     crate::audio::flush();
-    crate::audio::set_listening(true);
+    crate::audio::listener_joined();
 
     let mut inbox = [0u8; 128];
     let result = loop {
-        let event = embassy_futures::select::select(
+        // A WebSocket client never half-closes, so a peer that has stopped
+        // sending has gone. `wait_read_ready` does not wake for that -- it
+        // waits for data, and a FIN carries none -- so without this check a
+        // client that vanished without a Close frame (a tab killed, a phone
+        // asleep, a script) held its listener slot until the next audio block
+        // happened to fail to write. With audio idle that is never, and enough
+        // of them leave a page sitting at "connecting".
+        if !socket.may_recv() || !socket.may_send() {
+            break Ok(());
+        }
+
+        let event = embassy_futures::select::select3(
             crate::audio::next_block(),
             socket.wait_read_ready(),
+            Timer::after(Duration::from_millis(250)),
         )
         .await;
 
         let block = match event {
-            embassy_futures::select::Either::First(block) => block,
-            embassy_futures::select::Either::Second(()) => {
+            embassy_futures::select::Either3::First(block) => block,
+            embassy_futures::select::Either3::Second(()) => {
                 match read_client_frame(socket, &mut inbox).await {
                     Ok(true) => continue,
                     Ok(false) | Err(_) => break Ok(()),
                 }
             }
+            embassy_futures::select::Either3::Third(()) => continue,
         };
 
         // Assembled and written as one segment.
@@ -603,7 +616,7 @@ async fn stream_audio(
         }
     };
 
-    crate::audio::set_listening(false);
+    crate::audio::listener_left();
     defmt::info!("http: audio client disconnected");
     result
 }

@@ -72,7 +72,8 @@ pub struct Block {
 /// in the web task, short enough that latency stays low.
 static BLOCKS: Channel<CriticalSectionRawMutex, Block, 4> = Channel::new();
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
+/// How many audio sockets are open. A count, not a flag: see `listener_left`.
+static LISTENERS: AtomicU32 = AtomicU32::new(0);
 /// Whether the listener wants stereo where a station offers it.
 static STEREO_WANTED: AtomicBool = AtomicBool::new(true);
 /// Whether a pilot is currently being tracked.
@@ -81,13 +82,27 @@ static MODE: AtomicU32 = AtomicU32::new(0);
 static OFFSET_HZ: AtomicU32 = AtomicU32::new(0);
 static DIRTY: AtomicBool = AtomicBool::new(true);
 
-pub fn set_listening(on: bool) {
-    ENABLED.store(on, Ordering::Release);
+/// A listener has connected: the chain runs while there is at least one.
+pub fn listener_joined() {
+    LISTENERS.fetch_add(1, Ordering::AcqRel);
+    DIRTY.store(true, Ordering::Release);
+}
+
+/// A listener has gone.
+///
+/// This was a single on/off flag, and that lost audio whenever one listener
+/// replaced another. A handler whose client had vanished only found out when
+/// it next tried to write -- which was when the new client's arrival restarted
+/// the chain -- and then switched the chain off for everyone on its way out.
+/// The new client got "connected" and then silence, every time, until the
+/// board was reset.
+pub fn listener_left() {
+    let _ = LISTENERS.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
     DIRTY.store(true, Ordering::Release);
 }
 
 pub fn is_listening() -> bool {
-    ENABLED.load(Ordering::Acquire)
+    LISTENERS.load(Ordering::Acquire) > 0
 }
 
 pub fn set_stereo(on: bool) {
