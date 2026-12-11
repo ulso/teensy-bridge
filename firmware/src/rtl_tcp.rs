@@ -93,15 +93,12 @@ fn release_buffers() {
 /// How long to wait for samples before checking the client again.
 const SAMPLE_TIMEOUT: Duration = Duration::from_millis(20);
 
-/// How often to compute a spectrum frame.
+/// How often to compute a spectrum frame, in milliseconds.
 ///
 /// The display refreshes at this rate; the sample stream runs at over a
 /// thousand buffers a second and transforming every one would be pure waste.
-const SPECTRUM_PERIOD: Duration = Duration::from_millis(40);
-
-/// Overrides the spectrum period, for measuring headroom.
 ///
-/// Raising the frame rate is the cleanest load we can add on demand: each
+/// Settable at run time, for measuring headroom. Raising the frame rate is the cleanest load we can add on demand: each
 /// frame is a known, fixed amount of arithmetic. Pushing it until buffers
 /// start dropping shows how far the normal operating point is from the limit.
 pub static SPECTRUM_PERIOD_MS: core::sync::atomic::AtomicU32 =

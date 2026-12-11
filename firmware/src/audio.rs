@@ -344,10 +344,6 @@ impl Chain {
         );
     }
 
-    pub fn output_rate(&self) -> u32 {
-        self.output_rate
-    }
-
     /// Processes one buffer of interleaved 8-bit I/Q.
     pub fn process(&mut self, iq: &[u8]) {
         self.process_with(iq, 2, |pair| demod::from_iq(pair[0], pair[1]));

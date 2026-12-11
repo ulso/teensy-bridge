@@ -1138,30 +1138,6 @@ async fn wait_for_qtd<const N: u8>(qtd: &Qtd, qh: &Qh) -> Result<(), Error> {
     wait_for_qtd_timeout::<N>(qtd, qh, Duration::from_millis(1000)).await
 }
 
-/// Rings the asynchronous advance doorbell and waits for the acknowledgement.
-///
-/// This is the controller's guarantee that it has finished with descriptors
-/// software has just unlinked. Bounded, because the doorbell never completes
-/// if the asynchronous schedule is not actually running.
-async fn ring_doorbell<const N: u8>() {
-    use crate::regs::usbsts;
-
-    let usb = crate::regs_usb::<N>();
-
-    // Acknowledge any stale completion before asking for a new one.
-    usb.USBSTS.write(usbsts::AAI);
-    usb.USBCMD.write(usb.USBCMD.read() | usbcmd::IAA);
-
-    let deadline = Instant::now() + Duration::from_millis(50);
-    while usb.USBSTS.read() & usbsts::AAI == 0 {
-        if Instant::now() > deadline {
-            return;
-        }
-        Timer::after(Duration::from_micros(500)).await;
-    }
-    usb.USBSTS.write(usbsts::AAI);
-}
-
 /// Backstop interval for the completion wait.
 ///
 /// With interrupts enabled this timer never fires -- the interrupt wakes the

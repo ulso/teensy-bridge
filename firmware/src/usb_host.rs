@@ -38,19 +38,6 @@ pub fn blip_count() -> u8 {
     STATUS.load(Ordering::Relaxed)
 }
 
-/// Human-readable host port state, for the debug endpoint.
-pub fn status_name() -> &'static str {
-    match STATUS.load(Ordering::Relaxed) {
-        status::IDLE => "idle (powered, nothing attached)",
-        status::RESET_FAILED => "attached, reset failed",
-        status::LOW_SPEED => "enabled, low speed",
-        status::FULL_SPEED => "enabled, full speed",
-        status::HIGH_SPEED => "enabled, high speed",
-        status::CONTROLLER_ERROR => "controller init failed",
-        _ => "unknown",
-    }
-}
-
 /// USB2 is the host-capable port, broken out on the Teensy 4.1's five-pin
 /// header. USB1 is the device-side micro-USB socket.
 type Host = HostController<2>;
@@ -152,15 +139,6 @@ pub fn serial_available() -> bool {
 /// served a device that was no longer there.
 fn host_still_attached() -> bool {
     imxrt_usbh::port_connected::<2>()
-}
-
-/// Renders the attached device for the debug endpoint.
-pub async fn attached_device() -> Option<DeviceInfo> {
-    *ATTACHED.lock().await
-}
-
-pub fn enumeration_failures() -> u32 {
-    ENUM_FAILURES.load(Ordering::Relaxed)
 }
 
 /// Watches the host port and reports what is attached.

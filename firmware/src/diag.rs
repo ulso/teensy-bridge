@@ -69,19 +69,6 @@ pub fn stage(stage: u32) {
     delay_ms(600);
 }
 
-/// Flashes fast and forever: the board panicked.
-///
-/// Visually distinct from both the staged codes and the 1 Hz heartbeat, so a
-/// panic can never be mistaken for a hang.
-pub fn panic_blink() -> ! {
-    loop {
-        led_on();
-        delay_ms(40);
-        led_off();
-        delay_ms(40);
-    }
-}
-
 /// Long, even on/off forever: the CPU took a hard fault.
 ///
 /// Deliberately a 50% duty cycle at ~0.7 Hz, where the healthy heartbeat is a

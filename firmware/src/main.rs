@@ -14,15 +14,15 @@
 /// Whether [`embassy_time`] can be read yet, for the log timestamp below.
 static CLOCK_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Board time on every log line.
-///
-/// Host-side timestamps cannot measure anything finer than seconds here: the
-/// log crosses a UART, an FTDI latency timer and a pipe, so lines arrive in
-/// bursts and an interval measured on the host is mostly buffering. Several
-/// wrong conclusions in this file's history came from reading those gaps as if
-/// they were board time. This is the clock the firmware itself schedules
-/// against, and it reads zero until the time driver is up -- which covers only
-/// the first two lines of the boot.
+// Board time on every log line.
+//
+// Host-side timestamps cannot measure anything finer than seconds here: the
+// log crosses a UART, an FTDI latency timer and a pipe, so lines arrive in
+// bursts and an interval measured on the host is mostly buffering. Several
+// wrong conclusions in this file's history came from reading those gaps as if
+// they were board time. This is the clock the firmware itself schedules
+// against, and it reads zero until the time driver is up -- which covers only
+// the first two lines of the boot.
 defmt::timestamp!("{=u32:07}ms", {
     if CLOCK_READY.load(core::sync::atomic::Ordering::Relaxed) {
         embassy_time::Instant::now().as_millis() as u32

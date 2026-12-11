@@ -40,11 +40,8 @@ pub const DEFAULT_FREQ: u32 = 100_000_000;
 /// What bring-up settled on, for the sample consumers that follow.
 #[derive(Clone, Copy, Debug)]
 pub struct SdrState {
-    pub sample_rate: u32,
     /// Whether samples need Q negation -- true only below 28.8 MHz.
     pub spectrum_inverted: bool,
-    /// Whether a tuner was found. Without one the stream is noise.
-    pub tuned: bool,
 }
 
 /// The sample rate currently programmed, for anything that needs to label a
@@ -206,7 +203,9 @@ pub async fn start(
         tuner = Some(t);
     }
 
-    let actual = set_sample_rate(pipe, ep, SAMPLE_RATE).await?;
+    // CURRENT_RATE already starts at SAMPLE_RATE, so the achieved rate this
+    // returns is not needed here.
+    set_sample_rate(pipe, ep, SAMPLE_RATE).await?;
 
     // Tune before streaming, so the first samples are already on frequency.
     if let Some(t) = tuner.as_mut() {
@@ -222,9 +221,7 @@ pub async fn start(
     stream.start(device, rtl::SAMPLE_ENDPOINT & 0x0f, max_packet_size);
     defmt::info!("RTL2832U: streaming from endpoint 0x81");
     let state = SdrState {
-        sample_rate: actual,
         spectrum_inverted: tuner.as_ref().is_some_and(|t| t.spectrum_inverted()),
-        tuned: tuner.is_some(),
     };
     Ok((state, tuner))
 }
@@ -405,10 +402,6 @@ impl Tuner {
             inverted: false,
             frequency_hz: 0,
         }
-    }
-
-    pub fn locked(&self) -> bool {
-        self.locked
     }
 
     /// Whether samples need Q negation to undo the upconverter's flip.

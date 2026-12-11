@@ -124,8 +124,8 @@ pub fn record(kind: u32, pc: u32, lr: u32) {
                 cfsr,
                 hfsr,
                 far,
-                // SAFETY: read of a static word.
-                phase: unsafe { core::ptr::read_volatile(BREADCRUMB.0.get()) },
+                // A read of a static word, covered by the block above.
+                phase: core::ptr::read_volatile(BREADCRUMB.0.get()),
             },
         );
     }

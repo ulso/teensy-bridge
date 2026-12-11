@@ -93,7 +93,6 @@ pub struct Scan {
 
 /// Finds frames in a buffer of sample powers.
 pub struct Demodulator {
-    samples_per_us: f32,
     /// Sample offsets of the four preamble pulses.
     high: [usize; 4],
     /// Sample offsets of the quiet slots between them.
@@ -128,7 +127,6 @@ impl Demodulator {
         }
 
         Self {
-            samples_per_us: per_us,
             // Pulses at 0, 1.0, 3.5 and 4.5 us; gaps between them.
             high: [at(0), at(2), at(7), at(9)],
             low: [at(1), at(3), at(4), at(5), at(6), at(8), at(10)],

@@ -20,9 +20,6 @@ use adsb::Tracker;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 
-/// Where ADS-B lives.
-pub const FREQUENCY_HZ: u32 = 1_090_000_000;
-
 /// Samples carried between buffers, sized for the longest frame.
 const CARRY: usize = 320;
 

@@ -22,9 +22,6 @@ use demod::{from_iq, FirDecimator, Fm, Nco};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 
-/// Midway between the two AIS channels, so one tuning covers both.
-pub const FREQUENCY_HZ: u32 = 162_000_000;
-
 /// The sample rate asked of the radio when AIS is switched on.
 ///
 /// AIS occupies about 75 kHz -- two 25 kHz channels 50 kHz apart -- so the
