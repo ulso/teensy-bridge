@@ -5,10 +5,11 @@
 //! CDC-NCM, with the notification macOS actually waits for.
 //!
 //! A copy of `embassy_usb::class::cdc_ncm`, which is unmodified apart from
-//! `wait_connection` -- see the note there. Copied rather than forked because
-//! the class uses only embassy-usb's public API, so 632 lines here beats
-//! carrying a fork of the whole crate, and the difference stays visible as a
-//! diff against the original.
+//! `wait_connection` (see the note there), the capability claim in the
+//! functional descriptor, and the interface its notifications name. Copied
+//! rather than forked because the class uses only embassy-usb's public API,
+//! so 632 lines here beats carrying a fork of the whole crate, and the
+//! difference stays visible as a diff against the original.
 //!
 //! # The failure this fixes
 //!
@@ -299,10 +300,9 @@ impl<'d> Handler for Control<'d> {
 
 /// CDC-NCM class
 pub struct CdcNcmClass<'d, D: Driver<'d>> {
-    _comm_if: InterfaceNumber,
+    comm_if: InterfaceNumber,
     comm_ep: D::EndpointIn,
 
-    data_if: InterfaceNumber,
     read_ep: D::EndpointOut,
     write_ep: D::EndpointIn,
 
@@ -446,9 +446,8 @@ impl<'d, D: Driver<'d>> CdcNcmClass<'d, D> {
         builder.handler(control);
 
         CdcNcmClass {
-            _comm_if: comm_if,
+            comm_if,
             comm_ep,
-            data_if,
             read_ep,
             write_ep,
             _control: &state.shared,
@@ -467,7 +466,7 @@ impl<'d, D: Driver<'d>> CdcNcmClass<'d, D> {
                 max_packet_size: self.max_packet_size,
             },
             Receiver {
-                data_if: self.data_if,
+                comm_if: self.comm_if,
                 comm_ep: self.comm_ep,
                 read_ep: self.read_ep,
                 max_packet_size: self.max_packet_size,
@@ -562,7 +561,9 @@ impl<'d, D: Driver<'d>> Sender<'d, D> {
 ///
 /// You can obtain a `Receiver` with [`CdcNcmClass::split`]
 pub struct Receiver<'d, D: Driver<'d>> {
-    data_if: InterfaceNumber,
+    /// Named in both notifications: they come from the communication
+    /// interface, not the data interface (CDC 1.2, section 6.3).
+    comm_if: InterfaceNumber,
     comm_ep: D::EndpointIn,
     read_ep: D::EndpointOut,
     /// Kept only to report a link speed to the host -- see
@@ -651,16 +652,7 @@ impl<'d, D: Driver<'d>> Receiver<'d, D> {
             self.comm_ep.wait_enabled().await;
             log_info!("ncm: endpoints enabled, sending notifications");
 
-            let connection = [
-                0xA1, //bmRequestType
-                0x00, //bNotificationType = NETWORK_CONNECTION
-                0x01, // wValue = connected
-                0x00,
-                self.data_if.into(), // wIndex = interface
-                0x00,
-                0x00, // wLength
-                0x00,
-            ];
+            let connection = network_connection(self.comm_if);
             match self.comm_ep.write(&connection).await {
                 Ok(()) => log_info!("ncm: NETWORK_CONNECTION sent"),
                 Err(EndpointError::Disabled) => continue, // Disabled again; wait again.
@@ -686,21 +678,7 @@ impl<'d, D: Driver<'d>> Receiver<'d, D> {
             // Nothing here can measure throughput, and the host uses this to
             // populate the interface's link speed rather than to make
             // decisions, so an honest nominal figure is the right answer.
-            let speed = self.nominal_bits_per_second();
-            let mut change = [
-                0xA1, // bmRequestType
-                0x2A, // bNotificationType = CONNECTION_SPEED_CHANGE
-                0x00, // wValue
-                0x00,
-                self.data_if.into(), // wIndex = interface
-                0x00,
-                0x08, // wLength = eight bytes of data follow
-                0x00,
-                0, 0, 0, 0, // upstream bitrate
-                0, 0, 0, 0, // downstream bitrate
-            ];
-            change[8..12].copy_from_slice(&speed.to_le_bytes());
-            change[12..16].copy_from_slice(&speed.to_le_bytes());
+            let change = connection_speed_change(self.comm_if, self.nominal_bits_per_second());
 
             match self.comm_ep.write(&change).await {
                 Ok(()) => {
@@ -713,5 +691,68 @@ impl<'d, D: Driver<'d>> Receiver<'d, D> {
         }
 
         Ok(())
+    }
+}
+
+/// The NETWORK_CONNECTION notification, saying the link is up.
+///
+/// `wIndex` names the communication interface, which is where notifications
+/// come from (CDC 1.2, section 6.3.1). This copy named the data interface
+/// until December 2026, as embassy-usb 0.6 does; 0.7 corrected it upstream.
+/// macOS worked with the old value, so this is for hosts that check.
+fn network_connection(comm_if: InterfaceNumber) -> [u8; 8] {
+    [
+        0xA1, // bmRequestType
+        0x00, // bNotificationType = NETWORK_CONNECTION
+        0x01, // wValue = connected
+        0x00,
+        comm_if.into(), // wIndex = communication interface
+        0x00,
+        0x00, // wLength
+        0x00,
+    ]
+}
+
+/// The CONNECTION_SPEED_CHANGE notification, with the same rate both ways.
+///
+/// `wIndex` names the communication interface, as for NETWORK_CONNECTION
+/// (CDC 1.2, section 6.3.3).
+fn connection_speed_change(comm_if: InterfaceNumber, bits_per_second: u32) -> [u8; 16] {
+    let mut change = [
+        0xA1, // bmRequestType
+        0x2A, // bNotificationType = CONNECTION_SPEED_CHANGE
+        0x00, // wValue
+        0x00,
+        comm_if.into(), // wIndex = communication interface
+        0x00,
+        0x08, // wLength = eight bytes of data follow
+        0x00,
+        0, 0, 0, 0, // upstream bitrate
+        0, 0, 0, 0, // downstream bitrate
+    ];
+    change[8..12].copy_from_slice(&bits_per_second.to_le_bytes());
+    change[12..16].copy_from_slice(&bits_per_second.to_le_bytes());
+    change
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Communication interface 2 (its data interface would be 3), as in a
+    // composite device, so the two numbers cannot be confused.
+    const COMM_IF: InterfaceNumber = InterfaceNumber(2);
+
+    #[test]
+    fn network_connection_names_the_communication_interface() {
+        assert_eq!(network_connection(COMM_IF), [0xa1, 0x00, 0x01, 0x00, 2, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn speed_change_names_the_communication_interface_and_both_rates() {
+        let change = connection_speed_change(COMM_IF, 480_000_000);
+        assert_eq!(change[..8], [0xa1, 0x2a, 0x00, 0x00, 2, 0x00, 0x08, 0x00]);
+        assert_eq!(change[8..12], 480_000_000u32.to_le_bytes());
+        assert_eq!(change[12..16], 480_000_000u32.to_le_bytes());
     }
 }
