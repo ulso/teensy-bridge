@@ -13,13 +13,13 @@ again, so a retry shows up as a cycle roughly 12 s longer than the rest. The
 distribution separates the two without needing to read the board's log, which
 cannot be done anyway while something else holds the serial port.
 
-Usage: link_cycle_test.py [cycles] [interface]
+Usage: link_cycle_test.py [cycles] [interface] [serial port]
 """
 import subprocess, sys, time, serial
 
 CYCLES = int(sys.argv[1]) if len(sys.argv) > 1 else 30
 IFACE = sys.argv[2] if len(sys.argv) > 2 else "en25"
-PORT = "/dev/cu.usbserial-A600eEGJ"
+PORT = sys.argv[3] if len(sys.argv) > 3 else "/dev/cu.usbserial-A600eEGJ"
 GIVE_UP = 60.0
 
 
