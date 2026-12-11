@@ -25,7 +25,7 @@ GIVE_UP = 60.0
 
 def has_address():
     out = subprocess.run(["ifconfig", IFACE], capture_output=True, text=True).stdout
-    return "inet 192.168.7." in out
+    return "inet 192.168.9." in out
 
 
 def wait_for(state, timeout):

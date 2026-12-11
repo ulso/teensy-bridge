@@ -16,7 +16,7 @@ from beagle_py import *  # noqa: F403
 
 WINDOW = 4000           # packets of history to keep
 IFACE = "en25"
-BOARD_IP = "192.168.7.1"
+BOARD_IP = "192.168.9.1"
 
 TOKEN = {0x69: "IN", 0xe1: "OUT", 0x2d: "SETUP"}
 DATA = {0xc3: "DATA0", 0x4b: "DATA1"}

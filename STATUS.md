@@ -8,7 +8,7 @@ being open.
 - **embassy-time driver** on GPT2, zero drift measured over minutes.
 - **embassy-usb device driver** for the i.MXRT ChipIdea controller. Enumerates
   at high speed as CDC-NCM.
-- **Networking**: embassy-net at 192.168.7.1 and `fe80::8842:76ff:fe01:1`,
+- **Networking**: embassy-net at 192.168.9.1 and `fe80::8842:76ff:fe01:1`,
   DHCP server, mDNS/DNS-SD as `teensy-bridge.local`.
 - **EHCI host driver**: clocks, PHY, VBUS, port reset, hot-plug, control
   transfers, enumeration, configuration parsing, bulk in/out.

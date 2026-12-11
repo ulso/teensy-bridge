@@ -25,14 +25,18 @@ use static_cell::{ConstStaticCell, StaticCell};
 pub const MTU: usize = 1514;
 
 /// The board's address on the bridge link.
-pub const BOARD_IP: Ipv4Address = Ipv4Address::new(192, 168, 7, 1);
+///
+/// Not 192.168.7.1, which Linux boards in USB gadget mode and other bridges
+/// (UbiqOS among them) use: with two such devices on one computer the host has
+/// two interfaces on the same subnet and reaches whichever it routes to first.
+pub const BOARD_IP: Ipv4Address = Ipv4Address::new(192, 168, 9, 1);
 
 /// The board's IPv6 link-local address, derived from [`BOARD_MAC`] by the
 /// usual EUI-64 rule. Advertised over mDNS, so the two must agree.
 pub const BOARD_IPV6: embassy_net::Ipv6Address =
     embassy_net::Ipv6Address::new(0xfe80, 0, 0, 0, 0x8842, 0x76ff, 0xfe01, 0x0001);
 /// The address handed to the attached host by the DHCP server.
-pub const HOST_IP: Ipv4Address = Ipv4Address::new(192, 168, 7, 2);
+pub const HOST_IP: Ipv4Address = Ipv4Address::new(192, 168, 9, 2);
 pub const PREFIX_LEN: u8 = 24;
 
 /// MAC address of the board's end of the link.
