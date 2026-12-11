@@ -149,11 +149,26 @@ defmt is sent over LPUART6, which is the Teensy's `Serial1`:
 | Teensy pin | Signal | Wire to |
 |---|---|---|
 | 1 | TX | FTDI RX |
-| 0 | RX | FTDI TX (optional; unused today) |
+| 0 | RX | FTDI TX |
 | GND | — | FTDI GND |
 
 **The Teensy is 3.3 V.** Set the dongle to 3.3 V logic — a 5 V dongle can
-damage the board. Only TX and GND are needed to read logs.
+damage the board. Leave the dongle's VCC unconnected; the board is powered
+over USB. With FTDI's TTL-232R-3V3 cable that is black to GND, orange (the
+cable's TX) to pin 0 and yellow (its RX) to pin 1.
+
+TX and GND are enough to read logs. Pin 0 carries single-character commands
+the other way (`firmware/src/serial_cmd.rs`), since the Teensy has no reset
+pin:
+
+| Send | Effect |
+|---|---|
+| `r` | reboot |
+| `b` | drop into the HalfKay bootloader, so flashing needs no button press (`tools/enter_bootloader.py`) |
+| `?` | log the command list |
+
+`tools/link_cycle_test.py` uses `r` to reboot the board repeatedly and time
+how long the host takes to get a working address.
 
 Decode on the host (note the subcommand form, and match the baud to
 `LOG_BAUD` in `main.rs`):
@@ -182,7 +197,9 @@ unit tested. Logic worth testing lives in the library crates instead and runs
 on the host:
 
 ```bash
-cargo test --target aarch64-apple-darwin -p bridge-core -p embassy-usb-imxrt -p embassy-time-imxrt
+cargo test --target aarch64-apple-darwin \
+    -p bridge-core -p embassy-usb-imxrt -p embassy-time-imxrt -p imxrt-usbh \
+    -p cdc-ncm -p rtl2832 -p fcd -p spectrum -p demod -p adsb -p ais
 ```
 
 ## Network layout
@@ -214,6 +231,13 @@ The hostname stays plain `teensy-bridge.local` with no UID suffix. If a second
 board ever appears on the same network, mDNS will rename it and the suffix
 question comes back.
 
+**The addresses are fixed, so two such boards on one computer collide.** Other
+USB-network gadgets commonly use `192.168.7.0/24` too. With two attached, the
+host has two interfaces on the same subnet and `192.168.7.1` reaches whichever
+it routes to first. Address the board through its own interface (for example
+`curl --interface en25 http://192.168.7.1/api/status` on macOS), or use
+`teensy-bridge.local`.
+
 ## Layout
 
 ```
@@ -222,6 +246,14 @@ crates/bridge-core/           pure logic, host-testable
 crates/embassy-time-imxrt/    embassy-time driver on GPT2
 crates/embassy-usb-imxrt/     embassy-usb driver for the device controller
 crates/imxrt-usbh/            EHCI host controller driver
+crates/cdc-ncm/               embassy-usb's CDC-NCM class, with the macOS fixes
+crates/rtl2832/               RTL2832U + R82xx tuner driver
+crates/fcd/                   FUNcube Dongle driver
+crates/spectrum/              FFT and spectrum frames for the web page
+crates/demod/                 NFM, WFM stereo, AM, SSB and CW demodulators
+crates/adsb/                  ADS-B (Mode S extended squitter) decoder
+crates/ais/                   AIS decoder
+tools/                        bench scripts: flashing, link cycling, captures
 ```
 
 ## EHCI notes
@@ -243,3 +275,21 @@ and each now covered by a host test:
 Completion is currently polled rather than interrupt-driven. Enumeration is not
 throughput-critical and the poll yields to the executor, but bulk streaming for
 the SDR will need real interrupt completion.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+`crates/cdc-ncm` is a modified copy of `embassy_usb::class::cdc_ncm` from
+[embassy](https://github.com/embassy-rs/embassy), which is under the same two
+licenses.
+
+The R820T/R828D register values and PLL algorithm in
+`crates/rtl2832/src/r82xx.rs` follow [rs-rtl](https://crates.io/crates/rs-rtl),
+part of [desperado](https://github.com/xoolive/desperado) (MIT, Copyright 2025
+Xavier Olive); see the provenance note at the top of that file.
