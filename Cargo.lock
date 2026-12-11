@@ -21,9 +21,6 @@ dependencies = [
 [[package]]
 name = "ais"
 version = "0.1.0"
-dependencies = [
- "libm",
-]
 
 [[package]]
 name = "autocfg"
@@ -457,7 +454,6 @@ name = "embassy-time-imxrt"
 version = "0.1.0"
 dependencies = [
  "cortex-m",
- "cortex-m-rt",
  "critical-section",
  "defmt",
  "embassy-time-driver",

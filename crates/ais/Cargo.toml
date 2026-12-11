@@ -3,7 +3,7 @@ name = "ais"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "AIS (marine AIS) frame and message decoding"
 
 [dependencies]
-libm = "0.2"

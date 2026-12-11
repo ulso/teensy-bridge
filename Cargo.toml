@@ -27,7 +27,6 @@ teensy4-bsp = { version = "0.6" }
 # disagree about which registers exist.
 imxrt-hal = { version = "0.6", features = ["imxrt1060"] }
 imxrt-ral = { version = "0.6", features = ["imxrt1062", "rt"] }
-imxrt-iomuxc = "0.3"
 
 # --- Cortex-M runtime ---
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
@@ -69,7 +68,6 @@ defmt = "1"
 # RTT needs a debug probe, and a Teensy 4.x has no accessible SWD/JTAG.
 # Logs go out over LPUART6 (pins 1/0) to an FTDI dongle instead.
 defmt-serial = "0.14"
-panic-probe = { version = "1", features = ["print-defmt"] }
 static_cell = "2"
 heapless = "0.9"
 embedded-io-async = "0.7"
