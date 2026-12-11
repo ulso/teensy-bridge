@@ -10,25 +10,26 @@ A Rust/embassy USB bridge for the Teensy 4.1 (i.MX RT1062).
 
 ## Status
 
+Everything below runs on a Teensy 4.1 and has been verified on hardware;
+[STATUS.md](STATUS.md) has the measurements and the history.
+
 | Component | State |
 |---|---|
-| Workspace, boot, linker, flashing | done |
-| `embassy-time` driver on GPT2 | done |
-| embassy-usb driver for the i.MXRT device controller | **working on hardware** (high speed) |
-| CDC-NCM + embassy-net | **working on hardware** |
-| DHCP server + mDNS/DNS-SD | **working on hardware** |
-| EHCI host bring-up (clocks, PHY, VBUS, port reset) | **working on hardware** |
-| EHCI control transfers + enumeration | written, awaiting hardware test |
-| EHCI bulk/interrupt transfers | not started |
-| Host enumeration + CDC-ACM class | not started |
-| RTL2832U/R828D driver | not started |
-| `rtl_tcp` server | not started |
+| `embassy-time` driver on GPT2 | working |
+| embassy-usb driver for the i.MXRT device controller | working, high speed |
+| CDC-NCM + embassy-net, DHCP server, mDNS/DNS-SD | working: macOS, iOS/iPadOS, Linux, Windows 11 |
+| EHCI host driver: enumeration, control, bulk, interrupt and isochronous transfers | working |
+| CDC-ACM serial bridge on TCP 7000 | working |
+| RTL-SDR (RTL2832U + R820T/R828D) and FUNcube Dongle | working |
+| `rtl_tcp` server on TCP 1234 | working, SDR++ and iOS clients |
+| Spectrum, waterfall and demodulation (NFM, WFM stereo, AM, USB, LSB, CW) in the browser | working |
+| ADS-B and AIS decoding | working |
+| Slim RTL-SDR-only build (`flash.sh --rtl-sdr`) | **faults at boot**, see `firmware/Cargo.toml` |
+| Debug build | does not fit ITCM; use release |
 
-The device side is verified on a Teensy 4.1 against macOS: it enumerates at
-high speed as CDC-NCM, the DHCP server hands the host `192.168.7.2`, ping to
-`192.168.7.1` runs at ~1.2 ms with no loss, `teensy-bridge.local` resolves over
-mDNS, and `_rtl_tcp._tcp.local` is browsable with the right port and TXT
-record. The host side is not started.
+Plugged into a computer, the board enumerates at high speed as CDC-NCM, hands
+the host `192.168.9.2` over DHCP, answers at `192.168.9.1` and
+`teensy-bridge.local`, and serves its web page there.
 
 ### Bugs that only hardware found
 
@@ -65,15 +66,9 @@ the same reason.
 The heartbeat blip count doubles as the host port state: 1 idle, 2 reset
 failed, 3/4/5 enabled at low/full/high speed, 6 controller init failed.
 
-Once the bridge link is up there is a better channel — a plain-text snapshot
-on TCP 9999:
-
-```bash
-nc 192.168.7.1 9999
-```
-
-It is not advertised over mDNS and is not HTTP: it is a development aid, not a
-product surface.
+Once the bridge link is up, `http://192.168.9.1/api/status` reports what the
+board is doing: attached radio, tuning, sample rate and the services it
+offers.
 
 ## What had to be written from scratch
 
@@ -214,8 +209,8 @@ nowhere.
 
 | | |
 |---|---|
-| Board | `192.168.7.1/24`, `teensy-bridge.local` |
-| Host | `192.168.7.2/24`, via DHCP |
+| Board | `192.168.9.1/24`, `teensy-bridge.local` |
+| Host | `192.168.9.2/24`, via DHCP |
 | `rtl_tcp` | TCP 1234, advertised as `_rtl_tcp._tcp.local` |
 | Bridged serial | TCP 7000, advertised as `_usbserial._tcp.local` |
 
@@ -234,12 +229,13 @@ The hostname stays plain `teensy-bridge.local` with no UID suffix. If a second
 board ever appears on the same network, mDNS will rename it and the suffix
 question comes back.
 
-**The addresses are fixed, so two such boards on one computer collide.** Other
-USB-network gadgets commonly use `192.168.7.0/24` too. With two attached, the
-host has two interfaces on the same subnet and `192.168.7.1` reaches whichever
-it routes to first. Address the board through its own interface (for example
-`curl --interface en25 http://192.168.7.1/api/status` on macOS), or use
-`teensy-bridge.local`.
+**The addresses are fixed, so two of these boards on one computer collide.**
+The subnet is `192.168.9.0/24` rather than the `192.168.7.0/24` that Linux
+boards in USB gadget mode and many other USB-network devices use, so it does
+not clash with those. Two teensy-bridges on one computer would still give the
+host two interfaces on the same subnet, and `192.168.9.1` would reach
+whichever it routes to first; address each through its own interface (for
+example `curl --interface en25 http://192.168.9.1/api/status` on macOS).
 
 ## Layout
 
