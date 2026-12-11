@@ -24,7 +24,7 @@ Everything below runs on a Teensy 4.1 and has been verified on hardware;
 | `rtl_tcp` server on TCP 1234 | working, SDR++ and iOS clients |
 | Spectrum, waterfall and demodulation (NFM, WFM stereo, AM, USB, LSB, CW) in the browser | working |
 | ADS-B and AIS decoding | working |
-| Slim RTL-SDR-only build (`flash.sh --rtl-sdr`) | **faults at boot**, see `firmware/Cargo.toml` |
+| Slim RTL-SDR-only build (`flash.sh --rtl-sdr`) | unproven: faulted in August, ran cleanly in one short test in December; see `firmware/Cargo.toml` |
 | Debug build | does not fit ITCM; use release |
 
 Plugged into a computer, the board enumerates at high speed as CDC-NCM, hands

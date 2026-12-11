@@ -18,11 +18,11 @@ if [[ "${1:-}" == "--debug" ]]; then
 fi
 
 # The default image drives either dongle. `--rtl-sdr` builds the slim
-# RTL-SDR-only image, which is known to fault on boot -- see the feature
-# comments in firmware/Cargo.toml.
+# RTL-SDR-only image, which faulted on boot in August and ran cleanly in one
+# short test in December -- see the feature comments in firmware/Cargo.toml.
 if [[ "${1:-}" == "--rtl-sdr" ]]; then
     CARGO_ARGS+=("--no-default-features" "--features" "board-t41,rtl-sdr")
-    echo "building RTL-SDR only -- WARNING: this build boot-loops, see firmware/Cargo.toml"
+    echo "building RTL-SDR only -- unproven: it faulted in August, see firmware/Cargo.toml"
 else
     echo "building default image (drives either dongle)"
 fi

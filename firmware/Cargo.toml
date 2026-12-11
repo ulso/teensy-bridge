@@ -83,7 +83,16 @@ board-t41 = []
 board-t40 = []
 funcube = ["imxrt-usbh/periodic"]
 
-# Known broken, and kept only so the fault has somewhere to be fixed.
+# Unproven, and kept so the fault below has somewhere to be found.
+#
+# December 2026: built at opt-level "s" with the shared sine table, this image
+# ran 85 seconds with no fault -- wide FM in stereo at 100% of its audio,
+# rtl_tcp at 4.1 MB/s, stack high water 27%. That is one short run after a
+# change that moved code and memory around, and the fault described below was
+# layout-sensitive and never explained, so it may only have moved. Not made
+# the default on that evidence.
+#
+# The August account:
 #
 # Building the FUNcube driver out gives a firmware that boots, enumerates the
 # dongle, brings the tuner up, opens port 1234 -- and then takes a bus fault

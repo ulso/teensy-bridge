@@ -85,7 +85,14 @@ opt-level = 1
 debug = 2
 
 [profile.release]
-opt-level = "z"
+# "s", not "z". "z" was used from August to December 2026 because "s" took a
+# bus fault; that fault was the stack overflowing, below the bottom of DTCM,
+# once "s" inlined the large constructors. With those shrunk (one shared sine
+# table instead of five) "s" peaks at 35% of the stack, and it runs the audio
+# chain in half the time: "z" left every per-sample helper a function call,
+# which is what made wide FM in stereo stutter. Levels 2 and 3 do not fit in
+# the 224 KiB of instruction memory.
+opt-level = "s"
 debug = 2
 lto = "fat"
 codegen-units = 1

@@ -64,19 +64,29 @@ knowing when reading a capture:
    delay; a reconnect inside that window meets a socket still tearing down.
    Retrying connects. Not diagnosed further.
 
-2. **`opt-level = "s"` triggers an imprecise bus fault.** With `"s"` the board
-   takes a bus fault (CFSR `IMPRECISERR`) about two seconds after the radio
-   starts streaming, but only when the network link is also up, and resets. At
-   `"z"` it runs indefinitely. **`"z"` masks it; it is not fixed.** There is a
-   latent bug that different inlining exposes, and it deserves a real hunt.
+2. **`opt-level = "s"` took a bus fault: solved, December 2026.** With `"s"`
+   the board faulted in the USB host interrupt soon after the radio started
+   streaming, and `"z"` was used instead from August on. The December fault
+   record settled it: `far=0x1fffebb0`, five kilobytes below the bottom of
+   DTCM, written from inside the fault logger -- the stack had overflowed.
+   August's "ruled out" measured the high water under `"z"`; `"s"` inlines the
+   large constructors and their temporaries pile up in one frame.
 
-   Ruled out by measurement, not argument: stack overflow (high water 38% of
-   48 KiB), OCRAM backing (all 512 KiB reads and writes), the TCM address
-   windows, the FlexRAM bank split (including a power-of-two DTCM), watchdogs,
-   and the allocator (there isn't one). The fault record puts it in the USB
-   host interrupt, but an imprecise fault reports whichever context happens to
-   be running when the buffered write drains, and that interrupt fires
-   constantly during streaming -- so it may only be the likeliest bystander.
+   What used the stack: each `Nco` built a four-kilobyte sine table on the
+   stack on its way into place, and there were five of them (audio chain,
+   stereo pilot, sideband shifter, two AIS channels), inside constructors
+   that were already large -- `Chain::new` had a 17.5 KB frame,
+   `ais_rx::Receiver::new` 11.5 KB, the USB host task's poll 13.9 KB. One
+   shared table, computed at compile time and placed in DTCM, cut those to
+   5.3, 3.3 and 5.7 KB, the high water under `"z"` from 76% to 27%, and freed
+   20 KB of DTCM. `"s"` then peaks at 35% and runs: rtl_tcp at 4096 kB/s with
+   no overruns, ADS-B, AIS and every audio mode.
+
+   And `"z"` was not free. It left every per-sample helper a function call,
+   and the audio chain cost three times what it did in August: wide FM in
+   stereo at 90% of a core, which is what made it stutter, and sideband far
+   past 100%. Under `"s"` stereo is 46% and every mode delivers 100% of its
+   audio.
 
 3. **`AUTO_RESET_ON_LINK_FAILURE` in `main.rs` is load-bearing.** It now
    covers the whole life of the link, not just the first bring-up. That gap
@@ -1048,8 +1058,8 @@ and the next feature would not have fit.
   same pattern `rtl_tcp` uses. Socket scratch is touched at network rates, not
   DSP rates, and has no business in tightly-coupled memory. That freed ~55 KiB
   of DTCM as headroom for further demodulators rather than as a one-time patch.
-- `opt-level` is back at `"z"`, but **not for size** -- see known issue 2. It
-  is masking a bus fault.
+- `opt-level` was `"z"` here, not for size but to mask a bus fault. Known
+  issue 2 has the end of that story: it was the stack, and `"s"` is back.
 
 ## Resuming
 
