@@ -425,9 +425,22 @@ impl Deemphasis {
 /// unavoidable -- the leakage and a signal there are indistinguishable -- and
 /// it is why receivers of this kind are listened to slightly off-centre, which
 /// the offset control exists for.
+///
+/// # Why the estimate moves once per block
+///
+/// The first version updated the mean on every sample. That is four
+/// multiply-adds at the full input rate -- two million a second from an
+/// RTL-SDR -- and it measured 178 microseconds of every 1000 on the board,
+/// enough on its own to push wide FM in stereo past what the processor has
+/// and make the audio stutter. The leakage drifts over seconds, so following
+/// it per sample buys nothing: the caller sums each block, [`track`] moves
+/// the estimate once with the same 50 Hz corner, and the per-sample work is
+/// one subtraction of a constant.
+///
+/// [`track`]: DcBlock::track
 pub struct DcBlock {
     mean: C32,
-    alpha: f32,
+    sample_rate: f32,
 }
 
 /// Corner frequency of the notch, in hertz.
@@ -440,21 +453,35 @@ impl DcBlock {
     pub fn new(sample_rate: f32) -> Self {
         Self {
             mean: C32::default(),
-            alpha: 1.0 - libm::expf(-2.0 * PI * DC_CORNER_HZ / sample_rate),
+            sample_rate,
         }
     }
 
-    /// Rebuilds for a new rate, keeping the estimate: the offset belongs to
-    /// the hardware, which has not changed.
+    /// Changes the rate, keeping the estimate: the offset belongs to the
+    /// hardware, which has not changed.
     pub fn reconfigure(&mut self, sample_rate: f32) {
-        self.alpha = 1.0 - libm::expf(-2.0 * PI * DC_CORNER_HZ / sample_rate);
+        self.sample_rate = sample_rate;
     }
 
-    #[inline]
-    pub fn process(&mut self, sample: C32) -> C32 {
-        self.mean.re += self.alpha * (sample.re - self.mean.re);
-        self.mean.im += self.alpha * (sample.im - self.mean.im);
-        C32::new(sample.re - self.mean.re, sample.im - self.mean.im)
+    /// Moves the estimate towards one block's mean, given the block's sum.
+    ///
+    /// The step follows from how long the block lasts, so the corner stays at
+    /// 50 Hz whatever the block size or rate. Call it before removing the
+    /// offset from the same block.
+    pub fn track(&mut self, sum: C32, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let n = count as f32;
+        let alpha = 1.0 - libm::expf(-2.0 * PI * DC_CORNER_HZ * n / self.sample_rate);
+        self.mean.re += alpha * (sum.re / n - self.mean.re);
+        self.mean.im += alpha * (sum.im / n - self.mean.im);
+    }
+
+    /// The offset to subtract from every sample of the current block.
+    #[inline(always)]
+    pub fn offset(&self) -> C32 {
+        self.mean
     }
 }
 
@@ -1717,39 +1744,84 @@ mod tests {
         }
     }
 
+    /// Runs one second of `signal` through the blocker the way the audio
+    /// chain does -- sum a block, track, subtract -- and returns the output.
+    fn dc_block_blocks(rate: f32, block_len: usize, signal: impl Fn(usize) -> C32) -> Vec<C32> {
+        let mut dc = DcBlock::new(rate);
+        let mut out = Vec::new();
+        let total = rate as usize;
+        let mut start = 0;
+        while start < total {
+            let end = (start + block_len).min(total);
+            let mut sum = C32::default();
+            for n in start..end {
+                let s = signal(n);
+                sum.re += s.re;
+                sum.im += s.im;
+            }
+            dc.track(sum, end - start);
+            let offset = dc.offset();
+            for n in start..end {
+                let s = signal(n);
+                out.push(C32::new(s.re - offset.re, s.im - offset.im));
+            }
+            start = end;
+        }
+        out
+    }
+
     #[test]
     fn the_dc_blocker_removes_a_constant_and_keeps_a_tone() {
-        const RATE: f32 = 192_000.0;
         let offset = C32::new(0.30, -0.20);
+        // A FUNcube's 1 ms blocks and an RTL-SDR's, which are what the chain
+        // is fed: the corner must not depend on either.
+        for (rate, block_len) in [(192_000.0f32, 192usize), (2_048_000.0, 2048)] {
+            let out = dc_block_blocks(rate, block_len, |_| offset);
+            let last = out[out.len() - 1];
+            assert!(
+                last.re.abs() < 0.001 && last.im.abs() < 0.001,
+                "{rate}: a constant should settle to nothing, got {} {}",
+                last.re,
+                last.im
+            );
 
-        let mut block = DcBlock::new(RATE);
-        let mut last = C32::default();
-        for _ in 0..(RATE as usize) {
-            last = block.process(offset);
-        }
-        assert!(
-            last.re.abs() < 0.001 && last.im.abs() < 0.001,
-            "a constant should settle to nothing, got {} {}",
-            last.re,
-            last.im
-        );
-
-        // A tone well above the corner passes at full amplitude, offset or not.
-        let mut block = DcBlock::new(RATE);
-        let mut peak: f32 = 0.0;
-        for n in 0..(RATE as usize) {
-            let t = n as f32 / RATE;
-            let phase = 2.0 * PI * 5_000.0 * t;
-            let s = C32::new(libm::cosf(phase) + offset.re, libm::sinf(phase) + offset.im);
-            let out = block.process(s);
+            // A tone well above the corner passes at full amplitude, offset or
+            // not.
+            let out = dc_block_blocks(rate, block_len, |n| {
+                let phase = 2.0 * PI * 5_000.0 * n as f32 / rate;
+                C32::new(libm::cosf(phase) + offset.re, libm::sinf(phase) + offset.im)
+            });
             // Skip the settling of the mean estimate.
-            if n > RATE as usize / 2 {
-                peak = peak.max(libm::sqrtf(out.re * out.re + out.im * out.im));
-            }
+            let peak = out[out.len() / 2..]
+                .iter()
+                .map(|s| libm::sqrtf(s.re * s.re + s.im * s.im))
+                .fold(0.0f32, f32::max);
+            assert!(
+                (peak - 1.0).abs() < 0.05,
+                "{rate}: a 5 kHz tone should survive, peak was {peak}"
+            );
         }
-        assert!(
-            (peak - 1.0).abs() < 0.05,
-            "a 5 kHz tone should survive, peak was {peak}"
-        );
+    }
+
+    #[test]
+    fn the_dc_blocker_corner_is_the_same_per_block_as_per_sample() {
+        // After 1/(2*pi*50) s, about 3.2 ms, a step should be 63% tracked,
+        // whether that time is covered in one block or many.
+        let rate = 2_048_000.0f32;
+        let tau = (rate / (2.0 * PI * DC_CORNER_HZ)) as usize;
+        for block_len in [tau, tau / 4] {
+            let mut dc = DcBlock::new(rate);
+            let mut done = 0;
+            while done < tau {
+                let n = block_len.min(tau - done);
+                dc.track(C32::new(n as f32, 0.0), n);
+                done += n;
+            }
+            let tracked = dc.offset().re;
+            assert!(
+                (tracked - 0.632).abs() < 0.01,
+                "block {block_len}: tracked {tracked} of a unit step"
+            );
+        }
     }
 }

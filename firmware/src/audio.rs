@@ -374,6 +374,15 @@ impl Chain {
             self.reconfigure(self.input_rate);
         }
 
+        // The receiver's own leakage, removed as a constant and measured over
+        // the block on the way through -- see `DcBlock` for why per block and
+        // not per sample. The offset applied is the estimate from the blocks
+        // before this one: the leakage drifts over seconds, and a separate
+        // pass to measure this block first costs a call per sample at this
+        // build's optimisation level, which is more than it saves.
+        let dc = self.dc.offset();
+        let mut sum = demod::C32::default();
+
         let lower = self.mode.is_lower();
         for pair in iq.chunks_exact(stride) {
             // Conjugated for the lower sideband, which mirrors the spectrum
@@ -381,7 +390,10 @@ impl Chain {
             //
             // Blocked before the oscillator, not after: the leakage is at the
             // tuned centre, and the oscillator is what moves it somewhere else.
-            let sample = Ssb::prepare(self.dc.process(decode(pair)), lower);
+            let raw = decode(pair);
+            sum.re += raw.re;
+            sum.im += raw.im;
+            let sample = Ssb::prepare(demod::C32::new(raw.re - dc.re, raw.im - dc.im), lower);
             let mixed = sample.mul(self.nco.next());
 
             let first = if self.stage1_active {
@@ -489,6 +501,7 @@ impl Chain {
                 let _ = BLOCKS.try_send(block);
             }
         }
+        self.dc.track(sum, iq.len() / stride);
     }
 }
 
