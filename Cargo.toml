@@ -13,6 +13,7 @@ members = [
     "crates/cdc-ncm",
     "crates/adsb",
     "crates/ais",
+    "crates/ft8",
 ]
 
 [workspace.package]

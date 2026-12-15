@@ -1,0 +1,13 @@
+[package]
+name = "ft8"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "FT8 reception: waterfall, sync search, LDPC decoding and message unpacking"
+
+[dependencies]
+# 4096 points: one symbol (2048 samples at 12.8 kHz) with 2x frequency
+# oversampling, so each 6.25 Hz tone spacing spans two bins.
+microfft = { version = "0.6", default-features = false, features = ["size-4096"] }
+libm = "0.2"
