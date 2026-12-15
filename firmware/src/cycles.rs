@@ -93,6 +93,10 @@ pub static SAMPLE_PATH: Meter = Meter::new();
 pub static AUDIO: Meter = Meter::new();
 pub static ADSB: Meter = Meter::new();
 pub static AIS: Meter = Meter::new();
+/// FT8's channel filter, per buffer of samples.
+pub static FT8: Meter = Meter::new();
+/// FT8 decoding, per run of steps.
+pub static FT8_DECODE: Meter = Meter::new();
 
 // A note on measuring total occupancy.
 //

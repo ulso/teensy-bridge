@@ -28,6 +28,7 @@ const CAPABILITIES: &str = concat!(
     r#""audio":{"websocket":"/audio","format":"PCM_S16LE","channels":2,"modes":["nfm","wfm","am","usb","lsb","cw"]},"#,
     r#""adsb":{"api":"/api/aircraft","frequencyHz":1090000000},"#,
     r#""ais":{"api":"/api/ships","frequencyHz":162000000},"#,
+    r#""ft8":{"api":"/api/ft8","dialOffsetHz":20000},"#,
     r#""pages":{"spectrum":"/"}"#
 );
 
@@ -208,14 +209,36 @@ async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error
             );
             write_response(socket, "application/json", body.as_bytes()).await
         }
-        "/api/ships" => {
+        // One arm and one body for the three JSON lists, deliberately. Each
+        // arm with its own four-kilobyte body made every listener task's
+        // future four kilobytes larger -- times six listeners, in the
+        // tightly-coupled memory, which had no twenty-four kilobytes to give.
+        _ if target == "/api/ships"
+            || target == "/api/aircraft"
+            || target.starts_with("/api/ft8") =>
+        {
             let mut body = heapless::String::<4096>::new();
-            crate::ais_rx::to_json(&mut body).await;
-            write_response(socket, "application/json", body.as_bytes()).await
-        }
-        "/api/aircraft" => {
-            let mut body = heapless::String::<4096>::new();
-            crate::adsb_rx::to_json(&mut body).await;
+            if target == "/api/ships" {
+                crate::ais_rx::to_json(&mut body).await;
+            } else if target == "/api/aircraft" {
+                crate::adsb_rx::to_json(&mut body).await;
+            } else {
+                // The page sends its clock with every poll, `?now=` in Unix
+                // milliseconds: the board has no other way to know where the
+                // quarter minutes fall.
+                //
+                // Split on characters rather than searched for as a string:
+                // a substring search brings in over a kilobyte and a half of
+                // instruction memory, which is the scarcest thing here.
+                if let Some(ms) = target
+                    .split(['?', '&'])
+                    .find_map(|p| p.strip_prefix("now="))
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    crate::ft8_rx::set_time(ms);
+                }
+                crate::ft8_rx::to_json(&mut body).await;
+            }
             write_response(socket, "application/json", body.as_bytes()).await
         }
         _ => {
@@ -718,6 +741,10 @@ fn tuner_covers(hz: u32) -> bool {
     (24_000_000..=1_766_000_000).contains(&hz)
 }
 
+/// Runs from flash rather than instruction memory, which is full: a command
+/// arrives when someone clicks, a few times a minute at most.
+#[inline(never)]
+#[unsafe(link_section = ".xip.http")]
 fn handle_command(payload: &[u8]) {
     let Ok(text) = core::str::from_utf8(payload) else {
         return;
@@ -762,6 +789,31 @@ fn handle_command(payload: &[u8]) {
             crate::spectrum_feed::request_gain(rtl2832::r82xx::MAX_GAIN_TENTH_DB);
         }
         defmt::info!("web: adsb {=bool}", on);
+        return;
+    }
+    if let Some(value) = text.strip_prefix('8') {
+        // FT8: `8` and a dial frequency in hertz to switch it on there, `80`
+        // to switch it off. Tuning is the caller's, as for AIS: the page puts
+        // the dial `ft8_rx::DIAL_OFFSET_HZ` above the centre.
+        let Ok(dial) = value.trim().parse::<u32>() else {
+            return;
+        };
+        if dial == 0 {
+            crate::ft8_rx::set_enabled(false, 0);
+            defmt::info!("web: ft8 off");
+            return;
+        }
+        if !tuner_covers(dial) {
+            defmt::warn!("web: ft8 dial {=u32} Hz is outside the attached radio's range", dial);
+            return;
+        }
+        crate::ft8_rx::set_enabled(true, dial);
+        // An RTL-SDR is asked for 256 kHz. A FUNcube's rate is fixed, and
+        // its 192 kHz suits FT8 as it is.
+        if !crate::funcube::is_ready() {
+            crate::spectrum_feed::request_rate(crate::ft8_rx::SAMPLE_RATE_HZ);
+        }
+        defmt::info!("web: ft8 on at {=u32} Hz", dial);
         return;
     }
     if let Some(value) = text.strip_prefix('g') {

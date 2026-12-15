@@ -50,7 +50,7 @@ pub const PANIC: u32 = 4;
 pub const STALL: u32 = 5;
 
 /// What the breadcrumb values mean.
-pub const PHASE: [&str; 10] = [
+pub const PHASE: [&str; 11] = [
     "none",
     "usb device interrupt",
     "usb host interrupt",
@@ -61,6 +61,7 @@ pub const PHASE: [&str; 10] = [
     "sample stream",
     "adsb decode",
     "ais decode",
+    "ft8",
 ];
 
 struct Cell(UnsafeCell<Record>);

@@ -36,7 +36,9 @@ pub const PORT: u16 = 1234;
 /// belong in the region holding everything latency-sensitive. OCRAM is a
 /// little slower per access and entirely adequate for a buffer smoltcp
 /// memcpys through.
-const TX_LEN: usize = 256 * 1024;
+///
+/// Lent to FT8 while that is switched on -- see [`borrow_tx_buffer`].
+pub const TX_LEN: usize = 256 * 1024;
 /// Receive buffer. Commands are five bytes; this only needs to absorb a burst.
 const RX_LEN: usize = 2048;
 
@@ -88,6 +90,29 @@ fn claim_buffers() -> (&'static mut [u8], &'static mut [u8]) {
 
 fn release_buffers() {
     CLAIMED.store(false, core::sync::atomic::Ordering::Release);
+}
+
+/// Lends the transmit buffer out, if the server is not using it.
+///
+/// FT8 needs a slot's waterfall, about 215 KB, and there is nowhere else on
+/// the board to put it. This buffer is idle whenever the server is closed,
+/// which [`run`] arranges for as long as FT8 is switched on. The same flag
+/// guards both uses, so a borrower and the server can never both hold it:
+/// whichever asks second is refused -- the server by a panic, since its loop
+/// never asks while FT8 is on, and a borrower by `None`.
+pub fn borrow_tx_buffer() -> Option<&'static mut [u8; TX_LEN]> {
+    use core::sync::atomic::Ordering;
+    CLAIMED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()?;
+    // SAFETY: exclusive by the flag above, until `return_tx_buffer`.
+    Some(unsafe { &mut *(TX.0.get() as *mut [u8; TX_LEN]) })
+}
+
+/// Gives back what [`borrow_tx_buffer`] lent. The borrower must hold no
+/// reference into it any more.
+pub fn return_tx_buffer() {
+    release_buffers();
 }
 
 /// How long to wait for samples before checking the client again.
@@ -158,6 +183,11 @@ impl Batch {
 }
 
 /// Serves one client at a time until the dongle is unplugged.
+///
+/// Except while FT8 is switched on: FT8 borrows the transmit buffer, so the
+/// server is closed for that time -- a connected client is disconnected --
+/// and the samples go only to the board's own receivers. It opens again when
+/// FT8 is switched off.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     stack: Stack<'static>,
@@ -168,17 +198,46 @@ pub async fn run(
     max_packet_size: u16,
     is_attached: impl Fn() -> bool,
 ) {
+    while is_attached() {
+        if crate::ft8_rx::is_enabled() {
+            defmt::info!("rtl_tcp: closed while FT8 has the buffer");
+            // The receiver inside `idle_pump` holds the buffer, and gives it
+            // back when it is dropped here -- before the server below claims
+            // it again.
+            select(
+                idle_pump(stream, pipe, ep, tuner, max_packet_size, &is_attached),
+                wait_until(|| !is_attached() || !crate::ft8_rx::is_enabled()),
+            )
+            .await;
+            continue;
+        }
+        serve_clients(stack, pipe, ep, stream, tuner, max_packet_size, &is_attached).await;
+    }
+}
+
+/// The server proper, until the dongle goes or FT8 wants the buffer.
+#[allow(clippy::too_many_arguments)]
+async fn serve_clients(
+    stack: Stack<'static>,
+    pipe: &mut ControlPipe<2>,
+    ep: Endpoint,
+    stream: &mut StreamPipe<2>,
+    tuner: &mut Option<Tuner>,
+    max_packet_size: u16,
+    is_attached: &impl Fn() -> bool,
+) {
     let (tx, rx) = claim_buffers();
 
-    // One socket, reused. Building a fresh one per connection takes another
-    // handle from the stack's pool each time and eventually starves every
-    // other service on the board.
+    // One socket, reused for every client while the server is open. Building
+    // a fresh one per connection takes another handle from the stack's pool
+    // each time and eventually starves every other service on the board.
     let mut socket = TcpSocket::new(stack, rx, tx);
     socket.set_timeout(None);
 
     defmt::info!("rtl_tcp: listening on port {=u16}", PORT);
 
-    while is_attached() {
+    let open = || is_attached() && !crate::ft8_rx::is_enabled();
+    while open() {
         // While waiting for a client, keep draining the dongle and feeding the
         // spectrum display. Two reasons: the browser view should work with no
         // SDR client at all, and an undrained dongle overflows its FIFO and
@@ -186,24 +245,20 @@ pub async fn run(
         let accepted = select(
             socket.accept(PORT),
             select(
-                idle_pump(stream, pipe, ep, tuner, max_packet_size, &is_attached),
-                wait_detached(&is_attached),
+                idle_pump(stream, pipe, ep, tuner, max_packet_size, is_attached),
+                wait_until(|| !open()),
             ),
         )
         .await;
         let accepted = match accepted {
             Either::First(result) => result,
-            Either::Second(_) => {
-                defmt::info!("rtl_tcp: dongle removed, stopping");
-                release_buffers();
-                return;
-            }
+            Either::Second(_) => break,
         };
 
         match accepted {
             Ok(()) => {
                 defmt::info!("rtl_tcp: client connected");
-                serve(&mut socket, pipe, ep, stream, tuner, max_packet_size, &is_attached).await;
+                serve(&mut socket, pipe, ep, stream, tuner, max_packet_size, is_attached).await;
                 defmt::info!("rtl_tcp: client disconnected");
                 if socket.may_send() || socket.may_recv() {
                     socket.abort();
@@ -217,11 +272,21 @@ pub async fn run(
         }
     }
 
+    if !is_attached() {
+        defmt::info!("rtl_tcp: dongle removed, stopping");
+    }
+    // The socket refers into the buffers, so it goes first: aborted, given a
+    // moment for the reset to leave, and dropped, which takes it out of the
+    // stack. Only then are the buffers free for FT8 to borrow.
+    socket.abort();
+    Timer::after(Duration::from_millis(20)).await;
+    drop(socket);
     release_buffers();
 }
 
-async fn wait_detached(is_attached: &impl Fn() -> bool) {
-    while is_attached() {
+/// Returns once `done` is true, checking ten times a second.
+async fn wait_until(done: impl Fn() -> bool) {
+    while !done() {
         Timer::after(Duration::from_millis(100)).await;
     }
 }
@@ -250,6 +315,7 @@ async fn idle_pump(
     );
     let mut last_expiry = Instant::now();
     let mut last_ais_expiry = Instant::now();
+    let mut ft8 = crate::ft8_rx::Receiver::new();
 
     while is_attached() {
         apply_tune_request(pipe, ep, tuner).await;
@@ -334,6 +400,14 @@ async fn idle_pump(
                         crate::ais_rx::expire(Instant::now().as_millis()).await;
                         last_ais_expiry = Instant::now();
                     }
+                }
+                if ft8.is_active() {
+                    // Every buffer, like the others: the waterfall must hold
+                    // the whole slot.
+                    crate::faultlog::phase(10);
+                    let center = tuner.as_ref().map(|t| t.frequency_hz()).unwrap_or(0);
+                    let rate = rtlsdr::CURRENT_RATE.load(core::sync::atomic::Ordering::Relaxed);
+                    ft8.process(&buf[..n], rate, center).await;
                 }
                 if last.elapsed() >= spectrum_period() {
                     publish_frame(&buf[..n], tuner, inverted).await;
@@ -507,6 +581,10 @@ async fn serve(
 
     loop {
         if !is_attached() || !socket.may_send() {
+            break;
+        }
+        if crate::ft8_rx::is_enabled() {
+            defmt::info!("rtl_tcp: disconnecting the client, FT8 needs the buffer");
             break;
         }
 

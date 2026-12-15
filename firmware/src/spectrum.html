@@ -49,6 +49,14 @@
   #adsb.on { display:block; }
   #ais { display:none; padding:.6rem .9rem; }
   #ais.on { display:block; }
+  #ft8 { display:none; padding:.6rem .9rem; }
+  #ft8.on { display:block; }
+  #ft8head { display:flex; align-items:baseline; gap:1rem; flex-wrap:wrap; margin-bottom:.5rem; }
+  #ft8table td:last-child, #ft8table th:last-child { text-align:left; font-family:ui-monospace,Menlo,monospace; }
+  #ft8table td:first-child, #ft8table th:first-child { font-family:ui-monospace,Menlo,monospace; color:#8b949e; }
+  #ft8table tr.cq td:last-child { font-weight:700; }
+  select { background:#0d1117; color:#e6edf3; border:1px solid #30363d; border-radius:6px;
+    padding:.3rem .4rem; font:inherit; }
   #aishead { display:flex; align-items:baseline; gap:1rem; flex-wrap:wrap; margin-bottom:.5rem; }
   #adsbhead { display:flex; align-items:baseline; gap:1rem; flex-wrap:wrap; margin-bottom:.5rem; }
   table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; font-size:13px; }
@@ -64,6 +72,7 @@
 <header>
   <h1><span id="dot"></span>teensy-bridge</h1>
   <span class="tag">centre <b id="centre">—</b></span>
+  <span class="tag" id="dialtag" hidden>FT8 dial <b id="dial">—</b></span>
   <span class="tag">span <b id="span">—</b></span>
   <span class="tag">peak <b id="peak">—</b></span>
   <span class="tag"><b id="fps">0</b> fps</span>
@@ -83,6 +92,13 @@
     <button data-f="7.1">7.1</button>
     <button id="adsbtoggle">ADS-B</button>
     <button id="aistoggle">AIS</button>
+    <button id="ft8toggle">FT8</button>
+    <select id="ft8band" title="FT8 dial frequency">
+      <option value="28074000">10 m · 28.074</option>
+      <option value="50313000">6 m · 50.313</option>
+      <option value="144174000" selected>2 m · 144.174</option>
+      <option value="432174000">70 cm · 432.174</option>
+    </select>
     <button data-f="433.92">433.92</button>
   </span>
   <span id="hint">click to tune · drag or two-finger swipe to pan</span>
@@ -150,6 +166,26 @@
     <thead><tr>
       <th>MMSI</th><th>Name</th><th>Speed kt</th><th>Course</th>
       <th>Hdg</th><th>Lat</th><th>Lon</th><th>Msgs</th>
+    </tr></thead>
+    <tbody></tbody>
+  </table>
+</section>
+
+<section id="ft8">
+  <div id="ft8head">
+    <strong>FT8</strong>
+    <span class="tag"><b id="ft8dial">—</b></span>
+    <span class="tag"><b id="ft8state">—</b></span>
+    <span class="tag"><b id="ft8slots">0</b> slots</span>
+    <span class="tag"><b id="ft8found">0</b> last slot</span>
+    <span class="tag"><b id="ft8total">0</b> messages</span>
+    <span class="tag">decode <b id="ft8ms">—</b></span>
+    <span class="tag">level <b id="ft8level">—</b></span>
+  </div>
+  <div id="ft8none">listening… messages appear after each 15-second slot</div>
+  <table id="ft8table" hidden>
+    <thead><tr>
+      <th>UTC</th><th>dB</th><th>DT</th><th>Hz</th><th>Message</th>
     </tr></thead>
     <tbody></tbody>
   </table>
@@ -297,6 +333,32 @@ function drawTrace(bins) {
     tctx.moveTo(centreX, 0); tctx.lineTo(centreX, h); tctx.stroke();
   }
 
+  // Where FT8 is: 200 to 3000 Hz above the dial, which is not the centre --
+  // the radio is tuned 20 kHz below it. Outlined and labelled rather than
+  // only tinted, so it reads without telling colours apart. At least a few
+  // pixels wide: 3 kHz of a 256 kHz span is barely more than a line.
+  if (ft8On && lastRate) {
+    const dpr = window.devicePixelRatio || 1;
+    const x = f => (0.5 + (f - lastCentre) / lastRate) * w;
+    const dial = ft8Dial();
+    let left = x(dial + 200), right = x(dial + 3000);
+    if (right - left < 4 * dpr) { const mid = (left + right) / 2; left = mid - 2 * dpr; right = mid + 2 * dpr; }
+    tctx.fillStyle = 'rgba(230,237,243,0.10)';
+    tctx.fillRect(left, 0, right - left, h);
+    tctx.strokeStyle = 'rgba(230,237,243,0.7)';
+    tctx.lineWidth = dpr;
+    tctx.setLineDash([4 * dpr, 3 * dpr]);
+    tctx.strokeRect(left, 0, right - left, h);
+    tctx.setLineDash([]);
+    tctx.fillStyle = '#e6edf3';
+    tctx.font = `${11 * dpr}px -apple-system, sans-serif`;
+    const label = 'FT8 ' + (dial / 1e6).toFixed(3);
+    const tw = tctx.measureText(label).width;
+    // Beside the band, on whichever side has room.
+    const lx = right + 4 * dpr + tw < w ? right + 4 * dpr : left - 4 * dpr - tw;
+    tctx.fillText(label, lx, 14 * dpr);
+  }
+
   tctx.beginPath();
   tctx.strokeStyle = '#3fb950'; tctx.lineWidth = Math.max(1, (window.devicePixelRatio||1));
   for (let i = 0; i < n; i++) {
@@ -356,6 +418,7 @@ function tune(target) {
   el('freq').value = (value / 1e6).toFixed(3).replace(/0+$/,'').replace(/\.$/,'');
   adsbCheck(value);
   aisCheck(value);
+  ft8Check(value);
 
   // Suggest the mode this band normally uses. Wrong mode is the easiest
   // mistake to make here and the hardest to diagnose by ear.
@@ -893,6 +956,76 @@ async function pollShips() {
     <td>${v.lat !== undefined ? v.lat.toFixed(4) : ''}</td>
     <td>${v.lon !== undefined ? v.lon.toFixed(4) : ''}</td>
     <td>${v.messages}</td></tr>`).join('');
+}
+
+// ── FT8 ────────────────────────────────────────────────────────────────────
+
+let ft8On = false, ft8Timer = null;
+
+// The radio is tuned this far below the dial, so that what it leaks at its
+// own centre is nowhere near the 3 kHz the messages are in.
+const FT8_OFFSET = 20e3, FT8_TOLERANCE = 80e3;
+
+function ft8Dial() { return Number(el('ft8band').value); }
+
+function ft8Check(hz) {
+  if (ft8On && Math.abs(hz - (ft8Dial() - FT8_OFFSET)) > FT8_TOLERANCE) setFt8(false);
+}
+
+function setFt8(on) {
+  ft8On = on;
+  el('ft8toggle').classList.toggle('active', on);
+  el('ft8').classList.toggle('on', on);
+  el('dialtag').hidden = !on;
+  if (socket && socket.readyState === 1) socket.send(on ? '8' + ft8Dial() : '80');
+  if (on) {
+    tune(ft8Dial() - FT8_OFFSET);
+    const mhz = v => (v / 1e6).toFixed(3) + ' MHz';
+    el('ft8dial').textContent =
+      `dial ${mhz(ft8Dial())} · radio ${FT8_OFFSET / 1e3} kHz below at ${mhz(ft8Dial() - FT8_OFFSET)}`;
+    el('dial').textContent = mhz(ft8Dial());
+    pollFt8();
+    ft8Timer = setInterval(pollFt8, 2000);
+  } else {
+    if (ft8Timer) { clearInterval(ft8Timer); ft8Timer = null; }
+    el('ft8table').querySelector('tbody').innerHTML = '';
+    el('ft8table').hidden = true;
+    el('ft8none').hidden = false;
+  }
+}
+el('ft8toggle').onclick = () => setFt8(!ft8On);
+el('ft8band').onchange = () => { if (ft8On) setFt8(true); };
+
+function utcTime(seconds) {
+  const d = new Date(seconds * 1000);
+  const two = n => String(n).padStart(2, '0');
+  return two(d.getUTCHours()) + two(d.getUTCMinutes()) + two(d.getUTCSeconds());
+}
+
+const escapeHtml = t => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+async function pollFt8() {
+  let d;
+  // The board has no clock of its own: every poll carries this one.
+  try { d = await (await fetch('/api/ft8?now=' + Date.now())).json(); } catch { return; }
+  el('ft8state').textContent = d.state;
+  el('ft8slots').textContent = d.slots;
+  el('ft8found').textContent = d.found;
+  el('ft8total').textContent = d.total;
+  el('ft8ms').textContent = d.slots ? `${d.decodeMs} ms (${d.decodeCpuMs} ms cpu)` : '—';
+  // Average waterfall byte, 2 x dB + 240. Near 0 the audio is too quiet for
+  // the waterfall's range; near 255 it is clipping.
+  el('ft8level').textContent = d.slots ? `${((d.level - 240) / 2).toFixed(0)} dB` : '—';
+
+  const list = d.messages || [];
+  el('ft8none').hidden = list.length > 0;
+  el('ft8table').hidden = list.length === 0;
+  el('ft8table').querySelector('tbody').innerHTML = list.map(m => `<tr${m.text.startsWith('CQ ') ? ' class="cq"' : ''}>
+    <td>${utcTime(m.slot)}</td>
+    <td>${m.snr}</td>
+    <td>${(m.dt / 10).toFixed(1)}</td>
+    <td>${m.freq}</td>
+    <td>${escapeHtml(m.text)}</td></tr>`).join('');
 }
 
 // A plan view of whatever has a position, scaled to fit. No map tiles: this

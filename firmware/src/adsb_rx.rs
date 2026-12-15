@@ -47,6 +47,12 @@ pub fn set_enabled(on: bool) {
         defmt::info!("adsb: switching AIS off, they do not fit together");
         crate::ais_rx::set_enabled(false);
     }
+    if on && crate::ft8_rx::is_enabled() {
+        // ADS-B retunes to 1090 MHz at another rate, so FT8 would only be
+        // holding its buffer for nothing.
+        defmt::info!("adsb: switching FT8 off");
+        crate::ft8_rx::set_enabled(false, 0);
+    }
     if on && crate::audio::is_listening() {
         // Said out loud because the audio simply stops, and silence with no
         // explanation reads as a fault. See the note at the audio call in

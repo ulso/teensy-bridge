@@ -87,6 +87,11 @@ impl NetParts {
 ///
 /// Deliberately takes no `Spawner`: this all runs before the executor starts,
 /// which keeps the boot sequence linear.
+///
+/// Runs from flash rather than instruction memory: it runs once, at boot, and
+/// the instruction memory is full.
+#[inline(never)]
+#[unsafe(link_section = ".xip.boot")]
 pub fn build(instances: Instances<1>, seed: u64) -> NetParts {
     let driver = Driver::new(instances, &EP_MEMORY, &USB_STATE, Speed::High);
     crate::diag::stage(4);

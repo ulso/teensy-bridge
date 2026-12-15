@@ -245,6 +245,7 @@ mod cycles;
 mod diag;
 mod funcube;
 mod faultlog;
+mod ft8_rx;
 mod http;
 mod json;
 mod rtl_tcp;
@@ -283,6 +284,23 @@ const LINK_DEADLINE: Duration = Duration::from_secs(12);
 
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
 
+/// Switches on the instruction cache, which nothing else here does.
+///
+/// Almost all code runs from ITCM, which is not cached and needs no cache.
+/// What does not fit there runs straight from the QSPI flash -- FT8's decoder,
+/// in `.xip` -- and uncached, every instruction of that would be a read over
+/// the flash bus. Only the instruction cache: code is never written at run
+/// time, so it has nothing to keep coherent. The data cache is another matter,
+/// with DMA into OCRAM, and stays off.
+fn enable_icache() {
+    // SAFETY: only the SCB is touched, before anything else uses it, and
+    // `enable_icache` invalidates the cache before switching it on.
+    let mut core = unsafe { cortex_m::Peripherals::steal() };
+    let was_on = cortex_m::peripheral::SCB::icache_enabled();
+    core.SCB.enable_icache();
+    defmt::info!("boot: instruction cache on (was {=bool})", was_on);
+}
+
 #[cortex_m_rt::entry]
 fn main() -> ! {
     stack::paint();
@@ -312,6 +330,7 @@ fn main() -> ! {
     // GPT2 becomes the embassy-time monotonic clock. Everything after this
     // point may use `embassy_time`.
     cycles::init();
+    enable_icache();
     embassy_time_imxrt::init(board.gpt2);
     CLOCK_READY.store(true, core::sync::atomic::Ordering::Relaxed);
     diag::stage(2);

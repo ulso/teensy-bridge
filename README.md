@@ -24,6 +24,7 @@ Everything below runs on a Teensy 4.1 and has been verified on hardware;
 | `rtl_tcp` server on TCP 1234 | working, SDR++ and iOS clients |
 | Spectrum, waterfall and demodulation (NFM, WFM stereo, AM, USB, LSB, CW) in the browser | working |
 | ADS-B and AIS decoding | working |
+| FT8 decoding (RTL-SDR at 256 kHz, FUNcube at 192 kHz) | runs on the board, slots decode in about 0.6 s; no message heard off air yet. While it is on, `rtl_tcp` is closed: FT8 borrows its buffer |
 | Slim RTL-SDR-only build (`flash.sh --rtl-sdr`) | unproven: faulted in August, ran cleanly in one short test in December; see `firmware/Cargo.toml` |
 | Debug build | does not fit ITCM; use release |
 
@@ -257,7 +258,7 @@ crates/spectrum/              FFT and spectrum frames for the web page
 crates/demod/                 NFM, WFM stereo, AM, SSB and CW demodulators
 crates/adsb/                  ADS-B (Mode S extended squitter) decoder
 crates/ais/                   AIS decoder
-crates/ft8/                   FT8 decoder (not yet wired into the firmware)
+crates/ft8/                   FT8 decoder
 tools/                        bench scripts: flashing, link cycling, captures
 ```
 

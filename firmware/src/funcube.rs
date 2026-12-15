@@ -441,6 +441,9 @@ pub async fn stream_iq<const N: u8>(
     // channels fit with no resampling. Unlike ADS-B, which needs a megabit a
     // second of pulse timing and cannot be done in this bandwidth at all.
     let mut ais = crate::ais_rx::Receiver::at_rate(SAMPLE_RATE_HZ);
+    // 192 kHz is fifteen times FT8's 12.8 kHz. No `rtl_tcp` server runs for
+    // a FUNcube, so the buffer FT8 borrows from it is free.
+    let mut ft8 = crate::ft8_rx::Receiver::new();
 
     let mut buf = [0u8; 4096];
     let mut window = embassy_time::Instant::now();
@@ -471,6 +474,9 @@ pub async fn stream_iq<const N: u8>(
                 if crate::ais_rx::is_enabled() {
                     ais.process_iq16(&buf[..n], embassy_time::Instant::now().as_millis())
                         .await;
+                }
+                if ft8.is_active() {
+                    ft8.process_iq16(&buf[..n], SAMPLE_RATE_HZ, current_hz()).await;
                 }
                 if crate::audio::is_listening() {
                     // Timed, because this chain has now overrun the processor
