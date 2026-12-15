@@ -66,6 +66,7 @@ MAX22 = 4_194_304
 FULL = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ+-./?"
 ALNUM_SPACE = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 ALNUM = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+ALNUM_SPACE_SLASH = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/"
 LETTERS_SPACE = " ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 #: The tones the Rust crate's encoder gives for `CQ SM0ABC JO89`.
@@ -150,10 +151,67 @@ def grid4(g):
     return ((ord(g[0]) - 65) * 18 + (ord(g[1]) - 65)) * 100 + int(g[2]) * 10 + int(g[3])
 
 
-def pack_cq(call, grid):
-    """`CQ CALL GRID`, message type 1."""
-    return (bits_of(2 << 1, 29) + bits_of(call28(call) << 1, 29)
+def cq28(text):
+    """`CQ`, `CQ nnn` or `CQ abcd` as a 28-bit token."""
+    words = text.split()
+    if words == ["CQ"]:
+        return 2
+    arg = words[1]
+    if arg.isdigit() and len(arg) == 3:
+        return 3 + int(arg)
+    if arg.isalpha() and len(arg) <= 4:
+        m = 0
+        for ch in arg.rjust(4):
+            m = m * 27 + LETTERS_SPACE.index(ch)
+        return 1003 + m
+    raise SystemExit(f"{text!r}: not a CQ token")
+
+
+def hash22(call):
+    """WSJT-X's 22-bit callsign hash; the 12-bit hash is its top twelve bits."""
+    n58 = 0
+    for ch in call.upper().ljust(11):
+        n58 = 38 * n58 + ALNUM_SPACE_SLASH.index(ch)
+    return ((47_055_833_459 * n58) % 2**64) >> 42
+
+
+def pack_standard(first28, call, grid):
+    """Type 1: two 28-bit fields and a four-character locator."""
+    return (bits_of(first28 << 1, 29) + bits_of(call28(call) << 1, 29)
             + [0] + bits_of(grid4(grid), 15) + bits_of(1, 3))
+
+
+def grid6(g):
+    g = g.upper()
+    n = 0
+    for ch, radix in zip(g, (18, 18, 10, 10, 24, 24)):
+        n = n * radix + (int(ch) if radix == 10 else ord(ch) - 65)
+    return n
+
+
+def pack_eu_vhf(call1, call2, r, report, serial, grid):
+    """Type 5, the EU VHF contest exchange: both calls hashed."""
+    if not 52 <= report <= 59 or not 0 <= serial <= 2047:
+        raise SystemExit("EU VHF: report 52 to 59, serial 0 to 2047")
+    return (bits_of(hash22(call1) >> 10, 12) + bits_of(hash22(call2), 22) + [int(r)]
+            + bits_of(report - 52, 3) + bits_of(serial, 11) + bits_of(grid6(grid), 25)
+            + bits_of(5, 3))
+
+
+def pack_message(text):
+    """Whichever type the text reads as: CQ or two calls and a locator
+    (type 1), two calls and a contest exchange (type 5), or free text."""
+    w = text.upper().split()
+    if len(w) >= 3 and w[0] == "CQ" and re.fullmatch(r"[A-R]{2}\d\d", w[-1]):
+        return pack_standard(cq28(" ".join(w[:-2])), w[-2], w[-1]), "standard"
+    if len(w) == 3 and re.fullmatch(r"[A-R]{2}\d\d", w[2]):
+        return pack_standard(call28(w[0]) , w[1], w[2]), "standard"
+    if len(w) in (4, 5) and re.fullmatch(r"\d{6}", w[-2]) and re.fullmatch(r"[A-R]{2}\d\d[A-X]{2}", w[-1]):
+        r = len(w) == 5
+        if r and w[2] != "R":
+            raise SystemExit(f"{text!r}: expected R before the exchange")
+        return pack_eu_vhf(w[0], w[1], r, int(w[-2][:2]), int(w[-2][2:]), w[-1]), "EU VHF"
+    return pack_free_text(text), "free text"
 
 
 def pack_free_text(text):
@@ -288,7 +346,10 @@ def main():
     p.add_argument("--dial", type=int, default=DEFAULT_DIAL_HZ, help="dial frequency, Hz")
     p.add_argument("--audio", type=float, default=DEFAULT_AUDIO_HZ,
                    help="audio frequency of the lowest tone above the dial, Hz")
-    p.add_argument("--text", default="TEENSY TEST", help="free text, up to 13 characters")
+    p.add_argument("--text", action="append",
+                   help="message to send; repeat for a sequence, sent in turn. Free text "
+                        "(13 characters), `CQ [TEST] CALL GRID`, `CALL CALL GRID`, or an EU VHF "
+                        "exchange `CALL CALL [R] 570012 JO89KK`. Default: TEENSY TEST")
     p.add_argument("--gain", type=float, default=-60.0, help=f"TX gain in dB, at most {MAX_GAIN_DB}")
     p.add_argument("--count", type=int, default=3, help="transmissions")
     p.add_argument("--every", type=int, default=4, help="slots between transmissions (4 = once a minute)")
@@ -298,17 +359,21 @@ def main():
     args = p.parse_args()
 
     gen = generator()
-    got = "".join(map(str, tones_for(pack_cq(*CHECK_MESSAGE[1:]), gen)))
+    got = "".join(map(str, tones_for(pack_message(" ".join(CHECK_MESSAGE))[0], gen)))
     if got != CHECK_TONES:
         raise SystemExit(f"encoder disagrees with the Rust crate:\n  {got}\n  {CHECK_TONES}")
     if args.check:
         print("encoder agrees with the Rust crate on", " ".join(CHECK_MESSAGE))
         return
 
-    tones = tones_for(pack_free_text(args.text), gen)
-    print(f"message   {args.text.upper()!r}: {''.join(map(str, tones))}")
+    texts = args.text or ["TEENSY TEST"]
+    sequence = []
+    for text in texts:
+        payload, kind = pack_message(text)
+        sequence.append((text.upper(), tones_for(payload, gen)))
+        print(f"message   {text.upper()!r} ({kind}): {''.join(map(str, sequence[-1][1]))}")
     if args.wav:
-        write_wav(args.wav, tones, args.audio)
+        write_wav(args.wav, sequence[0][1], args.audio)
         print(f"wrote     {args.wav}")
         return
 
@@ -346,6 +411,7 @@ def main():
             start_at = slot * 15 - 1.0  # stream one second of silence first
             time.sleep(max(0.0, start_at - time.time()))
             began = time.time()
+            text, tones = sequence[k % len(sequence)]
             stream = Stream(tones, args.audio, LO_OFFSET_HZ,
                             lead_samples=int((slot * 15 + 0.5 - began) * SAMPLE_RATE))
             tx_lo_power(sdr, True)
@@ -356,7 +422,7 @@ def main():
             late = time.time() - (began + pos / SAMPLE_RATE)
             sdr.tx_destroy_buffer()
             tx_lo_power(sdr, False)
-            print(f"sent      {k + 1}/{args.count} in the slot at "
+            print(f"sent      {k + 1}/{args.count} {text!r} in the slot at "
                   f"{time.strftime('%H:%M:%S', time.gmtime(slot * 15))} UTC"
                   f" (pushing ended {late:+.2f} s against real time)")
             if args.teensy:
