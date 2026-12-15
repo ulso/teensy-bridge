@@ -353,7 +353,7 @@ def main():
     p.add_argument("--gain", type=float, default=-60.0, help=f"TX gain in dB, at most {MAX_GAIN_DB}")
     p.add_argument("--count", type=int, default=3, help="transmissions")
     p.add_argument("--every", type=int, default=4, help="slots between transmissions (4 = once a minute)")
-    p.add_argument("--teensy", help="also tune this board's FT8 receiver to the dial, e.g. 192.168.9.1")
+    p.add_argument("--teensy", help="also tune this board's FT8 receiver to the dial, e.g. 192.168.10.1")
     p.add_argument("--check", action="store_true", help="compare the encoder with the Rust crate's, then stop")
     p.add_argument("--wav", help="write a slot of audio for the Rust decoder, then stop")
     args = p.parse_args()

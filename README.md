@@ -29,7 +29,7 @@ Everything below runs on a Teensy 4.1 and has been verified on hardware;
 | Debug build | does not fit ITCM; use release |
 
 Plugged into a computer, the board enumerates at high speed as CDC-NCM, hands
-the host `192.168.9.2` over DHCP, answers at `192.168.9.1` and
+the host `192.168.10.2` over DHCP, answers at `192.168.10.1` and
 `teensy-bridge.local`, and serves its web page there.
 
 ### Bugs that only hardware found
@@ -67,7 +67,7 @@ the same reason.
 The heartbeat blip count doubles as the host port state: 1 idle, 2 reset
 failed, 3/4/5 enabled at low/full/high speed, 6 controller init failed.
 
-Once the bridge link is up, `http://192.168.9.1/api/status` reports what the
+Once the bridge link is up, `http://192.168.10.1/api/status` reports what the
 board is doing: attached radio, tuning, sample rate and the services it
 offers.
 
@@ -215,8 +215,8 @@ nowhere.
 
 | | |
 |---|---|
-| Board | `192.168.9.1/24`, `teensy-bridge.local` |
-| Host | `192.168.9.2/24`, via DHCP |
+| Board | `192.168.10.1/24`, `teensy-bridge.local` |
+| Host | `192.168.10.2/24`, via DHCP |
 | `rtl_tcp` | TCP 1234, advertised as `_rtl_tcp._tcp.local` |
 | Bridged serial | TCP 7000, advertised as `_usbserial._tcp.local` |
 
@@ -236,12 +236,12 @@ board ever appears on the same network, mDNS will rename it and the suffix
 question comes back.
 
 **The addresses are fixed, so two of these boards on one computer collide.**
-The subnet is `192.168.9.0/24` rather than the `192.168.7.0/24` that Linux
+The subnet is `192.168.10.0/24` rather than the `192.168.7.0/24` that Linux
 boards in USB gadget mode and many other USB-network devices use, so it does
 not clash with those. Two teensy-bridges on one computer would still give the
-host two interfaces on the same subnet, and `192.168.9.1` would reach
+host two interfaces on the same subnet, and `192.168.10.1` would reach
 whichever it routes to first; address each through its own interface (for
-example `curl --interface en25 http://192.168.9.1/api/status` on macOS).
+example `curl --interface en25 http://192.168.10.1/api/status` on macOS).
 
 ## Layout
 

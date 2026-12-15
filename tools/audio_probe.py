@@ -16,7 +16,7 @@ receiver's own oscillator leakage shows, as a tone at a fixed pitch.
 """
 import base64, os, socket, struct, sys, time
 
-HOST = sys.argv[1] if len(sys.argv) > 1 else "192.168.9.1"
+HOST = sys.argv[1] if len(sys.argv) > 1 else "192.168.10.1"
 FREQ = int(sys.argv[2]) if len(sys.argv) > 2 else 103_300_000
 MODE = sys.argv[3] if len(sys.argv) > 3 else "wfm"
 STEREO = sys.argv[4] if len(sys.argv) > 4 else "1"
