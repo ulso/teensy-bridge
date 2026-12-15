@@ -41,6 +41,8 @@ struct Candidate {
 }
 
 impl Candidate {
+    const ZERO: Self = Self { score: 0, time_offset: 0, freq_offset: 0, time_sub: 0, freq_sub: 0 };
+
     /// Index of tone 0 of symbol 0 in the waterfall. Negative when the
     /// message started before the audio did.
     fn base(&self) -> isize {
@@ -50,32 +52,114 @@ impl Candidate {
     }
 }
 
-pub fn decode(mon: &Monitor, calls: &mut CallsignTable, mut found: impl FnMut(&Decoded)) -> usize {
-    let mut heap = [Candidate::default(); MAX_CANDIDATES];
-    let count = find_candidates(mon, &mut heap);
+/// Time offsets searched, in symbols: from ten before the audio starts to
+/// twenty after.
+///
+/// A position may start before the audio or run past its end, as long as the
+/// scoring only looks at what is there: missing a whole Costas array still
+/// leaves every data symbol.
+const TIME_OFFSETS: core::ops::Range<i16> = -10..20;
 
-    let mut seen = [[0u8; PAYLOAD_BYTES]; MAX_DECODED];
-    let mut seen_count = 0;
+/// Rows of the sync search: one per time offset, sub-symbol step and sub-bin
+/// step.
+const SEARCH_ROWS: usize = TIME_OSR * FREQ_OSR * (TIME_OFFSETS.end - TIME_OFFSETS.start) as usize;
 
-    for cand in &heap[..count] {
-        let Some(payload) = decode_candidate(mon, cand) else {
-            continue;
+/// What one [`Decoder::step`] produced.
+pub enum Step {
+    /// Work was done and more remains.
+    Working,
+    /// A new message.
+    Found(Decoded),
+    /// The slot is finished.
+    Done,
+}
+
+/// Decodes a collected slot a little at a time.
+///
+/// A whole slot is a fraction of a second of arithmetic on a desktop and
+/// rather more on a microcontroller, where doing it in one call would keep
+/// everything else waiting -- the radio's sample stream included. Each
+/// [`step`](Decoder::step) does one row of the sync search or tries one
+/// candidate, so a caller can interleave other work between them. Running
+/// steps until [`Step::Done`] gives exactly what [`Monitor::decode`] gives.
+///
+/// About 1.6 KB, and every field may start as zero bytes.
+pub struct Decoder {
+    /// During the search, a min-heap of the best candidates so far; after it,
+    /// the same candidates sorted best first.
+    heap: [Candidate; MAX_CANDIDATES],
+    /// Candidates held in `heap`.
+    count: usize,
+    /// Search rows finished.
+    row: usize,
+    /// Next candidate to try once the search is over.
+    next: usize,
+    /// Payloads already reported, so a message found at two nearby
+    /// positions is reported once.
+    seen: [[u8; PAYLOAD_BYTES]; MAX_DECODED],
+    seen_count: usize,
+}
+
+impl Decoder {
+    pub const fn new() -> Self {
+        Self {
+            heap: [Candidate::ZERO; MAX_CANDIDATES],
+            count: 0,
+            row: 0,
+            next: 0,
+            seen: [[0; PAYLOAD_BYTES]; MAX_DECODED],
+            seen_count: 0,
+        }
+    }
+
+    /// Begins a new slot.
+    pub fn start(&mut self) {
+        self.count = 0;
+        self.row = 0;
+        self.next = 0;
+        self.seen_count = 0;
+    }
+
+    /// Candidates the sync search kept, once it is over.
+    pub fn candidates(&self) -> usize {
+        self.count
+    }
+
+    /// Does one bounded piece of the decode.
+    ///
+    /// `mon` and `calls` must be the same throughout a slot, and `mon` must
+    /// not change until this returns [`Step::Done`].
+    pub fn step(&mut self, mon: &Monitor, calls: &mut CallsignTable) -> Step {
+        if self.row < SEARCH_ROWS {
+            self.search_row(mon);
+            self.row += 1;
+            if self.row == SEARCH_ROWS {
+                sort(&mut self.heap[..self.count]);
+            }
+            return Step::Working;
+        }
+
+        if self.next >= self.count || self.seen_count == MAX_DECODED {
+            return Step::Done;
+        }
+        let cand = self.heap[self.next];
+        self.next += 1;
+
+        let Some(payload) = decode_candidate(mon, &cand) else {
+            return Step::Working;
         };
-        if seen[..seen_count].contains(&payload) {
-            continue;
+        if self.seen[..self.seen_count].contains(&payload) {
+            return Step::Working;
         }
         let Some(text) = message::unpack(&payload, calls) else {
-            continue;
+            return Step::Working;
         };
-        if seen_count == MAX_DECODED {
-            break;
-        }
-        seen[seen_count] = payload;
-        seen_count += 1;
+        self.seen[self.seen_count] = payload;
+        self.seen_count += 1;
 
         let freq_bins = (MIN_BIN as f32) + cand.freq_offset as f32 + cand.freq_sub as f32 / FREQ_OSR as f32;
         let time_blocks = cand.time_offset as f32 + cand.time_sub as f32 / TIME_OSR as f32;
-        found(&Decoded {
+        Step::Found(Decoded {
             text,
             freq_hz: freq_bins / SYMBOL_PERIOD,
             // The transform for a sub-block ends where it does and spans two
@@ -84,9 +168,60 @@ pub fn decode(mon: &Monitor, calls: &mut CallsignTable, mut found: impl FnMut(&D
             time_s: (time_blocks - 1.0) * SYMBOL_PERIOD,
             snr_db: cand.score as f32 * 0.5,
             payload,
-        });
+        })
     }
-    seen_count
+
+    /// Scores every frequency at one time offset and sub-step, keeping the
+    /// best positions.
+    fn search_row(&mut self, mon: &Monitor) {
+        let per_sub = (TIME_OFFSETS.end - TIME_OFFSETS.start) as usize;
+        let time_sub = (self.row / (FREQ_OSR * per_sub)) as u8;
+        let freq_sub = ((self.row / per_sub) % FREQ_OSR) as u8;
+        let time_offset = TIME_OFFSETS.start + (self.row % per_sub) as i16;
+
+        let capacity = self.heap.len();
+        for freq_offset in 0..(NUM_BINS - 7) as i16 {
+            let mut cand = Candidate { score: 0, time_offset, freq_offset, time_sub, freq_sub };
+            cand.score = sync_score(mon, &cand);
+            if cand.score < MIN_SCORE {
+                continue;
+            }
+            // A min-heap: the root is the weakest kept candidate.
+            if self.count == capacity && cand.score > self.heap[0].score {
+                self.count -= 1;
+                self.heap[0] = self.heap[self.count];
+                sift_down(&mut self.heap[..self.count]);
+            }
+            if self.count < capacity {
+                self.heap[self.count] = cand;
+                self.count += 1;
+                sift_up(&mut self.heap[..self.count]);
+            }
+        }
+    }
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Decodes a whole slot in one call. See [`Decoder`] for doing it in pieces.
+pub fn decode(mon: &Monitor, calls: &mut CallsignTable, mut found: impl FnMut(&Decoded)) -> usize {
+    let mut decoder = Decoder::new();
+    decoder.start();
+    let mut count = 0;
+    loop {
+        match decoder.step(mon, calls) {
+            Step::Working => {}
+            Step::Found(message) => {
+                found(&message);
+                count += 1;
+            }
+            Step::Done => return count,
+        }
+    }
 }
 
 /// Magnitude at a waterfall index, in 0.5 dB steps.
@@ -139,50 +274,15 @@ fn sync_score(mon: &Monitor, cand: &Candidate) -> i16 {
     score as i16
 }
 
-/// Fills `heap` with the best-scoring positions, best first, and returns how
-/// many it found.
-///
-/// Positions may start up to ten symbols before the audio or run past its
-/// end, as long as the scoring only looks at what is there: missing a whole
-/// Costas array still leaves every data symbol.
-fn find_candidates(mon: &Monitor, heap: &mut [Candidate]) -> usize {
-    let capacity = heap.len();
-    let mut size = 0;
-
-    for time_sub in 0..TIME_OSR as u8 {
-        for freq_sub in 0..FREQ_OSR as u8 {
-            for time_offset in -10i16..20 {
-                for freq_offset in 0..(NUM_BINS - 7) as i16 {
-                    let mut cand = Candidate { score: 0, time_offset, freq_offset, time_sub, freq_sub };
-                    cand.score = sync_score(mon, &cand);
-                    if cand.score < MIN_SCORE {
-                        continue;
-                    }
-                    // A min-heap: the root is the weakest kept candidate.
-                    if size == capacity && cand.score > heap[0].score {
-                        size -= 1;
-                        heap[0] = heap[size];
-                        sift_down(&mut heap[..size]);
-                    }
-                    if size < capacity {
-                        heap[size] = cand;
-                        size += 1;
-                        sift_up(&mut heap[..size]);
-                    }
-                }
-            }
-        }
-    }
-
-    // Heap sort: repeatedly move the weakest to the end, leaving the
-    // strongest first.
-    let mut unsorted = size;
+/// Heap sort of a min-heap: repeatedly move the weakest to the end, leaving
+/// the strongest first.
+fn sort(heap: &mut [Candidate]) {
+    let mut unsorted = heap.len();
     while unsorted > 1 {
         heap.swap(0, unsorted - 1);
         unsorted -= 1;
         sift_down(&mut heap[..unsorted]);
     }
-    size
 }
 
 fn sift_down(heap: &mut [Candidate]) {

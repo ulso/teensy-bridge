@@ -81,6 +81,18 @@ impl Monitor {
         self.ring.fill(0.0);
     }
 
+    /// Samples taken since the slot began. Audio pushed once the waterfall is
+    /// full is not counted.
+    pub fn samples(&self) -> usize {
+        self.written
+    }
+
+    /// The waterfall collected so far, one byte per bin in 0.5 dB steps from
+    /// -120 dB: `2 * dB + 240`, clamped to a byte.
+    pub fn waterfall(&self) -> &[u8] {
+        &self.mag[..self.num_blocks * BLOCK_STRIDE]
+    }
+
     /// Complete symbols collected so far.
     pub fn blocks(&self) -> usize {
         self.num_blocks

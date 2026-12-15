@@ -11,7 +11,7 @@
 //! 1. [`Monitor`] turns the audio into a waterfall: one FFT every half
 //!    symbol, each tone spacing split into two bins, magnitudes kept as
 //!    0.5 dB steps in a byte.
-//! 2. [`Monitor::decode`] scores every time and frequency offset against the
+//! 2. [`Monitor::decode`] (or a [`Decoder`], a step at a time) scores every time and frequency offset against the
 //!    Costas pattern, keeps the best candidates, extracts soft bits for each
 //!    and runs belief propagation over the LDPC code. A codeword that passes
 //!    both the parity checks and the 14-bit CRC is a message.
@@ -34,11 +34,14 @@ pub mod message;
 mod monitor;
 mod tables;
 
-pub use decode::{Decoded, MAX_CANDIDATES};
+pub use decode::{Decoded, Decoder, Step, MAX_CANDIDATES};
 pub use message::{CallsignTable, Text};
 pub use monitor::{Monitor, BLOCK_SAMPLES, MAX_BLOCKS};
 
-/// Audio rate the decoder expects. 51.2 kHz demodulator output divided by 4.
+/// Audio rate the decoder expects.
+///
+/// Chosen so that a symbol is exactly 2048 samples. It also divides the
+/// sample rates of the radios this is fed from: 256 kHz by 20, 192 kHz by 15.
 pub const SAMPLE_RATE: u32 = 12_800;
 
 /// Length of one FT8 slot in seconds.
