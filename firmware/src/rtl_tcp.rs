@@ -202,13 +202,10 @@ pub async fn run(
         if crate::ft8_rx::is_enabled() {
             defmt::info!("rtl_tcp: closed while FT8 has the buffer");
             // The receiver inside `idle_pump` holds the buffer, and gives it
-            // back when it is dropped here -- before the server below claims
-            // it again.
-            select(
-                idle_pump(stream, pipe, ep, tuner, max_packet_size, &is_attached),
-                wait_until(|| !is_attached() || !crate::ft8_rx::is_enabled()),
-            )
-            .await;
+            // back when the pump returns -- before the server below claims it
+            // again.
+            let keep_going = || is_attached() && crate::ft8_rx::is_enabled();
+            idle_pump(stream, pipe, ep, tuner, max_packet_size, &keep_going).await;
             continue;
         }
         serve_clients(stack, pipe, ep, stream, tuner, max_packet_size, &is_attached).await;
@@ -242,17 +239,33 @@ async fn serve_clients(
         // spectrum display. Two reasons: the browser view should work with no
         // SDR client at all, and an undrained dongle overflows its FIFO and
         // stops -- which is the same fault that needed a per-session reset.
-        let accepted = select(
-            socket.accept(PORT),
-            select(
-                idle_pump(stream, pipe, ep, tuner, max_packet_size, is_attached),
-                wait_until(|| !open()),
-            ),
-        )
-        .await;
-        let accepted = match accepted {
-            Either::First(result) => result,
-            Either::Second(_) => break,
+        //
+        // The pump is told to stop and then awaited, never dropped where it
+        // happens to be. It may be halfway through the control transfers that
+        // set a rate or a frequency, and cutting it off there leaves the
+        // radio and `CURRENT_RATE` disagreeing with the request already
+        // taken. Switching FT8 on asks for 256 kHz and closes this server in
+        // the same breath, and did exactly that: samples at 256 kHz, a
+        // receiver told 2.048 MHz, and nothing to try again.
+        let accepted = {
+            let client = core::cell::Cell::new(false);
+            let keep_going = || open() && !client.get();
+            let mut pump = core::pin::pin!(idle_pump(
+                stream,
+                pipe,
+                ep,
+                tuner,
+                max_packet_size,
+                &keep_going,
+            ));
+            match select(socket.accept(PORT), &mut pump).await {
+                Either::First(result) => {
+                    client.set(true);
+                    pump.await;
+                    result
+                }
+                Either::Second(()) => break,
+            }
         };
 
         match accepted {
@@ -284,23 +297,20 @@ async fn serve_clients(
     release_buffers();
 }
 
-/// Returns once `done` is true, checking ten times a second.
-async fn wait_until(done: impl Fn() -> bool) {
-    while !done() {
-        Timer::after(Duration::from_millis(100)).await;
-    }
-}
-
 /// Keeps the dongle drained and the spectrum updating with no client attached.
 ///
-/// Never returns on its own; the caller races it against `accept`.
+/// Runs until `keep_going` says no, which it checks between buffers -- never
+/// in the middle of reprogramming the radio. Do not drop it early instead;
+/// see [`serve_clients`].
 async fn idle_pump(
     stream: &mut StreamPipe<2>,
     pipe: &mut ControlPipe<2>,
     ep: Endpoint,
     tuner: &mut Option<Tuner>,
     max_packet_size: u16,
-    is_attached: &impl Fn() -> bool,
+    // `dyn`, so that the two callers share one copy of this function: it is
+    // the largest on the board, and two do not fit in instruction memory.
+    keep_going: &dyn Fn() -> bool,
 ) {
     let mut buf = [0u8; imxrt_usbh::SLOT_LEN];
     let mut last = Instant::now();
@@ -317,7 +327,7 @@ async fn idle_pump(
     let mut last_ais_expiry = Instant::now();
     let mut ft8 = crate::ft8_rx::Receiver::new();
 
-    while is_attached() {
+    while keep_going() {
         apply_tune_request(pipe, ep, tuner).await;
         apply_gain_request(pipe, ep, tuner).await;
         if apply_rate_request(pipe, ep).await {
@@ -424,7 +434,6 @@ async fn idle_pump(
             Err(_) => Timer::after(Duration::from_millis(50)).await,
         }
     }
-    core::future::pending::<()>().await
 }
 
 /// Restarts a dongle that has stopped sending.
