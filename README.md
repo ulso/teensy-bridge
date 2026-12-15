@@ -197,8 +197,13 @@ on the host:
 ```bash
 cargo test --target aarch64-apple-darwin \
     -p bridge-core -p embassy-usb-imxrt -p embassy-time-imxrt -p imxrt-usbh \
-    -p cdc-ncm -p rtl2832 -p fcd -p spectrum -p demod -p adsb -p ais
+    -p cdc-ncm -p rtl2832 -p fcd -p spectrum -p demod -p adsb -p ais -p ft8
 ```
+
+`crates/ft8` also decodes the off-air recordings from ft8_lib's test set and
+compares with what WSJT-X found in them. They are not in this repository: the
+test looks in `$FT8_WAV_DIR`, or in `ft8_lib-ref/test/wav` beside the
+checkout, and skips when neither is there.
 
 ## Network layout
 
@@ -252,6 +257,7 @@ crates/spectrum/              FFT and spectrum frames for the web page
 crates/demod/                 NFM, WFM stereo, AM, SSB and CW demodulators
 crates/adsb/                  ADS-B (Mode S extended squitter) decoder
 crates/ais/                   AIS decoder
+crates/ft8/                   FT8 decoder (not yet wired into the firmware)
 tools/                        bench scripts: flashing, link cycling, captures
 ```
 
@@ -292,3 +298,6 @@ The R820T/R828D register values and PLL algorithm in
 `crates/rtl2832/src/r82xx.rs` follow [rs-rtl](https://crates.io/crates/rs-rtl),
 part of [desperado](https://github.com/xoolive/desperado) (MIT, Copyright 2025
 Xavier Olive); see the provenance note at the top of that file.
+
+`crates/ft8` is a port of [ft8_lib](https://github.com/kgoba/ft8_lib) (MIT,
+Copyright 2018 Kārlis Goba), and its LDPC tables are transcribed from it.
