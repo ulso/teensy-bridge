@@ -7,10 +7,13 @@
 //! |-------|-----------------------------|-----------------------|
 //! | 1, 2  | `CQ SM0ABC JO89`, `G4X F5Y R-07` | standard; 2 adds /P |
 //! | 4     | `<SM0ABC> PJ4/K1ABC RR73`   | one non-standard call |
+//! | 5     | `<SM5AB> <G4XYZ> R 570012 JO89KK` | EU VHF contest  |
+//! | 0.2   | `SM5AB/P R 570012 JO89KK`   | EU VHF, older form    |
 //! | 0.0   | `TNX BOB 73 GL`             | free text, 13 chars   |
 //! | 0.5   | `123456789ABCDEF012`        | telemetry, 18 hex     |
 //!
-//! Contest and DXpedition formats are not decoded and yield `None`.
+//! The other contest formats and DXpedition mode are not decoded and yield
+//! `None`.
 //!
 //! Non-standard callsigns travel as hashes. A receiver can only print one if
 //! it has seen the full call before, so [`CallsignTable`] remembers every
@@ -252,7 +255,9 @@ pub fn unpack(payload: &[u8; 10], calls: &mut CallsignTable) -> Option<Text> {
     match (i3, n3) {
         (1 | 2, _) => unpack_standard(payload, i3, calls),
         (4, _) => Some(unpack_nonstandard(payload, calls)),
+        (5, _) => Some(unpack_eu_vhf(payload, calls)),
         (0, 0) => Some(unpack_free_text(payload)),
+        (0, 2) => unpack_eu_vhf_old(payload, calls),
         (0, 5) => Some(unpack_telemetry(payload)),
         _ => None,
     }
@@ -433,6 +438,63 @@ fn bits71(p: &[u8; 10]) -> [u8; 9] {
     out
 }
 
+/// Bits `start..start + len` of the payload, counting from the first.
+fn field(p: &[u8; 10], start: u32, len: u32) -> u32 {
+    let all = p.iter().fold(0u128, |acc, &b| acc << 8 | b as u128);
+    ((all >> (80 - start - len)) & ((1u128 << len) - 1)) as u32
+}
+
+/// Report, serial and locator, as the EU VHF contest sends them:
+/// ` R 570012 JO89KK`.
+fn push_exchange(t: &mut Text, ir: u32, irpt: u32, serial: u32, mut g: u32) {
+    let mut grid = [0u8; 6];
+    for (i, radix) in [24u32, 24, 10, 10, 18, 18].into_iter().enumerate() {
+        let digit = (g % radix) as u8;
+        g /= radix;
+        grid[5 - i] = match radix {
+            10 => b'0' + digit,
+            _ => b'A' + digit,
+        };
+    }
+    if ir != 0 {
+        t.push_str(" R");
+    }
+    t.push(b' ');
+    t.push_number(52 + irpt as i32, 2, false);
+    t.push_number(serial as i32, 4, false);
+    t.push(b' ');
+    for c in grid {
+        t.push(c);
+    }
+}
+
+/// The EU VHF exchange as WSJT-X 2.0 defined it, type 0.2: one call in full,
+/// a /P flag, R, report, a 12-bit serial and the locator. Later versions send
+/// type 5 instead; this is kept in case anyone still sends the old form.
+fn unpack_eu_vhf_old(p: &[u8; 10], calls: &mut CallsignTable) -> Option<Text> {
+    let mut t = unpack28(field(p, 0, 28), field(p, 28, 1) as u8, 2, calls)?;
+    push_exchange(&mut t, field(p, 29, 1), field(p, 30, 3), field(p, 33, 12), field(p, 45, 25));
+    Some(t)
+}
+
+/// An EU VHF contest exchange: both calls as hashes, report, serial number
+/// and a six-character locator.
+///
+/// The layout is WSJT-X's: a 12-bit hash of the first call, a 22-bit hash of
+/// the second, the R flag, the report less 52 in three bits, an 11-bit serial
+/// and a 25-bit locator. Both calls are hashes, so they print as `<...>` until
+/// the station has been heard in a message that carries its call in full --
+/// typically its `CQ TEST`.
+fn unpack_eu_vhf(p: &[u8; 10], calls: &mut CallsignTable) -> Text {
+    let n12 = field(p, 0, 12);
+    let n22 = field(p, 12, 22);
+    let mut t = Text::new();
+    t.push_field(&calls.bracketed(Hash::Bits12, n12));
+    t.push_field(&calls.bracketed(Hash::Bits22, n22));
+    push_exchange(&mut t, field(p, 34, 1), field(p, 35, 3), field(p, 38, 11), field(p, 49, 25));
+    t
+}
+
 fn unpack_free_text(p: &[u8; 10]) -> Text {
     let mut b = bits71(p);
     let mut chars = [b' '; 13];
@@ -505,6 +567,69 @@ pub(crate) mod tests {
     pub(crate) fn grid(g: &str) -> u16 {
         let b = g.as_bytes();
         ((b[0] - b'A') as u16 * 18 + (b[1] - b'A') as u16) * 100 + (b[2] - b'0') as u16 * 10 + (b[3] - b'0') as u16
+    }
+
+    /// An EU VHF contest payload, by the inverse of `unpack_eu_vhf`.
+    pub(crate) fn pack_eu_vhf(call1: &str, call2: &str, r: bool, report: u8, serial: u16, locator: &str) -> [u8; 10] {
+        let n22a = hash22(call1.as_bytes()).unwrap();
+        let n22b = hash22(call2.as_bytes()).unwrap();
+        let l = locator.as_bytes();
+        let mut g = 0u128;
+        for (i, radix) in [18u128, 18, 10, 10, 24, 24].into_iter().enumerate() {
+            let base = if radix == 10 { b'0' } else { b'A' };
+            g = g * radix + (l[i] - base) as u128;
+        }
+        let mut bits: u128 = (n22a >> 10) as u128;
+        bits = (bits << 22) | n22b as u128;
+        bits = (bits << 1) | r as u128;
+        bits = (bits << 3) | (report - 52) as u128;
+        bits = (bits << 11) | serial as u128;
+        bits = (bits << 25) | g;
+        bits = (bits << 3) | 5; // i3 = 5
+        let bits = bits << 3;
+        let mut p = [0u8; 10];
+        for (i, b) in p.iter_mut().enumerate() {
+            *b = (bits >> (72 - 8 * i)) as u8;
+        }
+        p
+    }
+
+    #[test]
+    fn an_eu_vhf_exchange_unpacks_once_its_calls_are_known() {
+        let mut calls = CallsignTable::new();
+        let p = pack_eu_vhf("0X0AAA", "0X0BBB", true, 57, 12, "JO89KK");
+        assert_eq!(unpack(&p, &mut calls).unwrap().as_str(), "<...> <...> R 570012 JO89KK");
+
+        // Heard in full once, for example in their CQs, they resolve.
+        let cq = pack_std(2, call28("0X0AAA"), 0, grid("JO89"));
+        unpack(&cq, &mut calls).unwrap();
+        let cq = pack_std(2, call28("0X0BBB"), 0, grid("JO99"));
+        unpack(&cq, &mut calls).unwrap();
+        assert_eq!(unpack(&p, &mut calls).unwrap().as_str(), "<0X0AAA> <0X0BBB> R 570012 JO89KK");
+
+        let p = pack_eu_vhf("0X0BBB", "0X0AAA", false, 59, 2047, "AA00AA");
+        assert_eq!(unpack(&p, &mut calls).unwrap().as_str(), "<0X0BBB> <0X0AAA> 592047 AA00AA");
+    }
+
+    #[test]
+    fn the_older_eu_vhf_form_unpacks() {
+        let mut calls = CallsignTable::new();
+        // 28-bit call, /P, R, report - 52, 12-bit serial, 25-bit locator,
+        // a spare bit, n3 = 2, i3 = 0.
+        let g = ((((9u128 * 18 + 14) * 10 + 8) * 10 + 9) * 24 + 10) * 24 + 10; // JO89KK
+        let mut bits: u128 = call28("0X0AAA") as u128;
+        bits = (bits << 1) | 1;
+        bits = (bits << 1) | 1;
+        bits = (bits << 3) | 7;
+        bits = (bits << 12) | 3001;
+        bits = (bits << 25) | g;
+        bits = (bits << 1 << 3 | 2) << 3;
+        let bits = bits << 3;
+        let mut p = [0u8; 10];
+        for (i, b) in p.iter_mut().enumerate() {
+            *b = (bits >> (72 - 8 * i)) as u8;
+        }
+        assert_eq!(unpack(&p, &mut calls).unwrap().as_str(), "0X0AAA/P R 593001 JO89KK");
     }
 
     #[test]
