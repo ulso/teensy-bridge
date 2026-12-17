@@ -134,7 +134,14 @@ async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error
     // Read until the headers are complete. A request split across segments is
     // normal, and parsing whatever arrived first would reject valid clients.
     loop {
-        let n = socket.read(&mut buf[len..]).await?;
+        //
+        // Bounded, because a client that connects and then goes quiet would
+        // otherwise hold one of the few listeners for good.
+        let read = socket.read(&mut buf[len..]);
+        let Ok(n) = embassy_time::with_timeout(Duration::from_secs(10), read).await else {
+            return Ok(());
+        };
+        let n = n?;
         if n == 0 {
             return Ok(());
         }
@@ -517,20 +524,33 @@ async fn stream_spectrum(
     let mut inbox = [0u8; 128];
 
     loop {
+        // As in `stream_audio`: a connection that has died does not wake
+        // `wait_read_ready`. Normally the next frame fails to write and ends
+        // it, but when the radio has stopped there is no next frame, and the
+        // page reconnecting once a second used up every listener.
+        if !socket.may_recv() || !socket.may_send() {
+            break;
+        }
+
         // Either a new frame to send, or a command from the client. Racing the
         // two means a retune is acted on immediately rather than waiting for
         // the next frame boundary.
-        let event = embassy_futures::select::select(
+        let event = embassy_futures::select::select3(
             spectrum_feed::next_after(seen, &mut frame),
             socket.wait_read_ready(),
+            Timer::after(Duration::from_secs(1)),
         )
         .await;
 
-        if let embassy_futures::select::Either::Second(()) = event {
-            match read_client_frame(socket, &mut inbox).await {
-                Ok(true) => continue,
-                Ok(false) | Err(_) => break,
+        match event {
+            embassy_futures::select::Either3::First(()) => {}
+            embassy_futures::select::Either3::Second(()) => {
+                match read_client_frame(socket, &mut inbox).await {
+                    Ok(true) => continue,
+                    Ok(false) | Err(_) => break,
+                }
             }
+            embassy_futures::select::Either3::Third(()) => continue,
         }
         seen = frame.sequence;
 

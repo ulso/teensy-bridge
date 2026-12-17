@@ -9,9 +9,14 @@
 //! plain mutex is both correct and far easier to reason about. The lock-free
 //! machinery would be complexity without a corresponding hazard.
 
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
+use embassy_sync::waitqueue::MultiWakerRegistration;
 use microfft::Complex32;
 use spectrum::{Window, FFT_LEN, IQ_BYTES};
 
@@ -87,9 +92,18 @@ pub fn take_tune_request() -> Option<u32> {
     TUNE_REQUEST.try_take()
 }
 
-/// Raised whenever a new frame is published, so a browser client can wait
-/// rather than poll.
-static READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Browser clients waiting for the next frame.
+///
+/// Not a `Signal`, which holds one waker: a second client displaces the first
+/// and wakes it, the first then displaces the second, and two open tabs kept
+/// the executor spinning between them for as long as both were connected.
+static WAITING: BlockingMutex<
+    CriticalSectionRawMutex,
+    RefCell<MultiWakerRegistration<{ crate::http::LISTENERS }>>,
+> = BlockingMutex::new(RefCell::new(MultiWakerRegistration::new()));
+
+/// The sequence number of the frame in [`LATEST`].
+static SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
 /// Computes a frame from raw I/Q and publishes it.
 ///
@@ -154,7 +168,8 @@ async fn publish_inner(
     frame.inverted = inverted;
     drop(frame);
 
-    READY.signal(());
+    SEQUENCE.store(next, Ordering::Relaxed);
+    WAITING.lock(|w| w.borrow_mut().wake());
 }
 
 /// Copies the most recent frame.
@@ -172,6 +187,14 @@ pub async fn next_after(seen: u32, out: &mut Frame) {
                 return;
             }
         }
-        READY.wait().await;
+        core::future::poll_fn(|cx| {
+            WAITING.lock(|w| w.borrow_mut().register(cx.waker()));
+            if SEQUENCE.load(Ordering::Relaxed) != seen {
+                core::task::Poll::Ready(())
+            } else {
+                core::task::Poll::Pending
+            }
+        })
+        .await;
     }
 }
