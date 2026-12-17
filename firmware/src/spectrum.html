@@ -55,6 +55,7 @@
   #ft8table td:last-child, #ft8table th:last-child { text-align:left; font-family:ui-monospace,Menlo,monospace; }
   #ft8table td:first-child, #ft8table th:first-child { font-family:ui-monospace,Menlo,monospace; color:#8b949e; }
   #ft8table tr.cq td:last-child { font-weight:700; }
+  #ft8table .cty { font-family:-apple-system,system-ui,sans-serif; font-size:.9em; }
   #ft8table a { color:inherit; text-decoration:underline; text-underline-offset:2px; }
   select { background:#0d1117; color:#e6edf3; border:1px solid #30363d; border-radius:6px;
     padding:.3rem .4rem; font:inherit; }
@@ -1027,14 +1028,91 @@ function utcTime(seconds) {
 
 const escapeHtml = t => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
+// Which country a callsign belongs to, from the start of the call. Entries are
+// "Country:prefixes"; "SA-SM" is every prefix from SA to SM, and anything
+// after the range is appended, so "EA-EH8" is EA8 to EH8. The longest prefix
+// that matches wins, so "GM" (Scotland) beats "G" (England). This is the ITU
+// allocation plus the separate entities a station in Europe is likely to hear;
+// a call it does not know gets no country rather than a guess.
+const PREFIXES = `
+Albania:ZA|Algeria:7T-7Y|Andorra:C3|Argentina:AY AZ LO-LW L2-L9|Armenia:EK
+Australia:VK AX VH-VN|Austria:OE|Azerbaijan:4J 4K|Azores:CU CQ8 CR8 CS8 CT8
+Bahrain:A9|Balearic Islands:EA-EH6|Belarus:EU-EW|Belgium:ON-OT
+Bosnia-Herzegovina:E7|Brazil:PP-PY ZV-ZZ|Bulgaria:LZ|Canada:VA-VG VO VY CF-CK CY CZ XJ-XO
+Canary Islands:EA-EH8|Ceuta and Melilla:EA-EH9|Chile:CA-CE XQ XR 3G|China:B BY|Colombia:HJ HK 5J 5K
+Corsica:TK|Crete:SV-SZ9 J49|Croatia:9A|Cuba:CL CM CO T4|Cyprus:5B C4 H2|Czech Republic:OK OL
+Denmark:OU OV OZ 5P 5Q|Dodecanese:SV-SZ5 J45|Egypt:SU|England:G M 2E|Estonia:ES
+Faroe Islands:OY|Finland:OF-OJ|Aland Islands:OF-OJ0|Market Reef:OJ0|France:F TM
+Georgia:4L|Germany:DA-DR|Gibraltar:ZB ZG|Greece:SV-SZ J4|Greenland:OX XP|Guernsey:GU MU 2U
+Hawaii:KH6 KH7 AH6 NH6 WH6|Alaska:KL7 AL7 NL7 WL7|Hong Kong:VR|Hungary:HA HG|Iceland:TF
+India:VU AT-AW 8T-8Y|Indonesia:YB-YH PK-PO 7A-7I 8A-8I|Iran:EP EQ|Iraq:YI|Ireland:EI EJ
+Isle of Man:GD MD 2D|Israel:4X 4Z|Italy:I|Japan:JA-JS 7J-7N 8J-8N|Jersey:GJ MJ 2J|Jordan:JY
+Kazakhstan:UN-UQ|Kenya:5Y 5Z|Kosovo:Z6|Kuwait:9K|Kyrgyzstan:EX|Latvia:YL|Lebanon:OD|Libya:5A
+Liechtenstein:HB0|Lithuania:LY|Luxembourg:LX|Madeira:CQ3 CR3 CS3 CT3|Malta:9H|Mexico:XA-XI 4A-4C 6D-6J
+Moldova:ER|Monaco:3A|Mongolia:JT-JV|Montenegro:4O|Morocco:CN 5C-5G|Namibia:V5|Netherlands:PA-PI
+New Zealand:ZL-ZM|Nigeria:5N 5O|North Macedonia:Z3|Northern Ireland:GI MI 2I GN MN|Norway:LA-LN
+Oman:A4|Peru:OA-OC 4T|Philippines:DU-DZ 4D-4I|Poland:SN-SR HF 3Z|Portugal:CQ-CT|Puerto Rico:KP3 KP4 NP3 NP4 WP3 WP4
+Qatar:A7|Romania:YO-YR|San Marino:T7|Sardinia:IS0 IM0|Saudi Arabia:HZ 7Z 8Z|Scotland:GM MM 2M GS MS
+Serbia:YT YU|Slovakia:OM|Slovenia:S5|South Africa:ZR-ZU|South Korea:HL DS DT 6K-6N|Spain:EA-EH
+Svalbard:JW|Jan Mayen:JX|Sweden:SA-SM 7S 8S|Switzerland:HB HE|Taiwan:BM-BQ BU-BX|Tajikistan:EY
+Thailand:HS E2|Tunisia:TS 3V|Turkey:TA-TC YM|Turkmenistan:EZ|Ukraine:UR-UZ EM-EO|United Arab Emirates:A6
+United States:K N W AA-AK|Uruguay:CV-CX|Uzbekistan:UJ-UM|Vatican:HV|Venezuela:YV-YY 4M|Wales:GW MW 2W`;
+
+const COUNTRY = new Map();
+for (const entry of PREFIXES.trim().split(/\||\n/)) {
+  const [name, list] = entry.split(':');
+  for (const p of list.split(' ')) {
+    const range = /^(.)(.)-\1(.)(.*)$/.exec(p);
+    if (!range) { COUNTRY.set(p, name); continue; }
+    for (let c = range[2].charCodeAt(0); c <= range[3].charCodeAt(0); c++)
+      COUNTRY.set(range[1] + String.fromCharCode(c) + range[4], name);
+  }
+}
+
+// A callsign has a digit and a letter after it; "/P" and the like say how the
+// station is operating, and "OH/SM5ABC" is SM5ABC operating in Finland.
+const CALL = /^[A-Z0-9]{1,3}[0-9][A-Z0-9]*[A-Z]$/;
+const OPERATING = new Set(['P', 'M', 'MM', 'AM', 'QRP', 'A']);
+function country(call) {
+  const parts = call.split('/').filter(p => !OPERATING.has(p) && !/^[0-9]$/.test(p));
+  if (parts.length === 0 || parts.length > 2) return null;
+  const home = parts.find(p => CALL.test(p));
+  if (!home) return null;
+  const where = parts.length === 2 ? parts.find(p => p !== home) : home;
+  // Russia's call areas tell the parts apart: 2 is Kaliningrad, 8, 9 and 0
+  // are east of the Urals.
+  const ru = /^(?:R|U[A-I])[A-Z]?([0-9])/.exec(where);
+  if (ru) return ru[1] === '2' ? 'Kaliningrad'
+    : '890'.includes(ru[1]) ? 'Asiatic Russia' : 'European Russia';
+  for (let n = Math.min(where.length, 4); n > 0; n--) {
+    const name = COUNTRY.get(where.slice(0, n));
+    if (name) return name;
+  }
+  return null;
+}
+
+// The station that sent a message: "TO FROM ..." names it second, "CQ FROM"
+// and "CQ DX FROM" after the CQ and its word for whom it wants.
+function senderIndex(words) {
+  if (words[0] === 'CQ')
+    return words.length > 3 || (words.length === 3 && !GRID.test(words[2])) ? 2 : 1;
+  return 1;
+}
+
 // A locator at the end of a message becomes a link to a map with the square
-// drawn on it. RR73 has the shape of one but means "received, goodbye".
-const GRID = /^(.* )?([A-R]{2}[0-9]{2}(?:[A-X]{2})?)$/;
-function linkGrid(text) {
-  const m = GRID.exec(text);
-  if (!m || m[2] === 'RR73') return escapeHtml(text);
-  return `${escapeHtml(m[1] || '')}<a href="https://k7fry.com/grid/?qth=${m[2]}&amp;t=n"`
-    + ` target="_blank" rel="noreferrer" title="Show ${m[2]} on a map">${m[2]}</a>`;
+// drawn on it. RR73 has the shape of one but means "received, goodbye". The
+// sender's call is followed by its country.
+const GRID = /^[A-R]{2}[0-9]{2}(?:[A-X]{2})?$/;
+function showMessage(text) {
+  const words = text.split(' ');
+  const from = senderIndex(words);
+  return words.map((w, i) => {
+    if (i === words.length - 1 && i > 0 && GRID.test(w) && w !== 'RR73')
+      return `<a href="https://k7fry.com/grid/?qth=${w}&amp;t=n"`
+        + ` target="_blank" rel="noreferrer" title="Show ${w} on a map">${w}</a>`;
+    const name = i === from ? country(w) : null;
+    return escapeHtml(w) + (name ? ` <span class="cty">(${name})</span>` : '');
+  }).join(' ');
 }
 
 // Rows already on the page are left alone and only the changes are made, so a
@@ -1057,7 +1135,7 @@ function showFt8(list) {
     <td>${m.snr}</td>
     <td>${(m.dt / 10).toFixed(1)}</td>
     <td>${m.freq}</td>
-    <td>${linkGrid(m.text)}</td>`;
+    <td>${showMessage(m.text)}</td>`;
     }
     body.insertBefore(tr, at);
   }
