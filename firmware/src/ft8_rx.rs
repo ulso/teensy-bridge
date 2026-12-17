@@ -241,6 +241,8 @@ fn utc_ms(now: Instant) -> Option<u64> {
 struct Entry {
     /// Start of the slot, Unix seconds.
     slot_s: u32,
+    /// The dial it was heard at. The list outlives a change of band.
+    dial_hz: u32,
     snr_db: i8,
     /// Time offset from the nominal start, tenths of a second.
     dt_tenths: i8,
@@ -312,12 +314,13 @@ fn write_json(out: &mut heapless::String<4096>, log: &Log) {
     const RESERVE: usize = 4;
     let mut first = true;
     for e in log.newest() {
-        let mut item = heapless::String::<96>::new();
+        let mut item = heapless::String::<128>::new();
         let _ = write!(
             item,
-            r#"{}{{"slot":{},"snr":{},"dt":{},"freq":{},"text":"{}"}}"#,
+            r#"{}{{"slot":{},"dialHz":{},"snr":{},"dt":{},"freq":{},"text":"{}"}}"#,
             if first { "" } else { "," },
             e.slot_s,
+            e.dial_hz,
             e.snr_db,
             e.dt_tenths,
             e.freq_hz,
@@ -474,6 +477,8 @@ pub struct Receiver {
     phase: Phase,
     /// Start of the slot being collected or decoded, Unix milliseconds.
     slot_ms: u64,
+    /// The dial the slot is being heard at.
+    dial_hz: u32,
     /// Audio held during a decode, and where in its slot it begins, in
     /// samples.
     backlog_len: usize,
@@ -491,6 +496,7 @@ impl Receiver {
             work: None,
             phase: Phase::Waiting,
             slot_ms: 0,
+            dial_hz: 0,
             backlog_len: 0,
             backlog_at: 0,
             backlog_slot_ms: 0,
@@ -558,6 +564,13 @@ impl Receiver {
         if RESYNC.swap(false, Ordering::AcqRel) {
             self.restart();
         }
+        // A slot begun on one band and ended on another is neither's, and what
+        // was decoded of it would be listed under the wrong one.
+        let dial_hz = DIAL_HZ.load(Ordering::Acquire);
+        if dial_hz != self.dial_hz {
+            self.dial_hz = dial_hz;
+            self.restart();
+        }
 
         let started = crate::cycles::now();
         self.feed(iq, stride, rate, center_hz, utc, decode);
@@ -584,7 +597,7 @@ impl Receiver {
         utc: u64,
         decode: impl Fn(&[u8]) -> C32,
     ) {
-        let offset = DIAL_HZ.load(Ordering::Relaxed) as i64 - center_hz as i64;
+        let offset = self.dial_hz as i64 - center_hz as i64;
         let offset = offset.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         let front_ok = match self.work.as_mut() {
             Some(w) => w.front.configure(rate, offset),
@@ -717,7 +730,7 @@ impl Receiver {
         let mut heard: heapless::Vec<Entry, 8> = heapless::Vec::new();
         let slot_s = (self.slot_ms / 1000) as u32;
         let done = match self.work.as_mut() {
-            Some(w) => run_steps(w, Instant::now() + STEP_BUDGET, slot_s, &mut heard),
+            Some(w) => run_steps(w, Instant::now() + STEP_BUDGET, slot_s, self.dial_hz, &mut heard),
             None => false,
         };
         self.decode_cycles += crate::cycles::now().wrapping_sub(started) as u64;
@@ -802,6 +815,7 @@ fn run_steps(
     work: &mut Work,
     until: Instant,
     slot_s: u32,
+    dial_hz: u32,
     heard: &mut heapless::Vec<Entry, 8>,
 ) -> bool {
     let Work { monitor, decoder, calls, .. } = work;
@@ -811,6 +825,7 @@ fn run_steps(
             Step::Found(m) => {
                 let _ = heard.push(Entry {
                     slot_s,
+                    dial_hz,
                     snr_db: m.snr_db.clamp(-128.0, 127.0) as i8,
                     // A message is meant to begin half a second in.
                     dt_tenths: tenths(m.time_s - 0.5),

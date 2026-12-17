@@ -24,7 +24,7 @@ Everything below runs on a Teensy 4.1 and has been verified on hardware;
 | `rtl_tcp` server on TCP 1234 | working, SDR++ and iOS clients |
 | Spectrum, waterfall and demodulation (NFM, WFM stereo, AM, USB, LSB, CW) in the browser | working |
 | ADS-B and AIS decoding | working |
-| FT8 decoding (RTL-SDR at 256 kHz, FUNcube at 192 kHz) | runs on the board, slots decode in about 0.6 s; no message heard off air yet. While it is on, `rtl_tcp` is closed: FT8 borrows its buffer |
+| FT8 decoding (RTL-SDR at 256 kHz, FUNcube at 192 kHz) | runs on the board, slots decode in about 0.6 s; 160 m to 70 cm in the menu, short wave with a FUNcube only. Heard off air with a FUNcube on 80, 40 and 20 m, nothing yet on VHF. While it is on, `rtl_tcp` is closed: FT8 borrows its buffer |
 | Slim RTL-SDR-only build (`flash.sh --rtl-sdr`) | unproven: faulted in August, ran cleanly in one short test in December; see `firmware/Cargo.toml` |
 | Debug build | does not fit ITCM; use release |
 

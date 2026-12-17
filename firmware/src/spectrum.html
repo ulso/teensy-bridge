@@ -94,6 +94,15 @@
     <button id="aistoggle">AIS</button>
     <button id="ft8toggle">FT8</button>
     <select id="ft8band" title="FT8 dial frequency">
+      <option value="1840000">160 m · 1.840</option>
+      <option value="3573000">80 m · 3.573</option>
+      <option value="5357000">60 m · 5.357</option>
+      <option value="7074000">40 m · 7.074</option>
+      <option value="10136000">30 m · 10.136</option>
+      <option value="14074000">20 m · 14.074</option>
+      <option value="18100000">17 m · 18.100</option>
+      <option value="21074000">15 m · 21.074</option>
+      <option value="24915000">12 m · 24.915</option>
       <option value="28074000">10 m · 28.074</option>
       <option value="50313000">6 m · 50.313</option>
       <option value="144174000" selected>2 m · 144.174</option>
@@ -185,7 +194,7 @@
   <div id="ft8none">listening… messages appear after each 15-second slot</div>
   <table id="ft8table" hidden>
     <thead><tr>
-      <th>UTC</th><th>dB</th><th>DT</th><th>Hz</th><th>Message</th>
+      <th>UTC</th><th>MHz</th><th>dB</th><th>DT</th><th>Hz</th><th>Message</th>
     </tr></thead>
     <tbody></tbody>
   </table>
@@ -392,7 +401,7 @@ let socket = null, lastCentre = 0, lastRate = 0, currentOffset = 0;
 
 let tuner = { device: null, ranges: [[150e3, 1900e6]] };
 
-fetch('/api/tuner').then(r => r.json()).then(t => { tuner = t; refreshLna(); }).catch(() => {});
+fetch('/api/tuner').then(r => r.json()).then(t => { tuner = t; refreshLna(); limitFt8Bands(); }).catch(() => {});
 
 function inCoverage(hz) {
   return tuner.ranges.some(([lo, hi]) => hz >= lo && hz <= hi);
@@ -968,6 +977,17 @@ const FT8_OFFSET = 20e3, FT8_TOLERANCE = 80e3;
 
 function ft8Dial() { return Number(el('ft8band').value); }
 
+// The short-wave bands are a FUNcube's: an RTL-SDR starts at 24 MHz. What the
+// attached radio does not reach is greyed and says so, rather than being
+// offered and then refused.
+function limitFt8Bands() {
+  for (const o of el('ft8band').options) {
+    const reached = inCoverage(Number(o.value) - FT8_OFFSET);
+    o.disabled = !reached;
+    o.textContent = o.textContent.replace(' (out of range)', '') + (reached ? '' : ' (out of range)');
+  }
+}
+
 function ft8Check(hz) {
   if (ft8On && Math.abs(hz - (ft8Dial() - FT8_OFFSET)) > FT8_TOLERANCE) setFt8(false);
 }
@@ -985,6 +1005,8 @@ function setFt8(on) {
       `dial ${mhz(ft8Dial())} · radio ${FT8_OFFSET / 1e3} kHz below at ${mhz(ft8Dial() - FT8_OFFSET)}`;
     el('dial').textContent = mhz(ft8Dial());
     pollFt8();
+    // Already running when only the band was changed.
+    if (ft8Timer) clearInterval(ft8Timer);
     ft8Timer = setInterval(pollFt8, 2000);
   } else {
     if (ft8Timer) { clearInterval(ft8Timer); ft8Timer = null; }
@@ -1022,6 +1044,7 @@ async function pollFt8() {
   el('ft8table').hidden = list.length === 0;
   el('ft8table').querySelector('tbody').innerHTML = list.map(m => `<tr${m.text.startsWith('CQ ') ? ' class="cq"' : ''}>
     <td>${utcTime(m.slot)}</td>
+    <td>${(m.dialHz / 1e6).toFixed(3)}</td>
     <td>${m.snr}</td>
     <td>${(m.dt / 10).toFixed(1)}</td>
     <td>${m.freq}</td>
