@@ -398,6 +398,21 @@ impl Qh {
         self.overlay.token.read()
     }
 
+    /// The words that say where the controller is: link, characteristics,
+    /// capabilities, current qTD, then the overlay's next, alternate next
+    /// and token. For diagnosing a queue head that has stopped moving.
+    pub fn words(&self) -> [u32; 7] {
+        [
+            self.horizontal_link.read(),
+            self.endpoint_characteristics.read(),
+            self.endpoint_capabilities.read(),
+            self.current_qtd.read(),
+            self.overlay.next.read(),
+            self.overlay.alt_next.read(),
+            self.overlay.token.read(),
+        ]
+    }
+
     pub fn clean_invalidate(&self) {
         dcache::clean_invalidate(self as *const Qh as usize, core::mem::size_of::<Qh>());
     }

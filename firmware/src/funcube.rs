@@ -381,6 +381,13 @@ static BYTES_PER_SECOND: AtomicU32 = AtomicU32::new(0);
 static SHORTEST: AtomicU32 = AtomicU32::new(u32::MAX);
 static LONGEST: AtomicU32 = AtomicU32::new(0);
 static EMPTY_READS: AtomicU32 = AtomicU32::new(0);
+/// Times the stream went quiet with the dongle still attached and came back
+/// after [`restart_quiet_stream`].
+static RESTARTS: AtomicU32 = AtomicU32::new(0);
+
+pub fn stream_restarts() -> u32 {
+    RESTARTS.load(Ordering::Relaxed)
+}
 
 pub fn stream_stats() -> (u32, u32, u32, u32) {
     (
@@ -392,6 +399,66 @@ pub fn stream_stats() -> (u32, u32, u32, u32) {
         },
         EMPTY_READS.load(Ordering::Relaxed),
     )
+}
+
+/// How long the stream may go without a sample before it is restarted. The
+/// dongle sends every millisecond, so a second is a stall, not a gap.
+#[cfg(feature = "funcube")]
+const QUIET_LIMIT: embassy_time::Duration = embassy_time::Duration::from_secs(1);
+
+/// Logs the state of a stream that has gone quiet and tries to restart it,
+/// returning the number of attempts made so far.
+///
+/// First the queue head is pointed back at the ring, which is all a ring that
+/// ran dry needs. Then the ring is re-armed from scratch. Then the dongle is
+/// asked to select its streaming alternate again, in case it is the one that
+/// stopped. Which step brings the samples back says which side stopped.
+#[cfg(feature = "funcube")]
+async fn restart_quiet_stream<const N: u8>(
+    host: &mut imxrt_usbh::HostController<N>,
+    pipe: &mut imxrt_usbh::ControlPipe<N>,
+    stream: &mut imxrt_usbh::StreamPipe<N>,
+    endpoint: Endpoint,
+    iso: &imxrt_usbh::IsoEndpoint,
+    attempts: u8,
+    quiet_ms: u64,
+) -> u8 {
+    let (portsc, usbcmd, usbsts) = imxrt_usbh::port_diagnostics::<N>();
+    defmt::warn!(
+        "funcube: no samples for {=u64} ms, attempt {=u8}: {} portsc {=u32:#x} usbcmd {=u32:#x} usbsts {=u32:#x}",
+        quiet_ms,
+        attempts + 1,
+        stream.snapshot(),
+        portsc,
+        usbcmd,
+        usbsts
+    );
+    let restart = |stream: &mut imxrt_usbh::StreamPipe<N>| {
+        stream.stop();
+        stream.start_periodic(
+            endpoint,
+            iso.endpoint.number(),
+            iso.endpoint.max_packet_size,
+            imxrt_usbh::periodic::S_MASK_FRAME_START,
+        );
+    };
+    match attempts {
+        0 => stream.requeue(),
+        1 => restart(stream),
+        _ => {
+            stream.stop();
+            for alternate in [0, iso.alternate] {
+                if let Err(e) = host
+                    .set_interface(pipe, endpoint, iso.interface, alternate)
+                    .await
+                {
+                    defmt::warn!("funcube: SET_INTERFACE {=u8} failed: {}", alternate, e);
+                }
+            }
+            restart(stream);
+        }
+    }
+    attempts.saturating_add(1)
 }
 
 /// Streams I/Q until the dongle is unplugged.
@@ -455,6 +522,14 @@ pub async fn stream_iq<const N: u8>(
     let mut fft_fill = 0usize;
     let mut last_frame = embassy_time::Instant::now();
 
+    // The stream has twice gone quiet for good with the dongle still attached
+    // and nothing logged: every read times out and the port looks fine. When
+    // no sample has arrived for a second, say what the ring looked like and
+    // restart it, more firmly each time.
+    let mut last_data = embassy_time::Instant::now();
+    let mut next_attempt = last_data + QUIET_LIMIT;
+    let mut attempts = 0u8;
+
     loop {
         match stream
             .read(&mut buf, embassy_time::Duration::from_millis(100))
@@ -462,8 +537,36 @@ pub async fn stream_iq<const N: u8>(
         {
             Ok(0) => {
                 EMPTY_READS.fetch_add(1, Ordering::Relaxed);
+                let now = embassy_time::Instant::now();
+                if now >= next_attempt {
+                    attempts = restart_quiet_stream(
+                        host,
+                        pipe,
+                        stream,
+                        endpoint,
+                        &iso,
+                        attempts,
+                        (now - last_data).as_millis(),
+                    )
+                    .await;
+                    // Every second while the gentler steps are tried, then
+                    // every ten so a dead dongle does not fill the log.
+                    next_attempt = embassy_time::Instant::now()
+                        + if attempts < 3 { QUIET_LIMIT } else { QUIET_LIMIT * 10 };
+                }
             }
             Ok(n) => {
+                if attempts > 0 {
+                    RESTARTS.fetch_add(1, Ordering::Relaxed);
+                    defmt::warn!(
+                        "funcube: samples again after {=u64} ms quiet, at attempt {=u8}",
+                        last_data.elapsed().as_millis(),
+                        attempts
+                    );
+                    attempts = 0;
+                }
+                last_data = embassy_time::Instant::now();
+                next_attempt = last_data + QUIET_LIMIT;
                 PACKETS.fetch_add(1, Ordering::Relaxed);
                 window_bytes = window_bytes.wrapping_add(n as u32);
                 SHORTEST.fetch_min(n as u32, Ordering::Relaxed);

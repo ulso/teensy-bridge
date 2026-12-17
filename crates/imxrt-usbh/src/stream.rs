@@ -385,4 +385,48 @@ impl<const N: u8> StreamPipe<N> {
     pub fn is_running(&self) -> bool {
         self.running
     }
+
+    /// Points the queue head back at the descriptor software waits on, as
+    /// after the ring ran dry. The gentlest way to restart a stream that has
+    /// gone quiet: nothing is re-armed and the device is not touched.
+    pub fn requeue(&mut self) {
+        self.restart();
+    }
+
+    /// What software and the controller each believe about the ring, read
+    /// fresh from memory.
+    pub fn snapshot(&self) -> StreamSnapshot {
+        let mut qtd_tokens = [0u32; RING_SLOTS];
+        for (index, token) in qtd_tokens.iter_mut().enumerate() {
+            let qtd = self.mem.qtd(index);
+            qtd.invalidate();
+            *token = qtd.token();
+        }
+        let qh = self.qh();
+        qh.invalidate();
+        StreamSnapshot {
+            head: self.state.head() as u8,
+            armed: self.state.armed() as u8,
+            qtd0: self.mem.qtd(0) as *const Qtd as u32,
+            qtd_tokens,
+            qh: qh.words(),
+        }
+    }
+}
+
+/// See [`StreamPipe::snapshot`].
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct StreamSnapshot {
+    /// The descriptor software waits on next.
+    pub head: u8,
+    /// Descriptors software believes are armed.
+    pub armed: u8,
+    /// Address of descriptor 0; they are 32 bytes apart.
+    pub qtd0: u32,
+    /// Each descriptor's token: bit 7 active, bit 6 halted, bits 16-30 bytes
+    /// still to transfer.
+    pub qtd_tokens: [u32; RING_SLOTS],
+    /// [`crate::descriptor::Qh::words`].
+    pub qh: [u32; 7],
 }

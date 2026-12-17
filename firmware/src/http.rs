@@ -206,12 +206,13 @@ async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error
             let mut body = heapless::String::<256>::new();
             let _ = write!(
                 body,
-                r#"{{"packets":{},"bytesPerSecond":{},"nominal":768000,"percent":{},"shortest":{},"empty":{},"audioLoadPermille":{}}}"#,
+                r#"{{"packets":{},"bytesPerSecond":{},"nominal":768000,"percent":{},"shortest":{},"empty":{},"restarts":{},"audioLoadPermille":{}}}"#,
                 packets,
                 rate,
                 rate / 7680,
                 shortest,
                 empty,
+                crate::funcube::stream_restarts(),
                 load
             );
             write_response(socket, "application/json", body.as_bytes()).await
