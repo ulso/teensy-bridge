@@ -55,6 +55,7 @@
   #ft8table td:last-child, #ft8table th:last-child { text-align:left; font-family:ui-monospace,Menlo,monospace; }
   #ft8table td:first-child, #ft8table th:first-child { font-family:ui-monospace,Menlo,monospace; color:#8b949e; }
   #ft8table tr.cq td:last-child { font-weight:700; }
+  #ft8table a { color:inherit; text-decoration:underline; text-underline-offset:2px; }
   select { background:#0d1117; color:#e6edf3; border:1px solid #30363d; border-radius:6px;
     padding:.3rem .4rem; font:inherit; }
   #aishead { display:flex; align-items:baseline; gap:1rem; flex-wrap:wrap; margin-bottom:.5rem; }
@@ -1026,6 +1027,43 @@ function utcTime(seconds) {
 
 const escapeHtml = t => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
+// A locator at the end of a message becomes a link to a map with the square
+// drawn on it. RR73 has the shape of one but means "received, goodbye".
+const GRID = /^(.* )?([A-R]{2}[0-9]{2}(?:[A-X]{2})?)$/;
+function linkGrid(text) {
+  const m = GRID.exec(text);
+  if (!m || m[2] === 'RR73') return escapeHtml(text);
+  return `${escapeHtml(m[1] || '')}<a href="https://k7fry.com/grid/?qth=${m[2]}&amp;t=n"`
+    + ` target="_blank" rel="noreferrer" title="Show ${m[2]} on a map">${m[2]}</a>`;
+}
+
+// Rows already on the page are left alone and only the changes are made, so a
+// link is not replaced under the pointer every time the board is polled.
+function showFt8(list) {
+  const body = el('ft8table').querySelector('tbody');
+  const have = new Map([...body.rows].map(tr => [tr.dataset.key, tr]));
+  let at = body.firstChild;
+  for (const m of list) {
+    const key = `${m.slot} ${m.dialHz} ${m.freq} ${m.text}`;
+    const old = have.get(key);
+    if (old && old === at) { at = at.nextSibling; continue; }
+    const tr = old || document.createElement('tr');
+    if (!old) {
+      tr.dataset.key = key;
+      if (m.text.startsWith('CQ ')) tr.className = 'cq';
+      tr.innerHTML = `
+    <td>${utcTime(m.slot)}</td>
+    <td>${(m.dialHz / 1e6).toFixed(3)}</td>
+    <td>${m.snr}</td>
+    <td>${(m.dt / 10).toFixed(1)}</td>
+    <td>${m.freq}</td>
+    <td>${linkGrid(m.text)}</td>`;
+    }
+    body.insertBefore(tr, at);
+  }
+  while (at) { const next = at.nextSibling; at.remove(); at = next; }
+}
+
 async function pollFt8() {
   let d;
   // The board has no clock of its own: every poll carries this one.
@@ -1042,13 +1080,7 @@ async function pollFt8() {
   const list = d.messages || [];
   el('ft8none').hidden = list.length > 0;
   el('ft8table').hidden = list.length === 0;
-  el('ft8table').querySelector('tbody').innerHTML = list.map(m => `<tr${m.text.startsWith('CQ ') ? ' class="cq"' : ''}>
-    <td>${utcTime(m.slot)}</td>
-    <td>${(m.dialHz / 1e6).toFixed(3)}</td>
-    <td>${m.snr}</td>
-    <td>${(m.dt / 10).toFixed(1)}</td>
-    <td>${m.freq}</td>
-    <td>${escapeHtml(m.text)}</td></tr>`).join('');
+  showFt8(list);
 }
 
 // A plan view of whatever has a position, scaled to fit. No map tiles: this
