@@ -399,7 +399,7 @@ function drawFall(bins) {
   fctx.putImageData(fallImage, 0, 0);
 }
 
-let socket = null, lastCentre = 0, lastRate = 0, currentOffset = 0;
+let socket = null, lastFrame = 0, lastCentre = 0, lastRate = 0, currentOffset = 0;
 
 let tuner = { device: null, ranges: [[150e3, 1900e6]] };
 
@@ -600,11 +600,13 @@ function connect() {
   socket = ws;
 
   ws.onopen = () => {
+    lastFrame = Date.now();
     el('dot').classList.add('on');
     el('note').textContent = 'streaming';
   };
 
   ws.onmessage = ev => {
+    lastFrame = Date.now();
     const view = new DataView(ev.data);
     const centre = view.getUint32(0, true);
     const rate   = view.getUint32(4, true);
@@ -646,6 +648,23 @@ function connect() {
   ws.onclose = retry;
   ws.onerror = () => ws.close();
 }
+
+// A socket can go dead without a close event: after the Mac has slept, Safari
+// kept a tab saying "streaming" for hours with the board long gone from the
+// other end. A socket that has been open but silent for 5 s is dropped and
+// a new one opened.
+const QUIET_MS = 5000;
+setInterval(() => {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  const quiet = Date.now() - lastFrame;
+  if (quiet < QUIET_MS) return;
+  const old = socket;
+  old.onopen = old.onmessage = old.onclose = old.onerror = null;
+  old.close();
+  el('dot').classList.remove('on');
+  el('note').textContent = `no data for ${Math.round(quiet / 1000)} s — reconnecting`;
+  connect();
+}, 1000);
 // ── Audio ──────────────────────────────────────────────────────────────────
 
 let audioCtx = null, audioWs = null, playAt = 0, gain = null;
