@@ -643,7 +643,7 @@ function connect() {
   const retry = () => {
     el('dot').classList.remove('on');
     el('note').textContent = 'disconnected — retrying';
-    setTimeout(connect, 1000);
+    setTimeout(() => { if (!paused) connect(); }, 1000);
   };
   ws.onclose = retry;
   ws.onerror = () => ws.close();
@@ -655,7 +655,7 @@ function connect() {
 // a new one opened.
 const QUIET_MS = 5000;
 setInterval(() => {
-  if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  if (paused || !socket || socket.readyState !== WebSocket.OPEN) return;
   const quiet = Date.now() - lastFrame;
   if (quiet < QUIET_MS) return;
   const old = socket;
@@ -665,6 +665,39 @@ setInterval(() => {
   el('note').textContent = `no data for ${Math.round(quiet / 1000)} s — reconnecting`;
   connect();
 }, 1000);
+
+// A tab nobody can see gets no spectrum: with the display off Safari throttles
+// hidden pages so hard that frames stall for minutes and the watchdog above
+// reconnected every 240 s all night. The FT8 list keeps polling; while audio
+// plays the spectrum socket stays, since the audio settings go over it too.
+let paused = false;
+
+function dropSocket() {
+  if (!socket) return;
+  const old = socket;
+  socket = null;
+  old.onopen = old.onmessage = old.onclose = old.onerror = null;
+  old.close();
+}
+
+function pauseIfHidden() {
+  if (!document.hidden || paused || audioWs) return;
+  paused = true;
+  dropSocket();
+  el('dot').classList.remove('on');
+  el('note').textContent = 'paused — tab hidden';
+}
+
+function resumeIfVisible() {
+  if (document.hidden || !paused) return;
+  paused = false;
+  el('note').textContent = 'reconnecting';
+  connect();
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) pauseIfHidden(); else resumeIfVisible();
+});
 // ── Audio ──────────────────────────────────────────────────────────────────
 
 let audioCtx = null, audioWs = null, playAt = 0, gain = null;
@@ -841,6 +874,7 @@ function stopAudio() {
   if (audioCtx) { audioCtx.close(); audioCtx = null; }
   el('listen').textContent = '▶ Listen';
   el('stereostate').textContent = '—';
+  pauseIfHidden();
 }
 
 el('listen').onclick = () => audioWs ? stopAudio() : startAudio();
