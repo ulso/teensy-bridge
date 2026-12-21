@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Transmits FT8 from a PlutoSDR, for testing the board's FT8 receiver.
+"""Transmits FT8 or FT4 from a PlutoSDR, for testing the board's receiver.
 
 # Why this exists
 
@@ -28,6 +28,14 @@ crate's `tables.rs`, so this and the receiver cannot disagree about the
 code. `--check` confirms that a standard message gives exactly the tones the
 crate's own encoder gives, and `--wav` writes a slot of audio that the crate's
 recordings test decodes.
+
+# FT4
+
+`--ft4` sends FT4 instead: the same message packing, CRC and code, but the
+77 bits XORed with WSJT-X's sequence first, 4-FSK at 20.833 Hz spacing, 48 ms
+symbols, four 4-symbol sync groups, GFSK of BT 1.0, and 7.5-second slots.
+The tones are framed by a ramp symbol at each end, as ft8_lib sends them.
+`--check` compares them with ft8_lib's `ft4_encode` too.
 
 # Timing
 
@@ -72,6 +80,29 @@ LETTERS_SPACE = " ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 #: The tones the Rust crate's encoder gives for `CQ SM0ABC JO89`.
 CHECK_MESSAGE = ("CQ", "SM0ABC", "JO89")
 CHECK_TONES = "3140652000000001157031415410604333563140652463063534062426021264474717333140652"
+
+#: FT4: the sync groups, its Gray code and the sequence XORed into the bits.
+FT4_COSTAS = [[0, 1, 3, 2], [1, 0, 2, 3], [2, 3, 1, 0], [3, 2, 0, 1]]
+FT4_GRAY = [0, 1, 3, 2]
+FT4_XOR = [0x4A, 0x5E, 0x89, 0xB4, 0xB0, 0x8A, 0x79, 0x55, 0xBE, 0x28]
+#: ft8_lib's `ft4_encode` for `CQ SM0ABC JO89`, ramps included.
+FT4_CHECK_TONES = ("001321033112330313103200000101033110230102230131213032303210313333"
+                   "223100223030333122133200022033012032010")
+
+
+class Mode:
+    """What differs between the two on air."""
+
+    def __init__(self, ft4):
+        self.ft4 = ft4
+        self.name = "FT4" if ft4 else "FT8"
+        self.symbol_s = 0.048 if ft4 else SYMBOL_S
+        self.tone_hz = 1 / self.symbol_s
+        self.bt = 1.0 if ft4 else 2.0
+        self.slot_s = 7.5 if ft4 else 15.0
+        # FT4's decode is over about 7 s into the slot, FT8's 16.
+        self.decoded_after_s = 8.5 if ft4 else 16.5
+
 
 #: ISM band edges, and where in it to transmit by default.
 ISM_HZ = (433_050_000, 434_790_000)
@@ -225,6 +256,18 @@ def pack_free_text(text):
     return bits_of(n, 71) + [0, 0, 0] + [0, 0, 0]
 
 
+def ft4_tones_for(payload77, gen):
+    """FT4: scrambled, coded, two bits a symbol, framed by ramp symbols."""
+    xor = [b for byte in FT4_XOR for b in bits_of(byte, 8)][:77]
+    scrambled = [a ^ b for a, b in zip(payload77, xor)]
+    a91 = scrambled + bits_of(crc14(scrambled + [0] * 5), 14)
+    parity = [sum(g & m for g, m in zip(row, a91)) & 1 for row in gen]
+    code = a91 + parity
+    data = [FT4_GRAY[code[2 * k] << 1 | code[2 * k + 1]] for k in range(87)]
+    return ([0] + FT4_COSTAS[0] + data[:29] + FT4_COSTAS[1] + data[29:58]
+            + FT4_COSTAS[2] + data[58:] + FT4_COSTAS[3] + [0])
+
+
 def tones_for(payload77, gen):
     a91 = payload77 + bits_of(crc14(payload77 + [0] * 5), 14)
     parity = [sum(g & m for g, m in zip(row, a91)) & 1 for row in gen]
@@ -235,15 +278,19 @@ def tones_for(payload77, gen):
 
 # ── Waveform ────────────────────────────────────────────────────────────────
 
-def gfsk_frequency(tones, rate, audio_hz):
+def gfsk_frequency(tones, rate, audio_hz, mode=None):
     """Instantaneous frequency and envelope at `rate`, as WSJT-X shapes them:
-    a Gaussian pulse of BT 2.0 three symbols long, and a raised-cosine ramp of
-    an eighth of a symbol at each end so switching on does not splatter."""
-    nsps = int(round(SYMBOL_S * rate))
+    a Gaussian pulse three symbols long, of BT 2.0 for FT8 and 1.0 for FT4,
+    and a raised-cosine ramp of an eighth of a symbol at each end so
+    switching on does not splatter."""
+    mode = mode or Mode(False)
+    NSYM = len(tones)
+    TONE_HZ = mode.tone_hz
+    nsps = int(round(mode.symbol_s * rate))
     c = math.pi * math.sqrt(2 / math.log(2))
     t = (np.arange(3 * nsps) - 1.5 * nsps) / nsps
     from math import erf
-    pulse = np.array([0.5 * (erf(c * 2.0 * (x + 0.5)) - erf(c * 2.0 * (x - 0.5))) for x in t])
+    pulse = np.array([0.5 * (erf(c * mode.bt * (x + 0.5)) - erf(c * mode.bt * (x - 0.5))) for x in t])
 
     dev = np.zeros((NSYM + 2) * nsps)
     for j, tone in enumerate(tones):
@@ -279,11 +326,11 @@ def write_wav(path, tones, audio_hz, start_s=0.5, rate=12_000):
 class Stream:
     """The transmission as complex baseband, produced a chunk at a time."""
 
-    def __init__(self, tones, audio_hz, lo_offset, lead_samples):
+    def __init__(self, tones, audio_hz, lo_offset, lead_samples, mode=None):
         # Shaped at 12 kHz, where it is cheap, and interpolated up: the
         # frequency curve is smooth on a scale of tens of milliseconds.
         self.low_rate = 12_000
-        self.freq, self.env = gfsk_frequency(tones, self.low_rate, audio_hz)
+        self.freq, self.env = gfsk_frequency(tones, self.low_rate, audio_hz, mode)
         self.lo_offset = lo_offset
         self.lead = lead_samples
         self.length = lead_samples + int(len(self.freq) / self.low_rate * SAMPLE_RATE)
@@ -352,9 +399,10 @@ def main():
                         "exchange `CALL CALL [R] 570012 JO89KK`. Default: TEENSY TEST")
     p.add_argument("--gain", type=float, default=-60.0, help=f"TX gain in dB, at most {MAX_GAIN_DB}")
     p.add_argument("--count", type=int, default=3, help="transmissions")
-    p.add_argument("--every", type=int, default=4, help="slots between transmissions (4 = once a minute)")
+    p.add_argument("--every", type=int, help="slots between transmissions (default once a minute)")
     p.add_argument("--teensy", help="also tune this board's FT8 receiver to the dial, e.g. 192.168.10.1")
     p.add_argument("--check", action="store_true", help="compare the encoder with the Rust crate's, then stop")
+    p.add_argument("--ft4", action="store_true", help="send FT4 rather than FT8")
     p.add_argument("--wav", help="write a slot of audio for the Rust decoder, then stop")
     args = p.parse_args()
 
@@ -362,17 +410,25 @@ def main():
     got = "".join(map(str, tones_for(pack_message(" ".join(CHECK_MESSAGE))[0], gen)))
     if got != CHECK_TONES:
         raise SystemExit(f"encoder disagrees with the Rust crate:\n  {got}\n  {CHECK_TONES}")
+    got4 = "".join(map(str, ft4_tones_for(pack_message(" ".join(CHECK_MESSAGE))[0], gen)))
+    if got4 != FT4_CHECK_TONES:
+        raise SystemExit(f"FT4 encoder disagrees with ft8_lib:\n  {got4}\n  {FT4_CHECK_TONES}")
     if args.check:
-        print("encoder agrees with the Rust crate on", " ".join(CHECK_MESSAGE))
+        print("encoder agrees with the Rust crate (FT8) and ft8_lib (FT4) on", " ".join(CHECK_MESSAGE))
         return
+    mode = Mode(args.ft4)
+    every = args.every or (8 if args.ft4 else 4)
+    encode = ft4_tones_for if args.ft4 else tones_for
 
     texts = args.text or ["TEENSY TEST"]
     sequence = []
     for text in texts:
         payload, kind = pack_message(text)
-        sequence.append((text.upper(), tones_for(payload, gen)))
+        sequence.append((text.upper(), encode(payload, gen)))
         print(f"message   {text.upper()!r} ({kind}): {''.join(map(str, sequence[-1][1]))}")
     if args.wav:
+        if args.ft4:
+            raise SystemExit("--wav is FT8 only")
         write_wav(args.wav, sequence[0][1], args.audio)
         print(f"wrote     {args.wav}")
         return
@@ -383,8 +439,13 @@ def main():
         raise SystemExit(f"refusing {args.gain} dB: the cap is {MAX_GAIN_DB} dB")
 
     if args.teensy:
-        ws_send(args.teensy, f"8{args.dial}", f"f{args.dial - 20_000}")
-        print(f"receiver  {args.teensy}: dial {args.dial/1e6:.3f} MHz, {board_ft8(args.teensy)['state']}")
+        if args.ft4:
+            ws_send(args.teensy, f"4{args.dial}", f"f{args.dial - 20_000}")
+            state = board_ft8(args.teensy)["ft4"]["state"]
+        else:
+            ws_send(args.teensy, f"8{args.dial}", f"f{args.dial - 20_000}")
+            state = board_ft8(args.teensy)["state"]
+        print(f"receiver  {args.teensy}: {mode.name} dial {args.dial/1e6:.3f} MHz, {state}")
 
     import adi
     sdr = adi.Pluto(uri=args.uri)
@@ -405,15 +466,16 @@ def main():
         for k in range(args.count):
             # The next slot that is a multiple of `every`, at least 1.5 s away.
             now = time.time()
-            slot = math.ceil((now + 1.5) / 15)
-            while slot % args.every:
+            slot = math.ceil((now + 1.5) / mode.slot_s)
+            while slot % every:
                 slot += 1
-            start_at = slot * 15 - 1.0  # stream one second of silence first
+            slot_t = slot * mode.slot_s
+            start_at = slot_t - 1.0  # stream one second of silence first
             time.sleep(max(0.0, start_at - time.time()))
             began = time.time()
             text, tones = sequence[k % len(sequence)]
             stream = Stream(tones, args.audio, LO_OFFSET_HZ,
-                            lead_samples=int((slot * 15 + 0.5 - began) * SAMPLE_RATE))
+                            lead_samples=int((slot_t + 0.5 - began) * SAMPLE_RATE), mode=mode)
             tx_lo_power(sdr, True)
             pos = 0
             while pos < stream.length + CHUNK:
@@ -422,14 +484,17 @@ def main():
             late = time.time() - (began + pos / SAMPLE_RATE)
             sdr.tx_destroy_buffer()
             tx_lo_power(sdr, False)
-            print(f"sent      {k + 1}/{args.count} {text!r} in the slot at "
-                  f"{time.strftime('%H:%M:%S', time.gmtime(slot * 15))} UTC"
+            print(f"sent      {k + 1}/{args.count} {mode.name} {text!r} in the slot at "
+                  f"{time.strftime('%H:%M:%S', time.gmtime(slot_t))}{'.5' if slot_t % 1 else ''} UTC"
                   f" (pushing ended {late:+.2f} s against real time)")
             if args.teensy:
                 # The decode lands about a second after the slot ends.
-                time.sleep(max(0.0, slot * 15 + 16.5 - time.time()))
+                time.sleep(max(0.0, slot_t + mode.decoded_after_s - time.time()))
                 d = board_ft8(args.teensy)
-                mine = [m for m in d["messages"] if m["slot"] == slot * 15]
+                mine = [m for m in d["messages"]
+                        if m["slot"] == int(slot_t) and m.get("mode", "FT8") == mode.name]
+                if args.ft4:
+                    d = dict(d["ft4"], messages=d["messages"])
                 for m in mine:
                     print(f"decoded   {m['text']!r} {m['snr']} dB, DT {m['dt']/10:+.1f} s, {m['freq']} Hz")
                 if not mine:
