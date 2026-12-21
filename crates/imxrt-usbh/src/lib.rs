@@ -41,7 +41,7 @@ mod transfer;
 pub use descriptor::status as qtd_status;
 pub use interrupt::{on_interrupt, Shared as InterruptShared, system_errors};
 pub use ring::RingState;
-pub use stream::{StreamMemory, StreamPipe, StreamSnapshot, RING_SLOTS, SLOT_LEN};
+pub use stream::{StreamMemory, StreamPipe, StreamSnapshot, MAX_RING_SLOTS, RING_SLOTS, SLOT_LEN};
 pub use descriptors::{
     IsoEndpoint,
     class, parse_configuration, transfer_type, ConfigurationInfo, DescriptorIter,

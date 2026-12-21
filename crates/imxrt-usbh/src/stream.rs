@@ -33,7 +33,14 @@ use crate::Error;
 /// Four is enough to cover a scheduling gap without making a stall expensive
 /// to recover from: at 4 MB/s each slot is about 1 ms of signal, so the ring
 /// tolerates roughly 4 ms of software latency.
+///
+/// The default. A stream at a lower rate covers more time per slot but may
+/// also be read by a busier loop; it can ask for more with the `S` parameter
+/// of [`StreamMemory`] and [`StreamPipe`], up to [`MAX_RING_SLOTS`].
 pub const RING_SLOTS: usize = 4;
+
+/// Most slots a ring may have; [`StreamSnapshot`] has room for this many.
+pub const MAX_RING_SLOTS: usize = 8;
 
 /// Bytes per slot. One page -- see the layout note above.
 pub const SLOT_LEN: usize = 4096;
@@ -48,26 +55,27 @@ struct AlignedSlot(UnsafeCell<[u8; SLOT_LEN]>);
 ///
 /// Must be `static`: the controller holds pointers into it.
 #[repr(C)]
-pub struct StreamMemory {
-    qtds: [AlignedQtd; RING_SLOTS],
-    slots: [AlignedSlot; RING_SLOTS],
+pub struct StreamMemory<const S: usize = RING_SLOTS> {
+    qtds: [AlignedQtd; S],
+    slots: [AlignedSlot; S],
 }
 
 // SAFETY: a `StreamPipe` owns its `StreamMemory` exclusively; the cells exist
 // because the controller writes into it behind our back.
-unsafe impl Sync for StreamMemory {}
+unsafe impl<const S: usize> Sync for StreamMemory<S> {}
 
-impl Default for StreamMemory {
+impl<const S: usize> Default for StreamMemory<S> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl StreamMemory {
+impl<const S: usize> StreamMemory<S> {
     pub const fn new() -> Self {
+        assert!(S >= 2 && S <= MAX_RING_SLOTS);
         Self {
-            qtds: [const { AlignedQtd(UnsafeCell::new(Qtd::new())) }; RING_SLOTS],
-            slots: [const { AlignedSlot(UnsafeCell::new([0; SLOT_LEN])) }; RING_SLOTS],
+            qtds: [const { AlignedQtd(UnsafeCell::new(Qtd::new())) }; S],
+            slots: [const { AlignedSlot(UnsafeCell::new([0; SLOT_LEN])) }; S],
         }
     }
 
@@ -83,16 +91,16 @@ impl StreamMemory {
 }
 
 /// A bulk IN endpoint driven as a continuous stream.
-pub struct StreamPipe<const N: u8> {
-    mem: &'static StreamMemory,
+pub struct StreamPipe<const N: u8, const S: usize = RING_SLOTS> {
+    mem: &'static StreamMemory<S>,
     qh: &'static UnsafeCell<Qh>,
-    state: RingState<RING_SLOTS>,
+    state: RingState<S>,
     running: bool,
     /// Bytes handed to the caller since `start`.
     delivered: u64,
 }
 
-impl<const N: u8> StreamPipe<N> {
+impl<const N: u8, const S: usize> StreamPipe<N, S> {
     /// Binds a stream to a queue head that is already linked into the
     /// asynchronous schedule.
     ///
@@ -100,7 +108,7 @@ impl<const N: u8> StreamPipe<N> {
     ///
     /// `qh` must be in the schedule and used by nothing else, and `mem` must
     /// live for the controller's lifetime.
-    pub unsafe fn new(mem: &'static StreamMemory, qh: &'static UnsafeCell<Qh>) -> Self {
+    pub unsafe fn new(mem: &'static StreamMemory<S>, qh: &'static UnsafeCell<Qh>) -> Self {
         Self {
             mem,
             qh,
@@ -187,12 +195,12 @@ impl<const N: u8> StreamPipe<N> {
 
     /// Arms every descriptor and hands the chain to the controller.
     fn arm_ring(&mut self) {
-        for index in 0..RING_SLOTS {
+        for index in 0..S {
             self.arm_slot(index);
         }
         // Chain circularly, so the controller walks slot to slot without
         // returning to the queue head between transfers.
-        for index in 0..RING_SLOTS {
+        for index in 0..S {
             self.chain(index);
         }
 
@@ -210,7 +218,7 @@ impl<const N: u8> StreamPipe<N> {
         // land on top of received data.
         dcache::clean_invalidate(ptr as usize, SLOT_LEN);
 
-        let next = self.mem.qtd((index + 1) % RING_SLOTS) as *const Qtd;
+        let next = self.mem.qtd((index + 1) % S) as *const Qtd;
         let qtd = self.mem.qtd(index);
         // Interrupt on every slot. Interrupting less often would be cheaper,
         // but a partially filled ring must still wake software or a device
@@ -227,7 +235,7 @@ impl<const N: u8> StreamPipe<N> {
     /// slot is the common case here, not an exception, so ending early must
     /// carry on to the next slot rather than stopping the queue head.
     fn chain(&self, index: usize) {
-        let next = self.mem.qtd((index + 1) % RING_SLOTS) as *const Qtd;
+        let next = self.mem.qtd((index + 1) % S) as *const Qtd;
         let qtd = self.mem.qtd(index);
         qtd.set_next(next);
         qtd.set_alt_next(next);
@@ -372,7 +380,7 @@ impl<const N: u8> StreamPipe<N> {
     /// would then drive one endpoint from two queue heads in two different
     /// schedules.
     pub fn stop(&mut self) {
-        for index in 0..RING_SLOTS {
+        for index in 0..S {
             let qtd = self.mem.qtd(index);
             qtd.deactivate();
             qtd.set_terminate();
@@ -399,8 +407,8 @@ impl<const N: u8> StreamPipe<N> {
     /// What software and the controller each believe about the ring, read
     /// fresh from memory.
     pub fn snapshot(&self) -> StreamSnapshot {
-        let mut qtd_tokens = [0u32; RING_SLOTS];
-        for (index, token) in qtd_tokens.iter_mut().enumerate() {
+        let mut qtd_tokens = [0u32; MAX_RING_SLOTS];
+        for (index, token) in qtd_tokens.iter_mut().take(S).enumerate() {
             let qtd = self.mem.qtd(index);
             qtd.invalidate();
             *token = qtd.token();
@@ -429,7 +437,8 @@ pub struct StreamSnapshot {
     pub qtd0: u32,
     /// Each descriptor's token: bit 7 active, bit 6 halted, bits 16-30 bytes
     /// still to transfer.
-    pub qtd_tokens: [u32; RING_SLOTS],
+    /// Only the first as many as the ring has slots mean anything.
+    pub qtd_tokens: [u32; MAX_RING_SLOTS],
     /// [`crate::descriptor::Qh::words`].
     pub qh: [u32; 7],
 }

@@ -10,7 +10,7 @@
 //! Register encodings live in the `rtl2832` crate, where they are tested.
 
 use embassy_time::{Duration, Instant};
-use imxrt_usbh::{ControlPipe, Endpoint, Error, SetupPacket, StreamPipe};
+use imxrt_usbh::{ControlPipe, Endpoint, Error, SetupPacket};
 use rtl2832 as rtl;
 
 /// Realtek's vendor ID; the RTL-SDR Blog V4 reports 0x2838.
@@ -157,7 +157,7 @@ async fn detect_tuner(pipe: &mut ControlPipe<2>, ep: Endpoint) -> Option<u8> {
 pub async fn start(
     pipe: &mut ControlPipe<2>,
     ep: Endpoint,
-    stream: &mut StreamPipe<2>,
+    stream: &mut crate::usb_host::BulkStream,
     device: Endpoint,
     max_packet_size: u16,
 ) -> Result<(SdrState, Option<Tuner>), Error> {
@@ -295,7 +295,7 @@ pub async fn reset_buffer(pipe: &mut ControlPipe<2>, ep: Endpoint) -> Result<(),
 /// [`r82xx::V4_UPCONVERTER_INVERTS`]), a consumer that forgets to undo it
 /// gets a mirrored band that looks like a valid signal in the wrong place.
 pub async fn read_samples(
-    stream: &mut StreamPipe<2>,
+    stream: &mut crate::usb_host::BulkStream,
     buf: &mut [u8],
     timeout: Duration,
     inverted: bool,
@@ -317,7 +317,7 @@ pub async fn read_samples(
 /// transfer layer can carry 2.048 Msps at all. It runs before any tuner code
 /// so that a shortfall cannot be blamed on, or hidden by, the tuner.
 pub async fn benchmark(
-    stream: &mut StreamPipe<2>,
+    stream: &mut crate::usb_host::BulkStream,
     window: Duration,
     rate: u32,
     inverted: bool,

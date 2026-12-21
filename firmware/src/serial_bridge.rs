@@ -18,7 +18,7 @@ use embassy_net::tcp::TcpSocket;
 use embassy_net::Stack;
 use embassy_time::{Duration, Timer};
 use embassy_futures::select::{select, Either};
-use imxrt_usbh::{BulkPipe, StreamPipe};
+use imxrt_usbh::BulkPipe;
 
 /// TCP port for the bridged serial device. Matches the sibling pico-io boards.
 pub const SERIAL_PORT: u16 = 7000;
@@ -42,7 +42,7 @@ const HALF_CLOSE_DRAIN_POLLS: u32 = 100; // ~2 s
 pub async fn run(
     stack: Stack<'static>,
     bulk: &mut BulkPipe<2>,
-    stream: &mut StreamPipe<2>,
+    stream: &mut crate::usb_host::BulkStream,
     is_attached: impl Fn() -> bool,
 ) {
     let mut rx = [0u8; 1024];
@@ -120,7 +120,7 @@ async fn wait_detached(is_attached: &impl Fn() -> bool) {
 async fn pump(
     socket: &mut TcpSocket<'_>,
     bulk: &mut BulkPipe<2>,
-    stream: &mut StreamPipe<2>,
+    stream: &mut crate::usb_host::BulkStream,
     is_attached: &impl Fn() -> bool,
 ) {
     let mut from_usb = [0u8; 512];

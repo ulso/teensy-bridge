@@ -77,7 +77,18 @@ static HOST_MEMORY: HostMemory = HostMemory::new();
 /// `.uninit` is not zeroed at startup, so it is cleared once before the
 /// controller is ever pointed at it.
 #[unsafe(link_section = ".uninit")]
-static STREAM_MEMORY: imxrt_usbh::StreamMemory = imxrt_usbh::StreamMemory::new();
+static STREAM_MEMORY: imxrt_usbh::StreamMemory<BULK_RING_SLOTS> = imxrt_usbh::StreamMemory::new();
+
+/// Slots in the bulk ring: seven pages, 28 KB. The default four cover
+/// 32 ms at the 256 kHz an RTL-SDR runs at for FT8, and with FT8 and FT4
+/// both decoding the sample loop comes back as late as 27 ms -- too little
+/// margin. Seven cover 56 ms. The three extra pages are what OCRAM had left.
+/// (The stalls that prompted this every minute or two were a descriptor
+/// race instead -- see `Qtd::prepare_linked` -- but the margin was real.)
+pub const BULK_RING_SLOTS: usize = 7;
+
+/// The bulk stream every RTL-SDR and serial-dongle path reads.
+pub type BulkStream = imxrt_usbh::StreamPipe<2, BULK_RING_SLOTS>;
 
 /// Descriptors and buffers for the isochronous stream.
 ///
@@ -104,13 +115,15 @@ fn clear_stream_memory() {
         core::ptr::write_bytes(
             core::ptr::addr_of!(STREAM_MEMORY) as *mut u8,
             0,
-            core::mem::size_of::<imxrt_usbh::StreamMemory>(),
+            // Of the static itself, not of the type's default: the bulk ring
+            // has more slots than the default, and they must be cleared too.
+            core::mem::size_of_val(&STREAM_MEMORY),
         );
         #[cfg(feature = "funcube")]
         core::ptr::write_bytes(
             core::ptr::addr_of!(ISO_STREAM_MEMORY) as *mut u8,
             0,
-            core::mem::size_of::<imxrt_usbh::StreamMemory>(),
+            core::mem::size_of_val(&ISO_STREAM_MEMORY),
         );
     }
 }
@@ -257,7 +270,7 @@ pub async fn run(
     // SAFETY: `init_schedule` linked this queue head into the schedule and
     // nothing else uses it; both statics live for the program.
     clear_stream_memory();
-    let mut stream = unsafe { imxrt_usbh::StreamPipe::<2>::new(&STREAM_MEMORY, HOST_MEMORY.stream_qh()) };
+    let mut stream = unsafe { BulkStream::new(&STREAM_MEMORY, HOST_MEMORY.stream_qh()) };
     #[cfg(feature = "funcube")]
     let mut iso_stream =
         unsafe { imxrt_usbh::StreamPipe::<2>::new(&ISO_STREAM_MEMORY, HOST_MEMORY.iso_qh()) };
@@ -572,7 +585,7 @@ async fn open_cdc_acm(host: &mut Host, pipe: &mut ControlPipe<2>, endpoint: Endp
 async fn run_rtlsdr(
     pipe: &mut ControlPipe<2>,
     endpoint: Endpoint,
-    stream: &mut imxrt_usbh::StreamPipe<2>,
+    stream: &mut crate::usb_host::BulkStream,
     max_packet_size: u16,
     stack: embassy_net::Stack<'static>,
 ) {
@@ -633,7 +646,7 @@ async fn run_rtlsdr(
     .await;
 }
 
-async fn probe_bulk(bulk: &mut BulkPipe<2>, stream: &mut imxrt_usbh::StreamPipe<2>) {
+async fn probe_bulk(bulk: &mut BulkPipe<2>, stream: &mut crate::usb_host::BulkStream) {
     // "AT" is the BleuIO's identify command; a CDC device that does not speak
     // AT simply will not answer, which is a legitimate outcome.
     const COMMAND: &[u8] = b"AT\r\n";

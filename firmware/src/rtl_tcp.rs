@@ -18,7 +18,7 @@ use embassy_net::tcp::TcpSocket;
 use embassy_net::Stack;
 use embassy_time::{Duration, Instant, Timer};
 use embedded_io_async::Write;
-use imxrt_usbh::{ControlPipe, Endpoint, StreamPipe};
+use imxrt_usbh::{ControlPipe, Endpoint};
 use rtl2832::rtl_tcp as proto;
 
 use crate::rtlsdr::{self, Tuner};
@@ -193,7 +193,7 @@ pub async fn run(
     stack: Stack<'static>,
     pipe: &mut ControlPipe<2>,
     ep: Endpoint,
-    stream: &mut StreamPipe<2>,
+    stream: &mut crate::usb_host::BulkStream,
     tuner: &mut Option<Tuner>,
     max_packet_size: u16,
     is_attached: impl Fn() -> bool,
@@ -218,7 +218,7 @@ async fn serve_clients(
     stack: Stack<'static>,
     pipe: &mut ControlPipe<2>,
     ep: Endpoint,
-    stream: &mut StreamPipe<2>,
+    stream: &mut crate::usb_host::BulkStream,
     tuner: &mut Option<Tuner>,
     max_packet_size: u16,
     is_attached: &impl Fn() -> bool,
@@ -303,7 +303,7 @@ async fn serve_clients(
 /// in the middle of reprogramming the radio. Do not drop it early instead;
 /// see [`serve_clients`].
 async fn idle_pump(
-    stream: &mut StreamPipe<2>,
+    stream: &mut crate::usb_host::BulkStream,
     pipe: &mut ControlPipe<2>,
     ep: Endpoint,
     tuner: &mut Option<Tuner>,
@@ -447,7 +447,7 @@ async fn idle_pump(
 /// path, so a stall with just a browser attached was never recovered: the
 /// display simply froze and stayed frozen.
 async fn recover_if_stalled(
-    stream: &mut StreamPipe<2>,
+    stream: &mut crate::usb_host::BulkStream,
     pipe: &mut ControlPipe<2>,
     ep: Endpoint,
     quiet_since: &Instant,
@@ -460,11 +460,30 @@ async fn recover_if_stalled(
         "dongle silent for {=u64} ms, restarting",
         quiet_since.elapsed().as_millis()
     );
+    log_stall(stream);
     if rtlsdr::reset_buffer(pipe, ep).await.is_err() {
         return false;
     }
     stream.start(ep, 1, max_packet_size);
     true
+}
+
+/// What the controller and the ring look like when the dongle has gone
+/// quiet: descriptors still active mean the controller is waiting on the
+/// device; inactive ones it has not been given back mean software fell
+/// behind; a halted queue head means the controller gave up.
+#[inline(never)]
+#[unsafe(link_section = ".xip.stall")]
+fn log_stall(stream: &crate::usb_host::BulkStream) {
+    let (portsc, usbcmd, usbsts) = imxrt_usbh::port_diagnostics::<2>();
+    defmt::warn!(
+        "stall: overruns {=u32}, {} portsc {=u32:#x} usbcmd {=u32:#x} usbsts {=u32:#x}",
+        stream.overruns(),
+        stream.snapshot(),
+        portsc,
+        usbcmd,
+        usbsts
+    );
 }
 
 /// Applies a sample-rate change asked for by a browser client.
@@ -539,7 +558,7 @@ async fn serve(
     socket: &mut TcpSocket<'_>,
     pipe: &mut ControlPipe<2>,
     ep: Endpoint,
-    stream: &mut StreamPipe<2>,
+    stream: &mut crate::usb_host::BulkStream,
     tuner: &mut Option<Tuner>,
     max_packet_size: u16,
     is_attached: &impl Fn() -> bool,
