@@ -26,8 +26,10 @@ fn main() {
             itcm: 7,
             dtcm: 9,
         })
+        // No allocator: nothing uses a heap, and FT4's work area needs the
+        // OCRAM.
         .heap(Memory::Ocram)
-        .heap_size(16 * 1024)
+        .heap_size(0)
         .heap_size_env_override("TEENSY4_HEAP_SIZE")
         .stack(Memory::Dtcm)
         .stack_size(48 * 1024)

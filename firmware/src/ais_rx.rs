@@ -116,7 +116,7 @@ pub fn set_enabled(on: bool) {
         // Another frequency and another rate: FT8 could hear nothing.
         if crate::ft8_rx::is_enabled() {
             defmt::info!("ais: switching FT8 off");
-            crate::ft8_rx::set_enabled(false, 0);
+            crate::ft8_rx::switch_off();
         }
     }
     ENABLED.store(on, Ordering::Release);

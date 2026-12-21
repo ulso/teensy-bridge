@@ -9,6 +9,7 @@ use crate::tables::{MN, NM, NUM_ROWS};
 use crate::{LDPC_M, LDPC_N};
 
 /// Number of parity checks the hard decisions in `bits` fail.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 pub fn parity_errors(bits: &[u8; LDPC_N]) -> usize {
     let mut errors = 0;
     for (row, &used) in NM.iter().zip(NUM_ROWS.iter()) {
@@ -29,6 +30,7 @@ pub fn parity_errors(bits: &[u8; LDPC_N]) -> usize {
 /// checks it still fails; zero means a valid codeword. Stops at the first
 /// valid codeword, and gives up on an all-zero one, which no real message
 /// produces and noise converges to readily.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 pub fn decode(llr: &[f32; LDPC_N], max_iterations: usize, bits: &mut [u8; LDPC_N]) -> usize {
     // Messages from each bit to its three checks, and from each check to its
     // (up to) seven bits.
@@ -88,6 +90,7 @@ pub fn decode(llr: &[f32; LDPC_N], max_iterations: usize, bits: &mut [u8; LDPC_N
 }
 
 /// Padé approximant of tanh, clamped where it would overshoot.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn fast_tanh(x: f32) -> f32 {
     if x < -4.97 {
         return -1.0;
@@ -102,6 +105,7 @@ fn fast_tanh(x: f32) -> f32 {
 }
 
 /// Padé approximant of atanh.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn fast_atanh(x: f32) -> f32 {
     let x2 = x * x;
     let a = x * (945.0 + x2 * (-735.0 + x2 * 64.0));

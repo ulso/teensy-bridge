@@ -6,6 +6,12 @@ license.workspace = true
 repository.workspace = true
 description = "FT8 reception: waterfall, sync search, LDPC decoding and message unpacking"
 
+[features]
+# Places the decoder's code in a `.xip.ft8` link section, for a board that
+# runs it from flash through the instruction cache rather than from its scarce
+# tightly-coupled memory. The code is the same either way.
+xip = []
+
 [dependencies]
 # 4096 points: one symbol (2048 samples at 12.8 kHz) with 2x frequency
 # oversampling, so each 6.25 Hz tone spacing spans two bins.

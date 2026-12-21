@@ -48,6 +48,7 @@ impl Candidate {
 
     /// Index of tone 0 of symbol 0 in the waterfall. Negative when the
     /// message started before the audio did.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     fn base<P: Protocol>(&self) -> isize {
         let t = self.time_offset as isize * TIME_OSR as isize + self.time_sub as isize;
         let f = t * FREQ_OSR as isize + self.freq_sub as isize;
@@ -118,6 +119,7 @@ impl<P: Protocol> Decoder<P> {
     }
 
     /// Begins a new slot.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     pub fn start(&mut self) {
         self.count = 0;
         self.row = 0;
@@ -126,6 +128,7 @@ impl<P: Protocol> Decoder<P> {
     }
 
     /// Candidates the sync search kept, once it is over.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     pub fn candidates(&self) -> usize {
         self.count
     }
@@ -134,6 +137,7 @@ impl<P: Protocol> Decoder<P> {
     ///
     /// `mon` and `calls` must be the same throughout a slot, and `mon` must
     /// not change until this returns [`Step::Done`].
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     pub fn step(&mut self, mon: &Monitor<P>, calls: &mut CallsignTable) -> Step {
         if self.row < SEARCH_ROWS {
             self.search_row(mon);
@@ -178,6 +182,7 @@ impl<P: Protocol> Decoder<P> {
 
     /// Scores every frequency at one time offset and sub-step, keeping the
     /// best positions.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     fn search_row(&mut self, mon: &Monitor<P>) {
         let per_sub = (TIME_OFFSETS.end - TIME_OFFSETS.start) as usize;
         let time_sub = (self.row / (FREQ_OSR * per_sub)) as u8;
@@ -207,12 +212,14 @@ impl<P: Protocol> Decoder<P> {
 }
 
 impl<P: Protocol> Default for Decoder<P> {
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     fn default() -> Self {
         Self::new()
     }
 }
 
 /// Decodes a whole slot in one call. See [`Decoder`] for doing it in pieces.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 pub fn decode<P: Protocol>(mon: &Monitor<P>, calls: &mut CallsignTable, mut found: impl FnMut(&Decoded)) -> usize {
     let mut decoder = Decoder::<P>::new();
     decoder.start();
@@ -230,12 +237,14 @@ pub fn decode<P: Protocol>(mon: &Monitor<P>, calls: &mut CallsignTable, mut foun
 }
 
 /// Magnitude at a waterfall index, in 0.5 dB steps.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn at<P: Protocol>(mon: &Monitor<P>, index: isize) -> i32 {
     mon.mag.as_ref()[index as usize] as i32
 }
 
 /// How well the sync groups stand out at a candidate position: the expected
 /// tone against its neighbours in frequency and time, averaged.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn sync_score<P: Protocol>(mon: &Monitor<P>, cand: &Candidate) -> i16 {
     let base = cand.base::<P>();
     let stride = block_stride::<P>() as isize;
@@ -282,6 +291,7 @@ fn sync_score<P: Protocol>(mon: &Monitor<P>, cand: &Candidate) -> i16 {
 
 /// Heap sort of a min-heap: repeatedly move the weakest to the end, leaving
 /// the strongest first.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn sort(heap: &mut [Candidate]) {
     let mut unsorted = heap.len();
     while unsorted > 1 {
@@ -291,6 +301,7 @@ fn sort(heap: &mut [Candidate]) {
     }
 }
 
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn sift_down(heap: &mut [Candidate]) {
     let mut current = 0;
     loop {
@@ -311,6 +322,7 @@ fn sift_down(heap: &mut [Candidate]) {
     }
 }
 
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn sift_up(heap: &mut [Candidate]) {
     let mut current = heap.len() - 1;
     while current > 0 {
@@ -324,6 +336,7 @@ fn sift_up(heap: &mut [Candidate]) {
 }
 
 /// Soft bits, LDPC and CRC for one candidate.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn decode_candidate<P: Protocol>(mon: &Monitor<P>, cand: &Candidate) -> Option<[u8; PAYLOAD_BYTES]> {
     let mut llr = [0.0f32; LDPC_N];
     extract_likelihood(mon, cand, &mut llr);
@@ -355,6 +368,7 @@ fn decode_candidate<P: Protocol>(mon: &Monitor<P>, cand: &Candidate) -> Option<[
 ///
 /// A bit's likelihood is the strongest tone that would make it a one against
 /// the strongest that would make it a zero.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn extract_likelihood<P: Protocol>(mon: &Monitor<P>, cand: &Candidate, llr: &mut [f32; LDPC_N]) {
     let base = cand.base::<P>();
     let bits = P::BITS_PER_SYMBOL;
@@ -388,6 +402,7 @@ fn extract_likelihood<P: Protocol>(mon: &Monitor<P>, cand: &Candidate, llr: &mut
 
 /// Scales the log-likelihoods to a fixed variance, the experimentally found
 /// operating point of the belief propagation.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn normalize(llr: &mut [f32; LDPC_N]) {
     let n = LDPC_N as f32;
     let sum: f32 = llr.iter().sum();

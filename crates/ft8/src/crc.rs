@@ -9,6 +9,7 @@ const WIDTH: u32 = 14;
 const TOP: u16 = 1 << (WIDTH - 1);
 
 /// CRC of the first `bits` bits of `data`, MSB first.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 pub fn compute(data: &[u8], bits: usize) -> u16 {
     let mut remainder: u16 = 0;
     for bit in 0..bits {
@@ -25,12 +26,14 @@ pub fn compute(data: &[u8], bits: usize) -> u16 {
 }
 
 /// The CRC carried in a 91-bit block (12 bytes, MSB first).
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 pub fn extract(a91: &[u8; 12]) -> u16 {
     ((a91[9] as u16 & 0x07) << 11) | ((a91[10] as u16) << 3) | (a91[11] as u16 >> 5)
 }
 
 /// The CRC a 91-bit block should carry: computed over its 77 payload bits
 /// zero-extended to 82.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 pub fn expected(a91: &[u8; 12]) -> u16 {
     let mut zeroed = *a91;
     zeroed[9] &= 0xF8;

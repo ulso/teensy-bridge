@@ -1,4 +1,4 @@
-//! FT8 reception on the sample stream.
+//! FT8 and FT4 reception on the sample stream.
 //!
 //! FT8 is a narrow digital mode: everyone on a band transmits within the
 //! 3 kHz above an agreed dial frequency -- 144.174 MHz on two metres,
@@ -6,6 +6,13 @@
 //! quarter minute. A receiver therefore needs three things: an upper-sideband
 //! audio channel at that dial frequency, a clock that knows where the slots
 //! begin, and enough memory to hold a whole slot as a waterfall.
+//!
+//! FT4 is the same messages sent four times faster in 7.5-second slots, a
+//! few kilohertz up the band from FT8 -- 14.080 MHz against 14.074. Both are
+//! received from the same samples at once, each through its own channel
+//! filter at its own dial, with its own waterfall and decoder; the page's
+//! list holds both, each message marked with its mode. Everything below
+//! about slots, clocks and decoding in steps holds for each alike.
 //!
 //! # Memory
 //!
@@ -19,6 +26,12 @@
 //! Everything else FT8 needs lives in the same buffer too: the decoder's
 //! state, the table of callsigns heard, the channel filters and a backlog of
 //! audio. None of it costs the tightly-coupled memory, which is nearly full.
+//!
+//! FT4's waterfall is about 81 KB, and has a static area of its own in OCRAM,
+//! made room for by keeping the page in flash. It needs no backlog: its
+//! waterfall is full 6.1 s into a 7.5 s slot, which leaves the rest of the
+//! slot to decode in, and a decode that runs over starts the next slot a
+//! little late rather than losing it.
 //!
 //! # Tuning
 //!
@@ -52,7 +65,7 @@ use demod::{FirDecimator, Nco, Ssb, C32};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Instant};
-use ft8::{CallsignTable, Decoder, Monitor, Step, Text};
+use ft8::{CallsignTable, Decoder, Ft4, Ft8, Monitor, Protocol, Step, Text};
 use portable_atomic::AtomicI64;
 
 /// The sample rate asked of an RTL-SDR when FT8 is switched on.
@@ -67,7 +80,7 @@ pub const SAMPLE_RATE_HZ: u32 = 256_000;
 /// 3000 Hz.
 const BANDWIDTH_HZ: f32 = 3_200.0;
 
-/// Taps in the decimator from the radio's rate to 12.8 kHz.
+/// Taps in the decimator from the radio's rate to the audio rate.
 ///
 /// Its job is only to keep what would alias into the channel out of it; the
 /// channel's shape comes from the filter after it, at the low rate, where
@@ -75,7 +88,8 @@ const BANDWIDTH_HZ: f32 = 3_200.0;
 /// what aliases into the channel lies 11 kHz away.
 const DECIMATE_TAPS: usize = 96;
 
-/// Taps in the channel filter at 12.8 kHz: a transition of about 330 Hz.
+/// Taps in the channel filter at the audio rate: a transition of about
+/// 330 Hz at FT8's 12.8 kHz, 280 Hz at FT4's 10.7.
 const CHANNEL_TAPS: usize = 128;
 
 /// Accepted decimation factors. Below eight, one buffer of samples would give
@@ -86,55 +100,84 @@ const DECIMATION_RANGE: core::ops::RangeInclusive<usize> = 8..=32;
 /// Audio samples produced at a time.
 const AUDIO_CHUNK: usize = 256;
 
-/// Audio held while a slot is being decoded: 0.64 s at 12.8 kHz.
-const BACKLOG: usize = 8192;
-
-/// Longest a slot may already have run and still be collected, padded with
-/// silence at the start. A message starts half a second into its slot, so up
-/// to a second and a half late loses at most part of the first Costas array,
-/// and the message still decodes from the rest.
-const LATE_START_MS: u64 = 1_500;
+/// Audio held while an FT8 slot is being decoded: 0.64 s at 12.8 kHz.
+const FT8_BACKLOG: usize = 8192;
 
 /// Decoding time spent after each buffer of samples before letting other
-/// tasks in. A buffer lasts 8 ms at 256 kHz, and the sample loop needs a
-/// fraction of that.
+/// tasks in, shared between the modes decoding at the time. A buffer lasts
+/// 8 ms at 256 kHz, and the sample loop needs a fraction of that.
 const STEP_BUDGET: Duration = Duration::from_millis(3);
 
 /// Messages kept for the page, newest replacing oldest.
 const LOG_LEN: usize = 60;
 
-const SLOT_MS: u64 = ft8::SLOT_SECONDS as u64 * 1000;
-
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static DIAL_HZ: AtomicU32 = AtomicU32::new(144_174_000);
 
 /// Unix time in milliseconds minus uptime in milliseconds, once known.
 static CLOCK_OFFSET_MS: AtomicI64 = AtomicI64::new(0);
 static CLOCK_SET: AtomicBool = AtomicBool::new(false);
-/// Set when the clock moves far enough that the slot in progress is no longer
-/// where it was thought to be.
-static RESYNC: AtomicBool = AtomicBool::new(false);
 
-/// What the receiver is doing, for the page. See [`State`].
-static STATE: AtomicU8 = AtomicU8::new(State::Off as u8);
+/// One mode's switch, dial and figures for the page.
+struct Channel {
+    enabled: AtomicBool,
+    dial_hz: AtomicU32,
+    /// Set when the clock moves far enough that the slot in progress is no
+    /// longer where it was thought to be.
+    resync: AtomicBool,
+    /// What the receiver is doing, for the page. See [`State`].
+    state: AtomicU8,
+    /// Slots decoded, and slots started late enough to have been padded.
+    slots: AtomicU32,
+    late_starts: AtomicU32,
+    /// Backlogs that overflowed because a decode ran too long.
+    overflows: AtomicU32,
+    /// Wall time from end of collection to end of decode, last slot.
+    decode_ms: AtomicU32,
+    /// Processor time spent decoding the last slot, in microseconds.
+    decode_cpu_us: AtomicU32,
+    /// Candidates the last sync search kept, and messages it gave.
+    candidates: AtomicU32,
+    found: AtomicU32,
+    total: AtomicU32,
+    /// Average waterfall byte of the last slot: 2 x dB + 240. Says whether
+    /// the audio sits sensibly inside the waterfall's -120 to +7 dB range or
+    /// is being clipped at either end.
+    level: AtomicU32,
+}
 
-/// Slots decoded, and slots started late enough to have been padded.
-static SLOTS: AtomicU32 = AtomicU32::new(0);
-static LATE_STARTS: AtomicU32 = AtomicU32::new(0);
-/// Backlogs that overflowed because a decode ran too long.
-static OVERFLOWS: AtomicU32 = AtomicU32::new(0);
-/// Wall time from end of collection to end of decode, last slot.
-static DECODE_MS: AtomicU32 = AtomicU32::new(0);
-/// Processor time spent decoding the last slot, in microseconds.
-static DECODE_CPU_US: AtomicU32 = AtomicU32::new(0);
-/// Candidates the last sync search kept, and messages it gave.
-static CANDIDATES: AtomicU32 = AtomicU32::new(0);
-static FOUND: AtomicU32 = AtomicU32::new(0);
-static TOTAL: AtomicU32 = AtomicU32::new(0);
-/// Average waterfall byte of the last slot: 2 x dB + 240. Says whether the
-/// audio sits sensibly inside the waterfall's -120 to +7 dB range or is being
-/// clipped at either end.
-static LEVEL: AtomicU32 = AtomicU32::new(0);
+impl Channel {
+    const fn new(dial_hz: u32) -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            dial_hz: AtomicU32::new(dial_hz),
+            resync: AtomicBool::new(false),
+            state: AtomicU8::new(State::Off as u8),
+            slots: AtomicU32::new(0),
+            late_starts: AtomicU32::new(0),
+            overflows: AtomicU32::new(0),
+            decode_ms: AtomicU32::new(0),
+            decode_cpu_us: AtomicU32::new(0),
+            candidates: AtomicU32::new(0),
+            found: AtomicU32::new(0),
+            total: AtomicU32::new(0),
+            level: AtomicU32::new(0),
+        }
+    }
+
+    fn set_state(&self, state: State) {
+        self.state.store(state as u8, Ordering::Relaxed);
+    }
+
+    fn state(&self) -> State {
+        State::from_u8(self.state.load(Ordering::Relaxed))
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+}
+
+static FT8: Channel = Channel::new(144_174_000);
+static FT4: Channel = Channel::new(144_170_000);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -144,7 +187,7 @@ enum State {
     NoClock,
     /// Something else holds the buffer.
     NoBuffer,
-    /// The radio's sample rate is not a usable multiple of 12.8 kHz.
+    /// The radio's sample rate is not a usable multiple of the audio rate.
     BadRate,
     /// The dial frequency is not inside the tuned span.
     OutOfSpan,
@@ -182,14 +225,26 @@ impl State {
     }
 }
 
-fn set_state(state: State) {
-    STATE.store(state as u8, Ordering::Relaxed);
+/// Switches FT8 decoding on at a dial frequency, or off.
+pub fn set_enabled(on: bool, dial_hz: u32) {
+    switch(&FT8, on, dial_hz);
 }
 
-/// Switches decoding on at a dial frequency, or off.
+/// Switches FT4 decoding on at a dial frequency, or off. Independent of FT8,
+/// though the page switches the two together.
+pub fn set_ft4(on: bool, dial_hz: u32) {
+    switch(&FT4, on, dial_hz);
+}
+
+/// Switches both off: for a receiver that is about to retune the radio.
+pub fn switch_off() {
+    switch(&FT8, false, 0);
+    switch(&FT4, false, 0);
+}
+
 #[inline(never)]
 #[unsafe(link_section = ".xip.ft8")]
-pub fn set_enabled(on: bool, dial_hz: u32) {
+fn switch(channel: &Channel, on: bool, dial_hz: u32) {
     if on {
         // Both want the radio somewhere else and at another rate, and ADS-B
         // alone takes most of the processor.
@@ -201,15 +256,16 @@ pub fn set_enabled(on: bool, dial_hz: u32) {
             defmt::info!("ft8: switching AIS off");
             crate::ais_rx::set_enabled(false);
         }
-        DIAL_HZ.store(dial_hz, Ordering::Release);
+        channel.dial_hz.store(dial_hz, Ordering::Release);
     } else {
-        set_state(State::Off);
+        channel.set_state(State::Off);
     }
-    ENABLED.store(on, Ordering::Release);
+    channel.enabled.store(on, Ordering::Release);
 }
 
+/// Whether either mode is switched on, and so wants the radio where it is.
 pub fn is_enabled() -> bool {
-    ENABLED.load(Ordering::Acquire)
+    FT8.is_enabled() || FT4.is_enabled()
 }
 
 /// Records the browser's clock, in Unix milliseconds.
@@ -223,7 +279,8 @@ pub fn set_time(unix_ms: u64) {
     // one means the slot boundary was in the wrong place.
     if was_set && (offset - previous).abs() > 500 {
         defmt::warn!("ft8: clock moved by {=i64} ms", offset - previous);
-        RESYNC.store(true, Ordering::Release);
+        FT8.resync.store(true, Ordering::Release);
+        FT4.resync.store(true, Ordering::Release);
     }
 }
 
@@ -243,6 +300,8 @@ struct Entry {
     slot_s: u32,
     /// The dial it was heard at. The list outlives a change of band.
     dial_hz: u32,
+    /// FT4 rather than FT8.
+    ft4: bool,
     snr_db: i8,
     /// Time offset from the nominal start, tenths of a second.
     dt_tenths: i8,
@@ -291,24 +350,13 @@ pub async fn to_json(out: &mut heapless::String<4096>) {
 fn write_json(out: &mut heapless::String<4096>, log: &Log) {
     use core::fmt::Write;
 
-    let state = State::from_u8(STATE.load(Ordering::Relaxed));
-    let _ = write!(
-        out,
-        r#"{{"enabled":{},"dialHz":{},"state":"{}","clock":{},"slots":{},"lateStarts":{},"overflows":{},"decodeMs":{},"decodeCpuMs":{},"candidates":{},"found":{},"total":{},"level":{},"messages":["#,
-        is_enabled(),
-        DIAL_HZ.load(Ordering::Relaxed),
-        state.name(),
-        CLOCK_SET.load(Ordering::Relaxed),
-        SLOTS.load(Ordering::Relaxed),
-        LATE_STARTS.load(Ordering::Relaxed),
-        OVERFLOWS.load(Ordering::Relaxed),
-        DECODE_MS.load(Ordering::Relaxed),
-        DECODE_CPU_US.load(Ordering::Relaxed) / 1000,
-        CANDIDATES.load(Ordering::Relaxed),
-        FOUND.load(Ordering::Relaxed),
-        TOTAL.load(Ordering::Relaxed),
-        LEVEL.load(Ordering::Relaxed),
-    );
+    // FT8's figures at the top level, as before FT4 was added; FT4's in an
+    // object of their own.
+    let _ = write!(out, r#"{{"clock":{},"#, CLOCK_SET.load(Ordering::Relaxed));
+    write_channel(out, &FT8);
+    let _ = out.push_str(r#","ft4":{"#);
+    write_channel(out, &FT4);
+    let _ = out.push_str(r#"},"messages":["#);
 
     // Room for the closing brackets, whatever the last entry costs.
     const RESERVE: usize = 4;
@@ -317,8 +365,9 @@ fn write_json(out: &mut heapless::String<4096>, log: &Log) {
         let mut item = heapless::String::<128>::new();
         let _ = write!(
             item,
-            r#"{}{{"slot":{},"dialHz":{},"snr":{},"dt":{},"freq":{},"text":"{}"}}"#,
+            r#"{}{{"mode":"{}","slot":{},"dialHz":{},"snr":{},"dt":{},"freq":{},"text":"{}"}}"#,
             if first { "" } else { "," },
+            if e.ft4 { "FT4" } else { "FT8" },
             e.slot_s,
             e.dial_hz,
             e.snr_db,
@@ -337,42 +386,146 @@ fn write_json(out: &mut heapless::String<4096>, log: &Log) {
     let _ = out.push_str("]}");
 }
 
-// ── The borrowed buffer ─────────────────────────────────────────────────────
-
-/// Everything that lives in the borrowed buffer.
-struct Work {
-    monitor: Monitor,
-    decoder: Decoder,
-    calls: CallsignTable,
-    front: FrontEnd,
-    backlog: [f32; BACKLOG],
+/// One mode's figures, as the members of a JSON object without its braces.
+#[inline(never)]
+#[unsafe(link_section = ".xip.ft8")]
+fn write_channel(out: &mut heapless::String<4096>, c: &Channel) {
+    use core::fmt::Write;
+    let _ = write!(
+        out,
+        r#""enabled":{},"dialHz":{},"state":"{}","slots":{},"lateStarts":{},"overflows":{},"decodeMs":{},"decodeCpuMs":{},"candidates":{},"found":{},"total":{},"level":{}"#,
+        c.is_enabled(),
+        c.dial_hz.load(Ordering::Relaxed),
+        c.state().name(),
+        c.slots.load(Ordering::Relaxed),
+        c.late_starts.load(Ordering::Relaxed),
+        c.overflows.load(Ordering::Relaxed),
+        c.decode_ms.load(Ordering::Relaxed),
+        c.decode_cpu_us.load(Ordering::Relaxed) / 1000,
+        c.candidates.load(Ordering::Relaxed),
+        c.found.load(Ordering::Relaxed),
+        c.total.load(Ordering::Relaxed),
+        c.level.load(Ordering::Relaxed),
+    );
 }
 
-const _: () = assert!(size_of::<Work>() <= crate::rtl_tcp::TX_LEN);
-const _: () = assert!(core::mem::align_of::<Work>() <= 32);
+// ── The modes ───────────────────────────────────────────────────────────────
 
-/// Takes the buffer and builds the work area in it, if the buffer is free.
-fn claim_work() -> Option<&'static mut Work> {
-    let buf = crate::rtl_tcp::borrow_tx_buffer()?;
-    let slot = buf.as_mut_ptr() as *mut MaybeUninit<Work>;
-    // SAFETY: the buffer is ours until returned, large enough and aligned
-    // enough (both checked above at compile time), and each field is
-    // initialised in place below before the whole is assumed initialised --
-    // through raw pointers, so no reference to uninitialised memory exists.
-    // In place because `Work` is a quarter of a megabyte: building it as a
-    // value would put it on the stack first.
-    unsafe {
-        let w = (*slot).as_mut_ptr();
-        Monitor::init(&mut *(core::ptr::addr_of_mut!((*w).monitor) as *mut MaybeUninit<Monitor>));
-        core::ptr::addr_of_mut!((*w).decoder).write(Decoder::new());
-        core::ptr::addr_of_mut!((*w).calls).write(CallsignTable::new());
-        FrontEnd::init(core::ptr::addr_of_mut!((*w).front));
-        core::ptr::write_bytes(core::ptr::addr_of_mut!((*w).backlog), 0, 1);
-        Some((*slot).assume_init_mut())
+/// What a receiver needs to know of its mode beyond the decoder's constants.
+trait Mode: Protocol {
+    /// Tagged on its messages.
+    const IS_FT4: bool;
+
+    /// Longest a slot may already have run and still be collected, padded
+    /// with silence at the start.
+    const LATE_START_MS: u64;
+
+    /// Audio held while a slot is being decoded.
+    type Backlog: AsRef<[f32]> + AsMut<[f32]>;
+
+    fn channel() -> &'static Channel;
+
+    /// Room for the work area, if it is free.
+    fn borrow() -> Option<*mut Work<Self>>;
+
+    /// Gives back what [`Mode::borrow`] lent.
+    fn give_back();
+}
+
+impl Mode for Ft8 {
+    const IS_FT4: bool = false;
+    // A message starts half a second into its slot, so up to a second and a
+    // half late loses at most part of the first Costas array, and the
+    // message still decodes from the rest.
+    const LATE_START_MS: u64 = 1_500;
+    type Backlog = [f32; FT8_BACKLOG];
+
+    fn channel() -> &'static Channel {
+        &FT8
+    }
+
+    fn borrow() -> Option<*mut Work<Self>> {
+        crate::rtl_tcp::borrow_tx_buffer().map(|b| b.as_mut_ptr() as *mut Work<Self>)
+    }
+
+    fn give_back() {
+        crate::rtl_tcp::return_tx_buffer();
     }
 }
 
-// ── From I/Q to 12.8 kHz audio ──────────────────────────────────────────────
+const _: () = assert!(size_of::<Work<Ft8>>() <= crate::rtl_tcp::TX_LEN);
+const _: () = assert!(core::mem::align_of::<Work<Ft8>>() <= 32);
+
+impl Mode for Ft4 {
+    const IS_FT4: bool = true;
+    // Its symbols are a third as long and the sync search reaches back ten
+    // of them, half a second: a slot joined 0.7 s late still finds a message
+    // that began 0.2 s before the audio did.
+    const LATE_START_MS: u64 = 700;
+    type Backlog = [f32; 0];
+
+    fn channel() -> &'static Channel {
+        &FT4
+    }
+
+    fn borrow() -> Option<*mut Work<Self>> {
+        FT4_CLAIMED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(FT4_AREA.0.get() as *mut Work<Self>)
+    }
+
+    fn give_back() {
+        FT4_CLAIMED.store(false, Ordering::Release);
+    }
+}
+
+/// FT4's work area, in OCRAM. `.uninit` is not zeroed at boot; the claim
+/// builds it in place.
+#[repr(C, align(32))]
+struct Ft4Area(core::cell::UnsafeCell<MaybeUninit<Work<Ft4>>>);
+
+// SAFETY: access is serialised by `FT4_CLAIMED`.
+unsafe impl Sync for Ft4Area {}
+
+#[unsafe(link_section = ".uninit")]
+static FT4_AREA: Ft4Area = Ft4Area(core::cell::UnsafeCell::new(MaybeUninit::uninit()));
+static FT4_CLAIMED: AtomicBool = AtomicBool::new(false);
+
+// ── The work area ───────────────────────────────────────────────────────────
+
+/// Everything a mode's receiver needs while it is on.
+struct Work<P: Mode> {
+    monitor: Monitor<P>,
+    decoder: Decoder<P>,
+    calls: CallsignTable,
+    front: FrontEnd,
+    backlog: P::Backlog,
+}
+
+/// Takes the work area and builds it in place, if it is free.
+#[inline(never)]
+#[unsafe(link_section = ".xip.ft8")]
+fn claim_work<P: Mode>() -> Option<&'static mut Work<P>> {
+    let w = P::borrow()?;
+    // SAFETY: the area is ours until given back, large enough and aligned
+    // enough (checked at compile time for FT8's borrowed buffer, by the type
+    // for FT4's), and each field is initialised in place below before the
+    // whole is assumed initialised -- through raw pointers, so no reference
+    // to uninitialised memory exists. In place because `Work` is up to a
+    // quarter of a megabyte: building it as a value would put it on the
+    // stack first.
+    unsafe {
+        Monitor::init(&mut *(core::ptr::addr_of_mut!((*w).monitor) as *mut MaybeUninit<Monitor<P>>));
+        core::ptr::addr_of_mut!((*w).decoder).write(Decoder::new());
+        core::ptr::addr_of_mut!((*w).calls).write(CallsignTable::new());
+        FrontEnd::init(core::ptr::addr_of_mut!((*w).front), P::RATE_NUM, P::RATE_DEN);
+        core::ptr::write_bytes(core::ptr::addr_of_mut!((*w).backlog), 0, 1);
+        Some(&mut *w)
+    }
+}
+
+// ── From I/Q to audio ───────────────────────────────────────────────────────
 
 /// An upper-sideband receiver for the 3.2 kHz above the dial frequency.
 ///
@@ -385,6 +538,9 @@ struct FrontEnd {
     decimate: FirDecimator<DECIMATE_TAPS>,
     channel: FirDecimator<CHANNEL_TAPS>,
     ssb: Ssb,
+    /// Audio rate, `rate_num / rate_den` Hz.
+    rate_num: u32,
+    rate_den: u32,
     /// Rate and dial offset the filters are built for.
     rate: u32,
     offset_hz: i32,
@@ -392,18 +548,23 @@ struct FrontEnd {
 }
 
 impl FrontEnd {
-    /// Builds one in place, unconfigured.
+    /// Builds one in place, unconfigured, for audio at `rate_num / rate_den`
+    /// Hz.
     ///
     /// # Safety
     ///
     /// `at` must be valid for writes.
-    unsafe fn init(at: *mut Self) {
+    #[inline(never)]
+    #[unsafe(link_section = ".xip.ft8")]
+    unsafe fn init(at: *mut Self, rate_num: u32, rate_den: u32) {
         unsafe {
             at.write(Self {
                 nco: Nco::new(),
                 decimate: FirDecimator::new(1, 0.45),
                 channel: FirDecimator::new(1, 0.45),
-                ssb: Ssb::new(BANDWIDTH_HZ, ft8::SAMPLE_RATE as f32),
+                ssb: Ssb::new(BANDWIDTH_HZ, rate_num as f32 / rate_den as f32),
+                rate_num,
+                rate_den,
                 rate: 0,
                 offset_hz: 0,
                 decimation: 0,
@@ -418,15 +579,14 @@ impl FrontEnd {
             self.rate = rate;
             self.offset_hz = i32::MIN;
             self.decimation = 0;
-            if rate % ft8::SAMPLE_RATE == 0 {
-                let d = (rate / ft8::SAMPLE_RATE) as usize;
+            let scaled = rate as u64 * self.rate_den as u64;
+            if scaled % self.rate_num as u64 == 0 {
+                let d = (scaled / self.rate_num as u64) as usize;
                 if DECIMATION_RANGE.contains(&d) {
+                    let audio = self.rate_num as f32 / self.rate_den as f32;
                     self.decimation = d;
                     self.decimate = FirDecimator::new(d, 3_000.0 / rate as f32);
-                    self.channel = FirDecimator::new(
-                        1,
-                        BANDWIDTH_HZ / 2.0 / ft8::SAMPLE_RATE as f32,
-                    );
+                    self.channel = FirDecimator::new(1, BANDWIDTH_HZ / 2.0 / audio);
                     defmt::info!("ft8: {=u32} Hz in, decimating by {=usize}", rate, d);
                 }
             }
@@ -467,50 +627,25 @@ enum Phase {
     Decoding,
 }
 
-/// The receiver, owned by a sample loop.
+/// The receiver, owned by a sample loop: one for each mode.
 ///
-/// Holds the borrowed buffer while FT8 is on and gives it back when it is
+/// Holds the work areas while a mode is on and gives them back when it is
 /// switched off -- or when the loop ends and this is dropped, which is what
-/// lets the `rtl_tcp` server have it again.
+/// lets the `rtl_tcp` server have its buffer again.
 pub struct Receiver {
-    work: Option<&'static mut Work>,
-    phase: Phase,
-    /// Start of the slot being collected or decoded, Unix milliseconds.
-    slot_ms: u64,
-    /// The dial the slot is being heard at.
-    dial_hz: u32,
-    /// Audio held during a decode, and where in its slot it begins, in
-    /// samples.
-    backlog_len: usize,
-    backlog_at: usize,
-    backlog_slot_ms: u64,
-    backlog_overflowed: bool,
-    decode_began: Instant,
-    decode_cycles: u64,
-    found: u32,
+    ft8: ModeReceiver<Ft8>,
+    ft4: ModeReceiver<Ft4>,
 }
 
 impl Receiver {
     pub const fn new() -> Self {
-        Self {
-            work: None,
-            phase: Phase::Waiting,
-            slot_ms: 0,
-            dial_hz: 0,
-            backlog_len: 0,
-            backlog_at: 0,
-            backlog_slot_ms: 0,
-            backlog_overflowed: false,
-            decode_began: Instant::from_ticks(0),
-            decode_cycles: 0,
-            found: 0,
-        }
+        Self { ft8: ModeReceiver::new(), ft4: ModeReceiver::new() }
     }
 
-    /// Whether there is anything to do: switched on, or still holding the
-    /// buffer and needing to give it back.
+    /// Whether there is anything to do: either mode switched on, or still
+    /// holding its work area and needing to give it back.
     pub fn is_active(&self) -> bool {
-        is_enabled() || self.work.is_some()
+        self.ft8.is_active() || self.ft4.is_active()
     }
 
     /// Feeds one buffer of interleaved 8-bit I/Q, as an RTL-SDR sends it.
@@ -538,35 +673,118 @@ impl Receiver {
         center_hz: u32,
         decode: impl Fn(&[u8]) -> C32,
     ) {
-        if !is_enabled() {
-            self.release();
-            set_state(State::Off);
-            return;
+        let utc = utc_ms(Instant::now());
+        let ft8 = self.ft8.take(iq, stride, rate, center_hz, utc, &decode);
+        let ft4 = self.ft4.take(iq, stride, rate, center_hz, utc, &decode);
+        // One budget, shared: two decodes at once must not hold the sample
+        // loop for twice as long.
+        let budget = match (ft8, ft4) {
+            (true, true) => STEP_BUDGET / 2,
+            _ => STEP_BUDGET,
+        };
+        if ft8 {
+            self.ft8.decode_some(budget).await;
         }
-        let now = Instant::now();
-        let Some(utc) = utc_ms(now) else {
-            set_state(State::NoClock);
-            return;
+        if ft4 {
+            self.ft4.decode_some(budget).await;
+        }
+    }
+}
+
+impl Default for Receiver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One mode's receiver.
+struct ModeReceiver<P: Mode> {
+    work: Option<&'static mut Work<P>>,
+    phase: Phase,
+    /// Start of the slot being collected or decoded, Unix milliseconds.
+    slot_ms: u64,
+    /// The dial the slot is being heard at.
+    dial_hz: u32,
+    /// Audio held during a decode, and where in its slot it begins, in
+    /// samples.
+    backlog_len: usize,
+    backlog_at: usize,
+    backlog_slot_ms: u64,
+    backlog_overflowed: bool,
+    decode_began: Instant,
+    decode_cycles: u64,
+    found: u32,
+}
+
+impl<P: Mode> ModeReceiver<P> {
+    const fn new() -> Self {
+        Self {
+            work: None,
+            phase: Phase::Waiting,
+            slot_ms: 0,
+            dial_hz: 0,
+            backlog_len: 0,
+            backlog_at: 0,
+            backlog_slot_ms: 0,
+            backlog_overflowed: false,
+            decode_began: Instant::from_ticks(0),
+            decode_cycles: 0,
+            found: 0,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        P::channel().is_enabled() || self.work.is_some()
+    }
+
+    /// Audio samples into the slot at `utc`, Unix milliseconds.
+    fn samples_into(utc: u64) -> usize {
+        ((utc % P::SLOT_MS as u64) * P::RATE_NUM as u64 / (P::RATE_DEN as u64 * 1000)) as usize
+    }
+
+    /// Takes one buffer. Returns whether a decode is under way.
+    fn take(
+        &mut self,
+        iq: &[u8],
+        stride: usize,
+        rate: u32,
+        center_hz: u32,
+        utc: Option<u64>,
+        decode: &impl Fn(&[u8]) -> C32,
+    ) -> bool {
+        let channel = P::channel();
+        if !channel.is_enabled() {
+            self.release();
+            channel.set_state(State::Off);
+            return false;
+        }
+        let Some(utc) = utc else {
+            channel.set_state(State::NoClock);
+            return false;
         };
         if self.work.is_none() {
-            match claim_work() {
+            match claim_work::<P>() {
                 Some(work) => {
-                    defmt::info!("ft8: buffer borrowed, {=usize} bytes", size_of::<Work>());
+                    if P::IS_FT4 {
+                        defmt::info!("ft4: work area claimed, {=usize} bytes", size_of::<Work<P>>());
+                    } else {
+                        defmt::info!("ft8: buffer borrowed, {=usize} bytes", size_of::<Work<P>>());
+                    }
                     self.work = Some(work);
                     self.phase = Phase::Waiting;
                 }
                 None => {
-                    set_state(State::NoBuffer);
-                    return;
+                    channel.set_state(State::NoBuffer);
+                    return false;
                 }
             }
         }
-        if RESYNC.swap(false, Ordering::AcqRel) {
+        if channel.resync.swap(false, Ordering::AcqRel) {
             self.restart();
         }
         // A slot begun on one band and ended on another is neither's, and what
         // was decoded of it would be listed under the wrong one.
-        let dial_hz = DIAL_HZ.load(Ordering::Acquire);
+        let dial_hz = channel.dial_hz.load(Ordering::Acquire);
         if dial_hz != self.dial_hz {
             self.dial_hz = dial_hz;
             self.restart();
@@ -576,9 +794,7 @@ impl Receiver {
         self.feed(iq, stride, rate, center_hz, utc, decode);
         crate::cycles::FT8.record(started);
 
-        if self.phase == Phase::Decoding {
-            self.decode_some().await;
-        }
+        self.phase == Phase::Decoding
     }
 
     /// Filters one buffer down to audio and places it: in the waterfall, in
@@ -595,7 +811,7 @@ impl Receiver {
         rate: u32,
         center_hz: u32,
         utc: u64,
-        decode: impl Fn(&[u8]) -> C32,
+        decode: &impl Fn(&[u8]) -> C32,
     ) {
         let offset = self.dial_hz as i64 - center_hz as i64;
         let offset = offset.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
@@ -604,7 +820,7 @@ impl Receiver {
             None => return,
         };
         if let Err(state) = front_ok {
-            set_state(state);
+            P::channel().set_state(state);
             if self.phase == Phase::Collecting {
                 self.restart();
             }
@@ -628,11 +844,15 @@ impl Receiver {
         }
     }
 
-    /// Gives the buffer back.
+    /// Gives the work area back.
     fn release(&mut self) {
         if self.work.take().is_some() {
-            crate::rtl_tcp::return_tx_buffer();
-            defmt::info!("ft8: buffer returned");
+            P::give_back();
+            if P::IS_FT4 {
+                defmt::info!("ft4: work area released");
+            } else {
+                defmt::info!("ft8: buffer returned");
+            }
         }
         self.phase = Phase::Waiting;
     }
@@ -644,29 +864,31 @@ impl Receiver {
         self.backlog_overflowed = false;
     }
 
-    /// Places audio that ends at `utc`.
+    /// Places audio that ends at `utc`. In flash with [`Self::feed`], which
+    /// calls it.
+    #[unsafe(link_section = ".xip.ft8")]
     fn take_audio(&mut self, audio: &[f32], utc: u64) {
+        let channel = P::channel();
         let Some(w) = self.work.as_mut() else { return };
-        let slot_ms = utc - utc % SLOT_MS;
+        let slot_ms = utc - utc % P::SLOT_MS as u64;
         // Where in its slot the first of these samples belongs.
-        let into = ((utc % SLOT_MS) as usize * ft8::SAMPLE_RATE as usize / 1000)
-            .saturating_sub(audio.len());
+        let into = Self::samples_into(utc).saturating_sub(audio.len());
 
         match self.phase {
             Phase::Waiting => {
-                set_state(State::Waiting);
-                if into as u64 * 1000 / ft8::SAMPLE_RATE as u64 > LATE_START_MS {
+                channel.set_state(State::Waiting);
+                if into as u64 * 1000 * P::RATE_DEN as u64 / P::RATE_NUM as u64 > P::LATE_START_MS {
                     return;
                 }
                 w.monitor.reset();
                 self.slot_ms = slot_ms;
                 self.phase = Phase::Collecting;
-                if into > ft8::BLOCK_SAMPLES {
-                    LATE_STARTS.fetch_add(1, Ordering::Relaxed);
+                if into > P::BLOCK_SAMPLES {
+                    channel.late_starts.fetch_add(1, Ordering::Relaxed);
                 }
                 pad_to(&mut w.monitor, into);
                 w.monitor.push(audio);
-                set_state(State::Collecting);
+                channel.set_state(State::Collecting);
             }
             Phase::Collecting => {
                 if slot_ms != self.slot_ms {
@@ -679,7 +901,7 @@ impl Receiver {
                 // Keep time if samples went missing -- a dongle that stalled
                 // and was restarted, say. More than a symbol behind is filled
                 // with silence, so everything after stays where it belongs.
-                if into > w.monitor.samples() + ft8::BLOCK_SAMPLES {
+                if into > w.monitor.samples() + P::BLOCK_SAMPLES {
                     pad_to(&mut w.monitor, into);
                 }
                 w.monitor.push(audio);
@@ -688,22 +910,24 @@ impl Receiver {
                 }
             }
             Phase::Decoding => {
-                if slot_ms == self.slot_ms {
-                    // The tail of the slot being decoded: nothing listens to
-                    // it any more.
+                // The tail of the slot being decoded, which nothing listens
+                // to any more, or a mode with no backlog: its next slot is
+                // joined late once the decode is over.
+                let capacity = w.backlog.as_ref().len();
+                if slot_ms == self.slot_ms || capacity == 0 {
                     return;
                 }
                 if self.backlog_len == 0 {
                     self.backlog_at = into;
                     self.backlog_slot_ms = slot_ms;
                 }
-                let room = BACKLOG - self.backlog_len;
+                let room = capacity - self.backlog_len;
                 let n = audio.len().min(room);
-                w.backlog[self.backlog_len..self.backlog_len + n].copy_from_slice(&audio[..n]);
+                w.backlog.as_mut()[self.backlog_len..self.backlog_len + n].copy_from_slice(&audio[..n]);
                 self.backlog_len += n;
                 if n < audio.len() && !self.backlog_overflowed {
                     self.backlog_overflowed = true;
-                    OVERFLOWS.fetch_add(1, Ordering::Relaxed);
+                    channel.overflows.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -713,7 +937,8 @@ impl Receiver {
     #[unsafe(link_section = ".xip.ft8")]
     fn begin_decode(&mut self) {
         let Some(w) = self.work.as_mut() else { return };
-        LEVEL.store(mean_level(&w.monitor), Ordering::Relaxed);
+        let channel = P::channel();
+        channel.level.store(mean_level(&w.monitor), Ordering::Relaxed);
         w.decoder.start();
         self.phase = Phase::Decoding;
         self.backlog_len = 0;
@@ -721,16 +946,16 @@ impl Receiver {
         self.decode_began = Instant::now();
         self.decode_cycles = 0;
         self.found = 0;
-        set_state(State::Decoding);
+        channel.set_state(State::Decoding);
     }
 
-    /// Runs decoder steps for a while, then lets the rest of the board in.
-    async fn decode_some(&mut self) {
+    /// Runs decoder steps for `budget`, then lets the rest of the board in.
+    async fn decode_some(&mut self, budget: Duration) {
         let started = crate::cycles::now();
         let mut heard: heapless::Vec<Entry, 8> = heapless::Vec::new();
         let slot_s = (self.slot_ms / 1000) as u32;
         let done = match self.work.as_mut() {
-            Some(w) => run_steps(w, Instant::now() + STEP_BUDGET, slot_s, self.dial_hz, &mut heard),
+            Some(w) => run_steps(w, Instant::now() + budget, slot_s, self.dial_hz, &mut heard),
             None => false,
         };
         self.decode_cycles += crate::cycles::now().wrapping_sub(started) as u64;
@@ -738,10 +963,14 @@ impl Receiver {
 
         if !heard.is_empty() {
             self.found += heard.len() as u32;
-            TOTAL.fetch_add(heard.len() as u32, Ordering::Relaxed);
+            P::channel().total.fetch_add(heard.len() as u32, Ordering::Relaxed);
             let mut log = LOG.lock().await;
             for e in heard {
-                defmt::info!("ft8: {=i8} dB {=u16} Hz {=str}", e.snr_db, e.freq_hz, e.text.as_str());
+                if P::IS_FT4 {
+                    defmt::info!("ft4: {=i8} dB {=u16} Hz {=str}", e.snr_db, e.freq_hz, e.text.as_str());
+                } else {
+                    defmt::info!("ft8: {=i8} dB {=u16} Hz {=str}", e.snr_db, e.freq_hz, e.text.as_str());
+                }
                 log.push(e);
             }
         }
@@ -756,23 +985,35 @@ impl Receiver {
     #[inline(never)]
     #[unsafe(link_section = ".xip.ft8")]
     fn finish_decode(&mut self) {
-        SLOTS.fetch_add(1, Ordering::Relaxed);
-        FOUND.store(self.found, Ordering::Relaxed);
-        DECODE_MS.store(self.decode_began.elapsed().as_millis() as u32, Ordering::Relaxed);
-        DECODE_CPU_US.store(crate::cycles::micros(self.decode_cycles) as u32, Ordering::Relaxed);
-        defmt::info!(
-            "ft8: slot decoded, {=u32} messages, {=u32} ms ({=u32} ms of processor)",
-            self.found,
-            DECODE_MS.load(Ordering::Relaxed),
-            DECODE_CPU_US.load(Ordering::Relaxed) / 1000
-        );
+        let channel = P::channel();
+        channel.slots.fetch_add(1, Ordering::Relaxed);
+        channel.found.store(self.found, Ordering::Relaxed);
+        let ms = self.decode_began.elapsed().as_millis() as u32;
+        let cpu_us = crate::cycles::micros(self.decode_cycles) as u32;
+        channel.decode_ms.store(ms, Ordering::Relaxed);
+        channel.decode_cpu_us.store(cpu_us, Ordering::Relaxed);
+        if P::IS_FT4 {
+            defmt::info!(
+                "ft4: slot decoded, {=u32} messages, {=u32} ms ({=u32} ms of processor)",
+                self.found,
+                ms,
+                cpu_us / 1000
+            );
+        } else {
+            defmt::info!(
+                "ft8: slot decoded, {=u32} messages, {=u32} ms ({=u32} ms of processor)",
+                self.found,
+                ms,
+                cpu_us / 1000
+            );
+        }
 
         let Some(w) = self.work.as_mut() else { return };
         w.monitor.reset();
         if self.backlog_len == 0 {
-            // Finished before the next slot began.
+            // Finished before the next slot began, or a mode with no backlog.
             self.phase = Phase::Waiting;
-            set_state(State::Waiting);
+            channel.set_state(State::Waiting);
             return;
         }
         // The next slot began during the decode: its start is in the backlog.
@@ -781,19 +1022,13 @@ impl Receiver {
         self.slot_ms = self.backlog_slot_ms;
         self.phase = Phase::Collecting;
         pad_to(&mut w.monitor, self.backlog_at);
-        w.monitor.push(&w.backlog[..self.backlog_len]);
+        w.monitor.push(&w.backlog.as_ref()[..self.backlog_len]);
         self.backlog_len = 0;
-        set_state(State::Collecting);
+        channel.set_state(State::Collecting);
     }
 }
 
-impl Default for Receiver {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for Receiver {
+impl<P: Mode> Drop for ModeReceiver<P> {
     fn drop(&mut self) {
         self.release();
     }
@@ -811,8 +1046,8 @@ impl Drop for Receiver {
 /// and run many times over.
 #[inline(never)]
 #[unsafe(link_section = ".xip.ft8")]
-fn run_steps(
-    work: &mut Work,
+fn run_steps<P: Mode>(
+    work: &mut Work<P>,
     until: Instant,
     slot_s: u32,
     dial_hz: u32,
@@ -826,6 +1061,7 @@ fn run_steps(
                 let _ = heard.push(Entry {
                     slot_s,
                     dial_hz,
+                    ft4: P::IS_FT4,
                     snr_db: m.snr_db.clamp(-128.0, 127.0) as i8,
                     // A message is meant to begin half a second in.
                     dt_tenths: tenths(m.time_s - 0.5),
@@ -834,7 +1070,7 @@ fn run_steps(
                 });
             }
             Step::Done => {
-                CANDIDATES.store(decoder.candidates() as u32, Ordering::Relaxed);
+                P::channel().candidates.store(decoder.candidates() as u32, Ordering::Relaxed);
                 calls.end_slot();
                 return true;
             }
@@ -851,7 +1087,7 @@ fn tenths(seconds: f32) -> i8 {
 }
 
 /// Pushes silence until the monitor has `samples` samples.
-fn pad_to(monitor: &mut Monitor, samples: usize) {
+fn pad_to<P: Protocol>(monitor: &mut Monitor<P>, samples: usize) {
     const ZEROS: [f32; 256] = [0.0; 256];
     while monitor.samples() < samples && !monitor.is_full() {
         let n = (samples - monitor.samples()).min(ZEROS.len());
@@ -860,7 +1096,7 @@ fn pad_to(monitor: &mut Monitor, samples: usize) {
 }
 
 /// Average waterfall byte, sampled.
-fn mean_level(monitor: &Monitor) -> u32 {
+fn mean_level<P: Protocol>(monitor: &Monitor<P>) -> u32 {
     let mut sum = 0u32;
     let mut n = 0u32;
     // Every 61st byte is plenty and touches each part of the band.

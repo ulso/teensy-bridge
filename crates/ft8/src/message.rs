@@ -44,15 +44,18 @@ impl Text {
         Self { buf: [0; 40], len: 0 }
     }
 
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     pub fn as_str(&self) -> &str {
         // Only ASCII is ever pushed.
         core::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
     }
 
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     fn push(&mut self, c: u8) {
         if (self.len as usize) < self.buf.len() {
             self.buf[self.len as usize] = c;
@@ -60,6 +63,7 @@ impl Text {
         }
     }
 
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     fn push_str(&mut self, s: &str) {
         for &c in s.as_bytes() {
             self.push(c);
@@ -67,6 +71,7 @@ impl Text {
     }
 
     /// Appends `bytes` without leading and trailing spaces.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     fn push_trimmed(&mut self, bytes: &[u8]) {
         let start = bytes.iter().position(|&c| c != b' ').unwrap_or(bytes.len());
         let end = bytes.iter().rposition(|&c| c != b' ').map_or(start, |e| e + 1);
@@ -76,6 +81,7 @@ impl Text {
     }
 
     /// Appends a field, separated by a space unless it is the first.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     fn push_field(&mut self, field: &Text) {
         if field.is_empty() {
             return;
@@ -88,6 +94,7 @@ impl Text {
 
     /// Appends `value` as `width` digits, with a sign if negative or if
     /// `full_sign`.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     fn push_number(&mut self, value: i32, width: u32, full_sign: bool) {
         if value < 0 {
             self.push(b'-');
@@ -102,18 +109,21 @@ impl Text {
 }
 
 impl Default for Text {
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl fmt::Display for Text {
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
 impl fmt::Debug for Text {
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}", self.as_str())
     }
@@ -153,6 +163,7 @@ impl CallsignTable {
 
     /// Ages every entry by one slot and forgets the old ones. Call once per
     /// slot.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     pub fn end_slot(&mut self) {
         for e in self.entries.iter_mut().filter(|e| e.len > 0) {
             if e.age > MAX_AGE {
@@ -163,10 +174,12 @@ impl CallsignTable {
         }
     }
 
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     fn slot(hash10: u32) -> usize {
         (hash10 as usize * 23) % TABLE_SIZE
     }
 
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     fn add(&mut self, call: &[u8]) {
         let Some(n22) = hash22(call) else {
             return;
@@ -193,6 +206,7 @@ impl CallsignTable {
         self.entries[i] = entry;
     }
 
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     fn lookup(&self, kind: Hash, hash: u32) -> Option<&[u8]> {
         let shift = match kind {
             Hash::Bits22 => 0,
@@ -212,6 +226,7 @@ impl CallsignTable {
     }
 
     /// `<CALL>` if the hash is known, `<...>` if not.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     fn bracketed(&self, kind: Hash, hash: u32) -> Text {
         let mut t = Text::new();
         match self.lookup(kind, hash) {
@@ -229,12 +244,14 @@ impl CallsignTable {
 }
 
 impl Default for CallsignTable {
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     fn default() -> Self {
         Self::new()
     }
 }
 
 /// The 22-bit hash WSJT-X gives a callsign of up to 11 characters.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn hash22(call: &[u8]) -> Option<u32> {
     let mut n58: u64 = 0;
     for i in 0..11 {
@@ -249,6 +266,7 @@ fn hash22(call: &[u8]) -> Option<u32> {
 
 /// Unpacks a payload into text, or `None` for a type not handled or a field
 /// that does not decode.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 pub fn unpack(payload: &[u8; 10], calls: &mut CallsignTable) -> Option<Text> {
     let i3 = (payload[9] >> 3) & 0x07;
     let n3 = ((payload[8] << 2) & 0x04) | ((payload[9] >> 6) & 0x03);
@@ -263,6 +281,7 @@ pub fn unpack(payload: &[u8; 10], calls: &mut CallsignTable) -> Option<Text> {
     }
 }
 
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn unpack_standard(p: &[u8; 10], i3: u8, calls: &mut CallsignTable) -> Option<Text> {
     let n29a = (p[0] as u32) << 21 | (p[1] as u32) << 13 | (p[2] as u32) << 5 | (p[3] as u32) >> 3;
     let n29b = (p[3] as u32 & 0x07) << 26 | (p[4] as u32) << 18 | (p[5] as u32) << 10 | (p[6] as u32) << 2 | (p[7] as u32) >> 6;
@@ -281,6 +300,7 @@ fn unpack_standard(p: &[u8; 10], i3: u8, calls: &mut CallsignTable) -> Option<Te
 }
 
 /// A 28-bit call field: a token, a hashed call, or a standard call.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn unpack28(n28: u32, ip: u8, i3: u8, calls: &mut CallsignTable) -> Option<Text> {
     let mut t = Text::new();
     if n28 < NTOKENS {
@@ -352,6 +372,7 @@ fn unpack28(n28: u32, ip: u8, i3: u8, calls: &mut CallsignTable) -> Option<Text>
 }
 
 /// The third field of a standard message: grid, report or acknowledgement.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn unpack_grid(igrid4: u16, ir: u8) -> Text {
     let mut t = Text::new();
     if igrid4 <= MAXGRID4 {
@@ -386,6 +407,7 @@ fn unpack_grid(igrid4: u16, ir: u8) -> Text {
     t
 }
 
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn unpack_nonstandard(p: &[u8; 10], calls: &mut CallsignTable) -> Text {
     let n12 = (p[0] as u32) << 4 | (p[1] as u32) >> 4;
     let mut n58 = (p[1] as u64 & 0x0F) << 54;
@@ -428,6 +450,7 @@ fn unpack_nonstandard(p: &[u8; 10], calls: &mut CallsignTable) -> Text {
 }
 
 /// The first 71 bits, right-aligned in nine bytes.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn bits71(p: &[u8; 10]) -> [u8; 9] {
     let mut out = [0u8; 9];
     let mut carry = 0u8;
@@ -439,6 +462,7 @@ fn bits71(p: &[u8; 10]) -> [u8; 9] {
 }
 
 /// Bits `start..start + len` of the payload, counting from the first.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn field(p: &[u8; 10], start: u32, len: u32) -> u32 {
     let all = p.iter().fold(0u128, |acc, &b| acc << 8 | b as u128);
     ((all >> (80 - start - len)) & ((1u128 << len) - 1)) as u32
@@ -446,6 +470,7 @@ fn field(p: &[u8; 10], start: u32, len: u32) -> u32 {
 
 /// Report, serial and locator, as the EU VHF contest sends them:
 /// ` R 570012 JO89KK`.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn push_exchange(t: &mut Text, ir: u32, irpt: u32, serial: u32, mut g: u32) {
     let mut grid = [0u8; 6];
     for (i, radix) in [24u32, 24, 10, 10, 18, 18].into_iter().enumerate() {
@@ -471,6 +496,7 @@ fn push_exchange(t: &mut Text, ir: u32, irpt: u32, serial: u32, mut g: u32) {
 /// The EU VHF exchange as WSJT-X 2.0 defined it, type 0.2: one call in full,
 /// a /P flag, R, report, a 12-bit serial and the locator. Later versions send
 /// type 5 instead; this is kept in case anyone still sends the old form.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn unpack_eu_vhf_old(p: &[u8; 10], calls: &mut CallsignTable) -> Option<Text> {
     let mut t = unpack28(field(p, 0, 28), field(p, 28, 1) as u8, 2, calls)?;
     push_exchange(&mut t, field(p, 29, 1), field(p, 30, 3), field(p, 33, 12), field(p, 45, 25));
@@ -485,6 +511,7 @@ fn unpack_eu_vhf_old(p: &[u8; 10], calls: &mut CallsignTable) -> Option<Text> {
 /// and a 25-bit locator. Both calls are hashes, so they print as `<...>` until
 /// the station has been heard in a message that carries its call in full --
 /// typically its `CQ TEST`.
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn unpack_eu_vhf(p: &[u8; 10], calls: &mut CallsignTable) -> Text {
     let n12 = field(p, 0, 12);
     let n22 = field(p, 12, 22);
@@ -495,6 +522,7 @@ fn unpack_eu_vhf(p: &[u8; 10], calls: &mut CallsignTable) -> Text {
     t
 }
 
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn unpack_free_text(p: &[u8; 10]) -> Text {
     let mut b = bits71(p);
     let mut chars = [b' '; 13];
@@ -513,6 +541,7 @@ fn unpack_free_text(p: &[u8; 10]) -> Text {
     t
 }
 
+#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
 fn unpack_telemetry(p: &[u8; 10]) -> Text {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut t = Text::new();

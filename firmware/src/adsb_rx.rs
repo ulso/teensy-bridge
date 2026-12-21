@@ -48,10 +48,10 @@ pub fn set_enabled(on: bool) {
         crate::ais_rx::set_enabled(false);
     }
     if on && crate::ft8_rx::is_enabled() {
-        // ADS-B retunes to 1090 MHz at another rate, so FT8 would only be
-        // holding its buffer for nothing.
+        // ADS-B retunes to 1090 MHz at another rate, so FT8 and FT4 would
+        // only be holding their buffers for nothing.
         defmt::info!("adsb: switching FT8 off");
-        crate::ft8_rx::set_enabled(false, 0);
+        crate::ft8_rx::switch_off();
     }
     if on && crate::audio::is_listening() {
         // Said out loud because the audio simply stops, and silence with no

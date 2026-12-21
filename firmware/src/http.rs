@@ -17,7 +17,11 @@ use crate::spectrum_feed;
 
 pub const PORT: u16 = 80;
 
-const INDEX_HTML: &str = include_str!("spectrum.html");
+/// The page, kept in flash: at over 50 KB it would otherwise take that much
+/// of OCRAM as read-only data, and it is only ever copied out a piece at a
+/// time into a socket.
+#[unsafe(link_section = ".xip.page")]
+static INDEX_HTML: [u8; include_bytes!("spectrum.html").len()] = *include_bytes!("spectrum.html");
 
 /// Describes the board's interfaces, in the shape the sibling boards use.
 const CAPABILITIES: &str = concat!(
@@ -174,7 +178,7 @@ async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error
 
     match target {
         "/" | "/index.html" => {
-            write_response(socket, "text/html; charset=utf-8", INDEX_HTML.as_bytes()).await
+            write_response(socket, "text/html; charset=utf-8", &INDEX_HTML).await
         }
         "/api/status" => write_status(socket).await,
         "/api/tuner" => {
@@ -835,6 +839,26 @@ fn handle_command(payload: &[u8]) {
             crate::spectrum_feed::request_rate(crate::ft8_rx::SAMPLE_RATE_HZ);
         }
         defmt::info!("web: ft8 on at {=u32} Hz", dial);
+        return;
+    }
+    if let Some(value) = text.strip_prefix('4') {
+        // FT4: `4` and its dial frequency in hertz, `40` to switch it off.
+        // Heard from the same samples as FT8, so the radio must already be
+        // tuned near it; the page sends this after `8`.
+        let Ok(dial) = value.trim().parse::<u32>() else {
+            return;
+        };
+        if dial == 0 {
+            crate::ft8_rx::set_ft4(false, 0);
+            defmt::info!("web: ft4 off");
+            return;
+        }
+        if !tuner_covers(dial) {
+            defmt::warn!("web: ft4 dial {=u32} Hz is outside the attached radio's range", dial);
+            return;
+        }
+        crate::ft8_rx::set_ft4(true, dial);
+        defmt::info!("web: ft4 on at {=u32} Hz", dial);
         return;
     }
     if let Some(value) = text.strip_prefix('g') {

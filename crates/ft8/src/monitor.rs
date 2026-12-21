@@ -50,6 +50,7 @@ impl<P: Protocol> Monitor<P> {
 
     /// Initialises a monitor where it lies, without building one on the
     /// stack: an FT8 one is about 215 KB.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     pub fn init(slot: &mut MaybeUninit<Self>) -> &mut Self {
         // SAFETY: every field is an integer, a float, an array of them or a
         // marker, for all of which all-zero bytes are a valid value.
@@ -68,6 +69,7 @@ impl<P: Protocol> Monitor<P> {
     }
 
     /// Starts a new slot.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     pub fn reset(&mut self) {
         self.num_blocks = 0;
         self.written = 0;
@@ -76,27 +78,32 @@ impl<P: Protocol> Monitor<P> {
 
     /// Samples taken since the slot began. Audio pushed once the waterfall is
     /// full is not counted.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     pub fn samples(&self) -> usize {
         self.written
     }
 
     /// The waterfall collected so far, one byte per bin in 0.5 dB steps from
     /// -120 dB: `2 * dB + 240`, clamped to a byte.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     pub fn waterfall(&self) -> &[u8] {
         &self.mag.as_ref()[..self.num_blocks * block_stride::<P>()]
     }
 
     /// Complete symbols collected so far.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     pub fn blocks(&self) -> usize {
         self.num_blocks
     }
 
     /// True once the slot's waterfall is full; further audio is ignored.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     pub fn is_full(&self) -> bool {
         self.num_blocks >= P::MAX_BLOCKS
     }
 
     /// Adds audio, at the protocol's rate, in any amount.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     pub fn push(&mut self, samples: &[f32]) {
         for &s in samples {
             if self.is_full() {
@@ -112,6 +119,7 @@ impl<P: Protocol> Monitor<P> {
 
     /// Transforms the `NFFT` samples ending at the current position, which
     /// completes sub-block `index` of the slot.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     fn transform(&mut self, index: usize) {
         let block = index / TIME_OSR;
         let time_sub = index % TIME_OSR;
@@ -147,6 +155,7 @@ impl<P: Protocol> Monitor<P> {
     ///
     /// `calls` resolves hashed callsigns and learns the ones it sees, so it
     /// should outlive a single slot.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     pub fn decode(&self, calls: &mut CallsignTable, found: impl FnMut(&Decoded)) -> usize {
         decode::decode(self, calls, found)
     }
