@@ -210,11 +210,14 @@ impl<const N: u8> StreamPipe<N> {
         // land on top of received data.
         dcache::clean_invalidate(ptr as usize, SLOT_LEN);
 
+        let next = self.mem.qtd((index + 1) % RING_SLOTS) as *const Qtd;
         let qtd = self.mem.qtd(index);
         // Interrupt on every slot. Interrupting less often would be cheaper,
         // but a partially filled ring must still wake software or a device
         // that goes quiet mid-ring would stall until the backstop timer.
-        qtd.prepare(pid::IN, ptr, SLOT_LEN, false, true);
+        //
+        // Linked before it is made active -- see `Qtd::prepare_linked`.
+        qtd.prepare_linked(pid::IN, ptr, SLOT_LEN, false, true, next);
     }
 
     /// Points a descriptor at its successor, for both the normal and the

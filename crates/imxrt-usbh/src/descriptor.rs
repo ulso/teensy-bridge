@@ -111,6 +111,42 @@ impl Qtd {
         self.next.write(TERMINATE);
         self.alt_next.write(TERMINATE);
 
+        let token = Self::active_token(pid, len, toggle, ioc);
+        self.token.write(token);
+
+        self.set_buffer(buffer, len);
+    }
+
+    /// Like [`Self::prepare`], for a descriptor in a ring: it points at
+    /// `next` for both the normal and the short-packet path, and is made
+    /// active only once everything else is in place.
+    ///
+    /// The order is the point. `prepare` followed by `set_next` leaves a
+    /// moment in which the descriptor is active and says "nothing follows".
+    /// A controller that reads it then -- it polls a queue head whose
+    /// current descriptor is done -- takes the terminate with it, fills
+    /// the slot and stops, while software believes the whole ring is armed.
+    /// An RTL-SDR at 256 kHz stalled that way every half minute or so.
+    pub fn prepare_linked(
+        &mut self,
+        pid: u32,
+        buffer: *const u8,
+        len: usize,
+        toggle: bool,
+        ioc: bool,
+        next: *const Qtd,
+    ) {
+        debug_assert!(len <= MAX_QTD_BYTES);
+
+        self.next.write(next as u32);
+        self.alt_next.write(next as u32);
+        self.set_buffer(buffer, len);
+        // Everything above reaches memory before the token says active.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.token.write(Self::active_token(pid, len, toggle, ioc));
+    }
+
+    fn active_token(pid: u32, len: usize, toggle: bool, ioc: bool) -> u32 {
         let mut token = status::ACTIVE
             | (pid << TOKEN_PID_SHIFT)
             // Three retries before the controller halts the queue. Zero would
@@ -123,9 +159,7 @@ impl Qtd {
         if ioc {
             token |= TOKEN_IOC;
         }
-        self.token.write(token);
-
-        self.set_buffer(buffer, len);
+        token
     }
 
     /// Fills the buffer pointer array.
@@ -444,6 +478,24 @@ mod tests {
         assert_ne!(token & TOKEN_IOC, 0);
         assert_eq!(qtd.bytes_remaining(), 8);
         assert_eq!(token & TOKEN_TOGGLE, 0, "DATA0 requested");
+    }
+
+    #[test]
+    fn prepare_linked_matches_prepare_but_points_onward() {
+        let buf = [0u8; 4096];
+        let other = Qtd::new();
+        let mut plain = Qtd::new();
+        plain.prepare(pid::IN, buf.as_ptr(), 4096, false, true);
+        let mut linked = Qtd::new();
+        linked.prepare_linked(pid::IN, buf.as_ptr(), 4096, false, true, &other);
+
+        assert_eq!(token_of(&linked), token_of(&plain), "same token");
+        assert_eq!(linked.next.read(), &other as *const Qtd as u32);
+        assert_eq!(linked.alt_next.read(), &other as *const Qtd as u32);
+        assert_eq!(plain.next.read(), TERMINATE, "plain prepare still terminates");
+        for (a, b) in linked.buffers.iter().zip(plain.buffers.iter()) {
+            assert_eq!(a.read(), b.read());
+        }
     }
 
     #[test]
