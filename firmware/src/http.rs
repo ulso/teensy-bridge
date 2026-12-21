@@ -194,8 +194,13 @@ async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error
                 }
                 let _ = body.push_str("]}");
             } else {
-                // An RTL-SDR with the usual R820T tuner.
-                let _ = body.push_str(r#"{"device":"rtl-sdr","ranges":[[24000000,1766000000]]}"#);
+                // An RTL-SDR Blog V4, short wave included through its
+                // upconverter.
+                let _ = write!(
+                    body,
+                    r#"{{"device":"rtl-sdr","ranges":[[{},{}]]}}"#,
+                    RTL_LOWEST_HZ, RTL_HIGHEST_HZ
+                );
             }
             write_response(socket, "application/json", body.as_bytes()).await
         }
@@ -763,8 +768,14 @@ fn tuner_covers(hz: u32) -> bool {
             .iter()
             .any(|&(lo, hi)| (lo..=hi).contains(&hz));
     }
-    (24_000_000..=1_766_000_000).contains(&hz)
+    (RTL_LOWEST_HZ..=RTL_HIGHEST_HZ).contains(&hz)
 }
+
+/// What the RTL-SDR Blog V4 reaches -- the only RTL-SDR this firmware
+/// drives, since it assumes the V4's 28.8 MHz tuner crystal. Below 28.8 MHz
+/// it receives through its upconverter; the Blog states 500 kHz as the floor.
+const RTL_LOWEST_HZ: u32 = 500_000;
+const RTL_HIGHEST_HZ: u32 = 1_766_000_000;
 
 /// Runs from flash rather than instruction memory, which is full: a command
 /// arrives when someone clicks, a few times a minute at most.

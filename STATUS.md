@@ -143,7 +143,8 @@ Needs real work in the transfer layer, not reuse:
   interrupt-driven completion and a multi-descriptor ring.
 - Then the RTL2832U + R828D driver itself, including the V4's quirks: low-IF
   rather than zero-IF, page1 reg 0xb1 = 0x1a, page0 reg 0x08 = 0x4d, and the
-  HF upconverter below 28.8 MHz with an inverted spectrum.
+  HF upconverter below 28.8 MHz (not inverted, despite what this said
+  until 21 Dec 2026 -- see "Spectrum inversion").
 - Then the `rtl_tcp` protocol server.
 
 ## Bugs worth remembering
@@ -266,8 +267,8 @@ it.
 ### Next
 
 1. The R828D tuner the R828D tuner: I2C 0x74 via the repeater, low IF (`V4_LOW_IF`), and
-   below 28.8 MHz the V4 upconverts by the crystal frequency with an inverted
-   spectrum (negate Q).
+   below 28.8 MHz the V4 upconverts by the crystal frequency (spectrum
+   upright; see "Spectrum inversion").
 3. Then the `rtl_tcp` server on port 1234, which is already advertised.
 
 ## R828D tuner (done -- PLL locks across the range)
@@ -325,7 +326,16 @@ across the whole supported range. A test sweeps every tenth of a dB rather than
 sampling, because the reversal is one step wide and a coarse sweep steps over
 it -- as my first version of that test did.
 
-### Spectrum inversion (done)
+### Spectrum inversion (corrected 21 Dec 2026)
+
+**Correction:** the upconverter does *not* flip the spectrum -- it adds the
+crystal frequency, and a sum keeps the order. The first test on the air
+(40 m, 21 Dec 2026) showed strong stations on the wrong side of the centre
+and no FT8 decode in nine slots; with the flip removed, FT8 decoded in the
+first slot. `r82xx::V4_UPCONVERTER_INVERTS` is now `false`. The same day the
+driver started selecting the V4's HF input (cable 2, air input off) below
+28.8 MHz; before that HF had never been tried. The text below is the
+original design, kept for the conjugation details.
 
 Below 28.8 MHz the V4 reaches the tuner through an upconverter that flips the
 spectrum. `negate_q` conjugates the stream, and every consumer reads through

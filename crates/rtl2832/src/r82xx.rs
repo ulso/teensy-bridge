@@ -115,13 +115,49 @@ pub fn band_for(lo_hz: u32) -> &'static FreqRange {
 /// the input up by the crystal frequency first. Asking the tuner for the bare
 /// HF frequency instead produces a PLL setting that locks but receives nothing.
 ///
-/// The upconversion also inverts the spectrum, which the consumer must undo by
-/// negating Q.
+/// The second value says whether the signal goes through the upconverter.
 pub fn upconverted(rf_hz: u32, is_blog_v4: bool) -> (u32, bool) {
     if is_blog_v4 && rf_hz < V4_XTAL_HZ {
         (rf_hz + V4_XTAL_HZ, true)
     } else {
         (rf_hz, false)
+    }
+}
+
+/// Whether the V4's upconverter flips the spectrum.
+///
+/// It does not: it adds the crystal frequency, and a sum keeps the order of
+/// the frequencies. This was `true` until 21 Dec 2026, when the first test
+/// on the air put 40 m upside down -- strong stations on the wrong side of
+/// the centre and not one FT8 decode in nine slots.
+pub const V4_UPCONVERTER_INVERTS: bool = false;
+
+/// The R828D input a frequency reaches on a Blog V4, as register bits.
+///
+/// The V4 splits the antenna three ways and feeds each branch to its own
+/// tuner input. Below the crystal frequency the signal goes through the
+/// upconverter and arrives on cable input 2, which is off after
+/// [`REG_INIT`]; there the air input is switched off so VHF and UHF from the
+/// same antenna do not mix in. Everything else keeps the air input, which
+/// is what ADS-B and AIS were verified on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputSelect {
+    /// Register 0x05 bits under [`INPUT_MASK_05`]: bit 6 cable 1 on,
+    /// bit 5 air input off.
+    pub reg05: u8,
+    /// Register 0x06 bits under [`INPUT_MASK_06`]: bit 3 cable 2 on.
+    pub reg06: u8,
+}
+
+pub const INPUT_MASK_05: u8 = 0x60;
+pub const INPUT_MASK_06: u8 = 0x08;
+
+/// Which input `rf_hz` is received on; see [`InputSelect`].
+pub fn v4_input(rf_hz: u32) -> InputSelect {
+    if upconverted(rf_hz, true).1 {
+        InputSelect { reg05: 0x20, reg06: 0x08 }
+    } else {
+        InputSelect { reg05: 0x00, reg06: 0x00 }
     }
 }
 
@@ -479,19 +515,31 @@ mod tests {
 
     #[test]
     fn blog_v4_upconverts_only_below_its_crystal() {
-        let (f, inverted) = upconverted(7_100_000, true);
+        let (f, via) = upconverted(7_100_000, true);
         assert_eq!(f, 7_100_000 + V4_XTAL_HZ);
-        assert!(inverted, "upconversion flips the spectrum");
+        assert!(via);
 
         // At and above the crystal, straight through.
-        let (f, inverted) = upconverted(V4_XTAL_HZ, true);
+        let (f, via) = upconverted(V4_XTAL_HZ, true);
         assert_eq!(f, V4_XTAL_HZ);
-        assert!(!inverted);
+        assert!(!via);
 
         // A stock dongle never upconverts.
-        let (f, inverted) = upconverted(7_100_000, false);
+        let (f, via) = upconverted(7_100_000, false);
         assert_eq!(f, 7_100_000);
-        assert!(!inverted);
+        assert!(!via);
+    }
+
+    #[test]
+    fn hf_is_taken_from_cable_2_and_the_rest_from_the_air_input() {
+        let hf = v4_input(7_074_000);
+        assert_eq!((hf.reg05, hf.reg06), (0x20, 0x08), "air off, cable 2 on");
+        // Everything above the crystal is left as REG_INIT has it.
+        for f in [V4_XTAL_HZ, 50_313_000, 162_000_000, 1_090_000_000] {
+            let i = v4_input(f);
+            assert_eq!(i.reg05, REG_INIT[0] & INPUT_MASK_05, "{f}");
+            assert_eq!(i.reg06, REG_INIT[1] & INPUT_MASK_06, "{f}");
+        }
     }
 
     #[test]

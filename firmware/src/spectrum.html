@@ -475,7 +475,10 @@ function panBy(pixels, width) {
   if (!lastRate || !width) return;
   const centre = panPending !== null ? panPending : lastCentre;
   const target = centre - (pixels / width) * lastRate;
-  panPending = Math.max(24e6, Math.min(1800e6, target));
+  // Kept within what the attached radio reaches, short wave included.
+  const lowest = Math.min(...tuner.ranges.map(r => r[0]));
+  const highest = Math.max(...tuner.ranges.map(r => r[1]));
+  panPending = Math.max(lowest, Math.min(highest, target));
 
   // Shown immediately even though the hardware has not moved yet, so the
   // readout tracks the gesture rather than lagging a few frames behind it.
@@ -1054,9 +1057,9 @@ function radioCentre() {
   return Math.round((ft8Dial() + ft4 + 3000) / 2 / 1e3) * 1e3;
 }
 
-// The short-wave bands are a FUNcube's: an RTL-SDR starts at 24 MHz. What the
-// attached radio does not reach is greyed and says so, rather than being
-// offered and then refused.
+// What the attached radio does not reach is greyed and says so, rather than
+// being offered and then refused. Both radios now reach short wave, the
+// RTL-SDR Blog V4 through its upconverter.
 function limitFt8Bands() {
   for (const o of el('ft8band').options) {
     const reached = inCoverage(Number(o.value) - FT8_OFFSET);

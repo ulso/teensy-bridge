@@ -291,9 +291,9 @@ pub async fn reset_buffer(pipe: &mut ControlPipe<2>, ep: Endpoint) -> Result<(),
 /// Reads one buffer of samples, correcting the spectrum if necessary.
 ///
 /// Every consumer should read through here rather than touching the stream
-/// directly: below 28.8 MHz the V4 reaches the tuner through an upconverter
-/// that flips the spectrum, and a consumer that forgets to undo it gets a
-/// mirrored band that looks like a valid signal in the wrong place.
+/// directly: should a path ever flip the spectrum (see
+/// [`r82xx::V4_UPCONVERTER_INVERTS`]), a consumer that forgets to undo it
+/// gets a mirrored band that looks like a valid signal in the wrong place.
 pub async fn read_samples(
     stream: &mut StreamPipe<2>,
     buf: &mut [u8],
@@ -380,8 +380,9 @@ pub struct Tuner {
     shadow: [u8; r82xx::NUM_REGS],
     /// Whether the last tuning attempt achieved PLL lock.
     locked: bool,
-    /// Whether the current frequency reaches the tuner via the upconverter,
-    /// which flips the spectrum. Samples need [`rtl::negate_q`] applied.
+    /// Whether the samples arrive with the spectrum flipped and need
+    /// [`rtl::negate_q`] applied. Never, as long as
+    /// [`r82xx::V4_UPCONVERTER_INVERTS`] is false.
     inverted: bool,
     /// The frequency last asked for, which is what a display should label --
     /// not the LO, which sits an IF above it.
@@ -404,7 +405,7 @@ impl Tuner {
         }
     }
 
-    /// Whether samples need Q negation to undo the upconverter's flip.
+    /// Whether samples need Q negation to undo a flipped spectrum.
     pub fn spectrum_inverted(&self) -> bool {
         self.inverted
     }
@@ -580,12 +581,12 @@ impl Tuner {
         ep: Endpoint,
         rf_hz: u32,
     ) -> Result<bool, Error> {
-        let (tuned_hz, inverted) = r82xx::upconverted(rf_hz, true);
-        self.inverted = inverted;
+        let (tuned_hz, via_upconverter) = r82xx::upconverted(rf_hz, true);
+        self.inverted = via_upconverter && r82xx::V4_UPCONVERTER_INVERTS;
         self.frequency_hz = rf_hz;
-        if inverted {
+        if via_upconverter {
             defmt::info!(
-                "tuner: {=u32} Hz is below the crystal, upconverting to {=u32} Hz (spectrum inverted)",
+                "tuner: {=u32} Hz is below the crystal, upconverting to {=u32} Hz",
                 rf_hz,
                 tuned_hz
             );
@@ -594,7 +595,13 @@ impl Tuner {
         let lo_hz = tuned_hz.saturating_add(rtl::R82XX_IF_HZ);
 
         apply(pipe, ep, r82xx::repeater(true)).await?;
-        let result = self.tune_inner(pipe, ep, lo_hz).await;
+        let result = async {
+            let input = r82xx::v4_input(rf_hz);
+            self.write_mask(pipe, ep, 0x05, input.reg05, r82xx::INPUT_MASK_05).await?;
+            self.write_mask(pipe, ep, 0x06, input.reg06, r82xx::INPUT_MASK_06).await?;
+            self.tune_inner(pipe, ep, lo_hz).await
+        }
+        .await;
         apply(pipe, ep, r82xx::repeater(false)).await?;
         result
     }
