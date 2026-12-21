@@ -1,8 +1,11 @@
 //! From waterfall to messages: sync search, soft bits, LDPC and CRC.
 
+use core::marker::PhantomData;
+
 use crate::message::{self, CallsignTable, Text};
-use crate::monitor::{Monitor, BLOCK_STRIDE, FREQ_OSR, MIN_BIN, NUM_BINS, TIME_OSR};
-use crate::{crc, ldpc, COSTAS, GRAY, LDPC_K, LDPC_N, PAYLOAD_BYTES, SYMBOL_PERIOD};
+use crate::monitor::{block_stride, num_bins, Monitor};
+use crate::protocol::{Ft8, Protocol};
+use crate::{crc, ldpc, FREQ_OSR, LDPC_K, LDPC_N, PAYLOAD_BYTES, TIME_OSR};
 
 /// Candidates kept from the sync search, best first.
 pub const MAX_CANDIDATES: usize = 140;
@@ -45,10 +48,10 @@ impl Candidate {
 
     /// Index of tone 0 of symbol 0 in the waterfall. Negative when the
     /// message started before the audio did.
-    fn base(&self) -> isize {
+    fn base<P: Protocol>(&self) -> isize {
         let t = self.time_offset as isize * TIME_OSR as isize + self.time_sub as isize;
         let f = t * FREQ_OSR as isize + self.freq_sub as isize;
-        f * NUM_BINS as isize + self.freq_offset as isize
+        f * num_bins::<P>() as isize + self.freq_offset as isize
     }
 }
 
@@ -84,7 +87,7 @@ pub enum Step {
 /// steps until [`Step::Done`] gives exactly what [`Monitor::decode`] gives.
 ///
 /// About 1.6 KB, and every field may start as zero bytes.
-pub struct Decoder {
+pub struct Decoder<P: Protocol = Ft8> {
     /// During the search, a min-heap of the best candidates so far; after it,
     /// the same candidates sorted best first.
     heap: [Candidate; MAX_CANDIDATES],
@@ -98,9 +101,10 @@ pub struct Decoder {
     /// positions is reported once.
     seen: [[u8; PAYLOAD_BYTES]; MAX_DECODED],
     seen_count: usize,
+    _protocol: PhantomData<P>,
 }
 
-impl Decoder {
+impl<P: Protocol> Decoder<P> {
     pub const fn new() -> Self {
         Self {
             heap: [Candidate::ZERO; MAX_CANDIDATES],
@@ -109,6 +113,7 @@ impl Decoder {
             next: 0,
             seen: [[0; PAYLOAD_BYTES]; MAX_DECODED],
             seen_count: 0,
+            _protocol: PhantomData,
         }
     }
 
@@ -129,7 +134,7 @@ impl Decoder {
     ///
     /// `mon` and `calls` must be the same throughout a slot, and `mon` must
     /// not change until this returns [`Step::Done`].
-    pub fn step(&mut self, mon: &Monitor, calls: &mut CallsignTable) -> Step {
+    pub fn step(&mut self, mon: &Monitor<P>, calls: &mut CallsignTable) -> Step {
         if self.row < SEARCH_ROWS {
             self.search_row(mon);
             self.row += 1;
@@ -157,15 +162,15 @@ impl Decoder {
         self.seen[self.seen_count] = payload;
         self.seen_count += 1;
 
-        let freq_bins = (MIN_BIN as f32) + cand.freq_offset as f32 + cand.freq_sub as f32 / FREQ_OSR as f32;
+        let freq_bins = (P::MIN_BIN as f32) + cand.freq_offset as f32 + cand.freq_sub as f32 / FREQ_OSR as f32;
         let time_blocks = cand.time_offset as f32 + cand.time_sub as f32 / TIME_OSR as f32;
         Step::Found(Decoded {
             text,
-            freq_hz: freq_bins / SYMBOL_PERIOD,
+            freq_hz: freq_bins / P::SYMBOL_PERIOD,
             // The transform for a sub-block ends where it does and spans two
             // symbols, so its window is centred one symbol after the symbol
             // it best matches: subtract that symbol.
-            time_s: (time_blocks - 1.0) * SYMBOL_PERIOD,
+            time_s: (time_blocks - 1.0) * P::SYMBOL_PERIOD,
             snr_db: cand.score as f32 * 0.5,
             payload,
         })
@@ -173,14 +178,14 @@ impl Decoder {
 
     /// Scores every frequency at one time offset and sub-step, keeping the
     /// best positions.
-    fn search_row(&mut self, mon: &Monitor) {
+    fn search_row(&mut self, mon: &Monitor<P>) {
         let per_sub = (TIME_OFFSETS.end - TIME_OFFSETS.start) as usize;
         let time_sub = (self.row / (FREQ_OSR * per_sub)) as u8;
         let freq_sub = ((self.row / per_sub) % FREQ_OSR) as u8;
         let time_offset = TIME_OFFSETS.start + (self.row % per_sub) as i16;
 
         let capacity = self.heap.len();
-        for freq_offset in 0..(NUM_BINS - 7) as i16 {
+        for freq_offset in 0..(num_bins::<P>() - (P::TONES - 1)) as i16 {
             let mut cand = Candidate { score: 0, time_offset, freq_offset, time_sub, freq_sub };
             cand.score = sync_score(mon, &cand);
             if cand.score < MIN_SCORE {
@@ -201,15 +206,15 @@ impl Decoder {
     }
 }
 
-impl Default for Decoder {
+impl<P: Protocol> Default for Decoder<P> {
     fn default() -> Self {
         Self::new()
     }
 }
 
 /// Decodes a whole slot in one call. See [`Decoder`] for doing it in pieces.
-pub fn decode(mon: &Monitor, calls: &mut CallsignTable, mut found: impl FnMut(&Decoded)) -> usize {
-    let mut decoder = Decoder::new();
+pub fn decode<P: Protocol>(mon: &Monitor<P>, calls: &mut CallsignTable, mut found: impl FnMut(&Decoded)) -> usize {
+    let mut decoder = Decoder::<P>::new();
     decoder.start();
     let mut count = 0;
     loop {
@@ -225,21 +230,22 @@ pub fn decode(mon: &Monitor, calls: &mut CallsignTable, mut found: impl FnMut(&D
 }
 
 /// Magnitude at a waterfall index, in 0.5 dB steps.
-fn at(mon: &Monitor, index: isize) -> i32 {
-    mon.mag[index as usize] as i32
+fn at<P: Protocol>(mon: &Monitor<P>, index: isize) -> i32 {
+    mon.mag.as_ref()[index as usize] as i32
 }
 
-/// How well the three Costas arrays stand out at a candidate position: the
-/// expected tone against its neighbours in frequency and time, averaged.
-fn sync_score(mon: &Monitor, cand: &Candidate) -> i16 {
-    let base = cand.base();
-    let stride = BLOCK_STRIDE as isize;
+/// How well the sync groups stand out at a candidate position: the expected
+/// tone against its neighbours in frequency and time, averaged.
+fn sync_score<P: Protocol>(mon: &Monitor<P>, cand: &Candidate) -> i16 {
+    let base = cand.base::<P>();
+    let stride = block_stride::<P>() as isize;
     let mut score = 0i32;
     let mut terms = 0i32;
 
-    for group in 0..3 {
-        for (k, &tone) in COSTAS.iter().enumerate() {
-            let block = 36 * group + k;
+    for (group, &start) in P::SYNC_AT.iter().enumerate() {
+        for k in 0..P::SYNC_LEN {
+            let tone = P::sync_tone(group, k) as usize;
+            let block = start + k;
             let block_abs = cand.time_offset as isize + block as isize;
             if block_abs < 0 {
                 continue;
@@ -254,7 +260,7 @@ fn sync_score(mon: &Monitor, cand: &Candidate) -> i16 {
                 score += expected - at(mon, p - 1);
                 terms += 1;
             }
-            if tone < 7 {
+            if tone < P::TONES - 1 {
                 score += expected - at(mon, p + 1);
                 terms += 1;
             }
@@ -262,7 +268,7 @@ fn sync_score(mon: &Monitor, cand: &Candidate) -> i16 {
                 score += expected - at(mon, p - stride);
                 terms += 1;
             }
-            if k + 1 < COSTAS.len() && block_abs + 1 < mon.num_blocks as isize {
+            if k + 1 < P::SYNC_LEN && block_abs + 1 < mon.num_blocks as isize {
                 score += expected - at(mon, p + stride);
                 terms += 1;
             }
@@ -318,7 +324,7 @@ fn sift_up(heap: &mut [Candidate]) {
 }
 
 /// Soft bits, LDPC and CRC for one candidate.
-fn decode_candidate(mon: &Monitor, cand: &Candidate) -> Option<[u8; PAYLOAD_BYTES]> {
+fn decode_candidate<P: Protocol>(mon: &Monitor<P>, cand: &Candidate) -> Option<[u8; PAYLOAD_BYTES]> {
     let mut llr = [0.0f32; LDPC_N];
     extract_likelihood(mon, cand, &mut llr);
     normalize(&mut llr);
@@ -332,36 +338,51 @@ fn decode_candidate(mon: &Monitor, cand: &Candidate) -> Option<[u8; PAYLOAD_BYTE
     for (i, &b) in bits[..LDPC_K].iter().enumerate() {
         a91[i / 8] |= b << (7 - i % 8);
     }
+    // The CRC covers the bits as sent, scrambled or not.
     if crc::extract(&a91) != crc::expected(&a91) {
         return None;
     }
     let mut payload = [0u8; PAYLOAD_BYTES];
-    payload.copy_from_slice(&a91[..PAYLOAD_BYTES]);
+    for (p, (a, x)) in payload.iter_mut().zip(a91.iter().zip(P::SCRAMBLE)) {
+        *p = a ^ x;
+    }
     payload[9] &= 0xF8;
     Some(payload)
 }
 
-/// Log-likelihoods of the 174 codeword bits, three per data symbol. Symbols
-/// outside the collected audio contribute nothing.
-fn extract_likelihood(mon: &Monitor, cand: &Candidate, llr: &mut [f32; LDPC_N]) {
-    let base = cand.base();
-    for k in 0..58 {
-        // Skip the first Costas array, and the second after 29 symbols.
-        let symbol = k + if k < 29 { 7 } else { 14 };
+/// Log-likelihoods of the 174 codeword bits, `BITS_PER_SYMBOL` per data
+/// symbol. Symbols outside the collected audio contribute nothing.
+///
+/// A bit's likelihood is the strongest tone that would make it a one against
+/// the strongest that would make it a zero.
+fn extract_likelihood<P: Protocol>(mon: &Monitor<P>, cand: &Candidate, llr: &mut [f32; LDPC_N]) {
+    let base = cand.base::<P>();
+    let bits = P::BITS_PER_SYMBOL;
+    for k in 0..P::DATA_SYMBOLS {
+        let symbol = P::data_symbol(k);
         let block = cand.time_offset as isize + symbol as isize;
-        let out = &mut llr[3 * k..3 * k + 3];
+        let out = &mut llr[bits * k..bits * k + bits];
         if block < 0 || block >= mon.num_blocks as isize {
             out.fill(0.0);
             continue;
         }
-        let p = base + symbol as isize * BLOCK_STRIDE as isize;
+        let p = base + symbol as isize * block_stride::<P>() as isize;
         let mut s = [0.0f32; 8];
-        for (j, v) in s.iter_mut().enumerate() {
-            *v = at(mon, p + GRAY[j] as isize) as f32 * 0.5 - 120.0;
+        for (j, v) in s[..P::TONES].iter_mut().enumerate() {
+            *v = at(mon, p + P::GRAY[j] as isize) as f32 * 0.5 - 120.0;
         }
-        out[0] = max4(s[4], s[5], s[6], s[7]) - max4(s[0], s[1], s[2], s[3]);
-        out[1] = max4(s[2], s[3], s[6], s[7]) - max4(s[0], s[1], s[4], s[5]);
-        out[2] = max4(s[1], s[3], s[5], s[7]) - max4(s[0], s[2], s[4], s[6]);
+        for (b, o) in out.iter_mut().enumerate() {
+            let shift = bits - 1 - b;
+            let (mut one, mut zero) = (f32::MIN, f32::MIN);
+            for (j, &v) in s[..P::TONES].iter().enumerate() {
+                if (j >> shift) & 1 == 1 {
+                    one = one.max(v);
+                } else {
+                    zero = zero.max(v);
+                }
+            }
+            *o = one - zero;
+        }
     }
 }
 
@@ -381,48 +402,49 @@ fn normalize(llr: &mut [f32; LDPC_N]) {
     }
 }
 
-fn max4(a: f32, b: f32, c: f32, d: f32) -> f32 {
-    a.max(b).max(c.max(d))
-}
-
 #[cfg(test)]
 mod tests {
     extern crate std;
     use std::boxed::Box;
+    use std::vec::Vec;
 
     use super::*;
     use crate::message::tests::{call28, grid, pack_std};
-    use crate::{ldpc, SAMPLE_RATE};
+    use crate::protocol::Ft4;
+    use crate::ldpc;
 
-    /// The 79 tones of a payload: Costas, 29 data symbols, Costas, 29 data
-    /// symbols, Costas.
-    fn tones(payload: &[u8; 10]) -> [u8; 79] {
-        let bits = ldpc::unpack_bits(&ldpc::encode(&crc::append(payload)));
-        let mut tones = [0u8; 79];
-        let mut k = 0;
-        for (i, t) in tones.iter_mut().enumerate() {
-            *t = match i {
-                0..=6 => COSTAS[i],
-                36..=42 => COSTAS[i - 36],
-                72..=78 => COSTAS[i - 72],
-                _ => {
-                    let v = bits[3 * k] << 2 | bits[3 * k + 1] << 1 | bits[3 * k + 2];
-                    k += 1;
-                    GRAY[v as usize]
-                }
-            };
+    /// The tones of a transmission, `None` for the ramps: sync groups where
+    /// the protocol puts them, and the codeword in the gaps.
+    fn tones<P: Protocol>(payload: &[u8; 10]) -> Vec<Option<u8>> {
+        let mut scrambled = *payload;
+        for (p, x) in scrambled.iter_mut().zip(P::SCRAMBLE) {
+            *p ^= x;
+        }
+        scrambled[9] &= 0xF8;
+        let bits = ldpc::unpack_bits(&ldpc::encode(&crc::append(&scrambled)));
+        let mut tones = std::vec![None; P::SYMBOLS];
+        for (group, &start) in P::SYNC_AT.iter().enumerate() {
+            for k in 0..P::SYNC_LEN {
+                tones[start + k] = Some(P::sync_tone(group, k));
+            }
+        }
+        let b = P::BITS_PER_SYMBOL;
+        for k in 0..P::DATA_SYMBOLS {
+            let v = bits[b * k..b * k + b].iter().fold(0usize, |acc, &x| acc << 1 | x as usize);
+            assert!(tones[P::data_symbol(k)].is_none());
+            tones[P::data_symbol(k)] = Some(P::GRAY[v]);
         }
         tones
     }
 
-    /// A slot of audio: the message as continuous-phase 8-FSK starting at
+    /// A slot of audio: the message as continuous-phase FSK starting at
     /// `start_s` on `freq_hz`, in white noise from a fixed-seed generator.
-    fn synthesize(payload: &[u8; 10], freq_hz: f32, start_s: f32, amplitude: f32, noise: f32) -> std::vec::Vec<f32> {
-        let rate = SAMPLE_RATE as f32;
-        let n = (15.0 * rate) as usize;
-        let per_symbol = (SYMBOL_PERIOD * rate) as usize;
+    fn synthesize<P: Protocol>(payload: &[u8; 10], freq_hz: f32, start_s: f32, amplitude: f32, noise: f32) -> Vec<f32> {
+        let rate = P::sample_rate();
+        let n = P::SLOT_MS as usize * P::RATE_NUM as usize / P::RATE_DEN as usize / 1000;
+        let per_symbol = P::BLOCK_SAMPLES;
         let start = (start_s * rate) as usize;
-        let tones = tones(payload);
+        let tones = tones::<P>(payload);
         let mut seed = 0x1234_5678u32;
         let mut uniform = move || {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -433,11 +455,11 @@ mod tests {
         for (i, s) in out.iter_mut().enumerate() {
             // Sum of four uniforms: near enough Gaussian, variance 1/3.
             *s = noise * (uniform() + uniform() + uniform() + uniform());
-            if i >= start && i < start + 79 * per_symbol {
-                let tone = tones[(i - start) / per_symbol] as f32;
+            if i >= start && i < start + P::SYMBOLS * per_symbol {
+                let Some(tone) = tones[(i - start) / per_symbol] else { continue };
                 // Wrapped, or f32 rounding of a large phase drifts the
                 // frequency by several hertz over a slot.
-                phase += 2.0 * core::f32::consts::PI * (freq_hz + tone / SYMBOL_PERIOD) / rate;
+                phase += 2.0 * core::f32::consts::PI * (freq_hz + tone as f32 / P::SYMBOL_PERIOD) / rate;
                 phase %= 2.0 * core::f32::consts::PI;
                 *s += amplitude * libm::sinf(phase);
             }
@@ -445,8 +467,8 @@ mod tests {
         out
     }
 
-    fn decode_audio(audio: &[f32]) -> std::vec::Vec<Decoded> {
-        let mut slot = Box::<Monitor>::new_uninit();
+    fn decode_audio<P: Protocol>(audio: &[f32]) -> Vec<Decoded> {
+        let mut slot = Box::<Monitor<P>>::new_uninit();
         let mon = Monitor::init(&mut slot);
         mon.reset();
         // In uneven pieces, as audio arrives in practice.
@@ -455,43 +477,95 @@ mod tests {
         }
         assert!(mon.is_full());
         let mut calls = CallsignTable::new();
-        let mut found = std::vec::Vec::new();
+        let mut found = Vec::new();
         mon.decode(&mut calls, |d| found.push(d.clone()));
         found
     }
 
-    #[test]
-    fn a_synthesized_cq_decodes_with_its_frequency_and_start() {
+    fn texts(found: &[Decoded]) -> Vec<std::string::String> {
+        let mut texts: Vec<_> = found.iter().map(|d| std::string::String::from(d.text.as_str())).collect();
+        texts.sort();
+        texts
+    }
+
+    fn one_cq_decodes<P: Protocol>(freq_hz: f32, start_s: f32) {
         let payload = pack_std(2, call28("SM0ABC"), 0, grid("JO89"));
-        let audio = synthesize(&payload, 1234.0, 0.5, 0.1, 0.05);
-        let found = decode_audio(&audio);
+        let audio = synthesize::<P>(&payload, freq_hz, start_s, 0.1, 0.05);
+        let found = decode_audio::<P>(&audio);
         assert_eq!(found.len(), 1, "{found:?}");
         let d = &found[0];
         assert_eq!(d.text.as_str(), "CQ SM0ABC JO89");
         assert_eq!(d.payload, payload);
-        // Within one bin (3.125 Hz) and one half-symbol (80 ms).
-        assert!((d.freq_hz - 1234.0).abs() <= 3.2, "{}", d.freq_hz);
-        assert!((d.time_s - 0.5).abs() <= 0.081, "{}", d.time_s);
+        // Within one bin (half a tone spacing) and one half-symbol.
+        let spacing = 1.0 / P::SYMBOL_PERIOD;
+        assert!((d.freq_hz - freq_hz).abs() <= spacing / 2.0 + 0.1, "{}", d.freq_hz);
+        assert!((d.time_s - start_s).abs() <= P::SYMBOL_PERIOD / 2.0 + 0.001, "{}", d.time_s);
     }
 
-    #[test]
-    fn two_overlapping_slots_of_traffic_decode() {
+    /// Two messages in one slot, the second starting `late_s` in.
+    fn overlapping_traffic_decodes<P: Protocol>(late_s: f32) {
         let a = pack_std(2, call28("SM0ABC"), 0, grid("JO89"));
         let b = pack_std(call28("G4ABC"), call28("F5XYZ"), 1, 32_400 + 35 - 12);
-        let mut audio = synthesize(&a, 700.0, 0.3, 0.05, 0.05);
-        let other = synthesize(&b, 2100.0, 1.1, 0.05, 0.0);
+        let mut audio = synthesize::<P>(&a, 700.0, 0.3, 0.05, 0.05);
+        let other = synthesize::<P>(&b, 2100.0, late_s, 0.05, 0.0);
         for (x, y) in audio.iter_mut().zip(other) {
             *x += y;
         }
-        let mut texts: std::vec::Vec<_> = decode_audio(&audio).iter().map(|d| std::string::String::from(d.text.as_str())).collect();
-        texts.sort();
-        assert_eq!(texts, ["CQ SM0ABC JO89", "G4ABC F5XYZ R-12"]);
+        assert_eq!(texts(&decode_audio::<P>(&audio)), ["CQ SM0ABC JO89", "G4ABC F5XYZ R-12"]);
+    }
+
+    fn noise_decodes_nothing<P: Protocol>() {
+        let payload = [0u8; 10];
+        let audio = synthesize::<P>(&payload, 1000.0, 20.0, 0.0, 0.1);
+        assert!(decode_audio::<P>(&audio).is_empty());
     }
 
     #[test]
-    fn noise_alone_decodes_nothing() {
-        let payload = [0u8; 10];
-        let audio = synthesize(&payload, 1000.0, 20.0, 0.0, 0.1);
-        assert!(decode_audio(&audio).is_empty());
+    fn a_synthesized_ft8_cq_decodes_with_its_frequency_and_start() {
+        one_cq_decodes::<Ft8>(1234.0, 0.5);
+    }
+
+    #[test]
+    fn two_overlapping_ft8_messages_decode() {
+        overlapping_traffic_decodes::<Ft8>(1.1);
+    }
+
+    #[test]
+    fn noise_alone_decodes_no_ft8() {
+        noise_decodes_nothing::<Ft8>();
+    }
+
+    #[test]
+    fn a_synthesized_ft4_cq_decodes_with_its_frequency_and_start() {
+        one_cq_decodes::<Ft4>(1234.0, 0.5);
+    }
+
+    #[test]
+    fn ft4_decodes_across_the_band_and_off_its_nominal_start() {
+        for (freq, start) in [(250.0, 0.5), (2900.0, 0.5), (1500.0, 0.1), (1500.0, 0.9)] {
+            one_cq_decodes::<Ft4>(freq, start);
+        }
+    }
+
+    #[test]
+    fn two_overlapping_ft4_messages_decode() {
+        overlapping_traffic_decodes::<Ft4>(0.7);
+    }
+
+    #[test]
+    fn noise_alone_decodes_no_ft4() {
+        noise_decodes_nothing::<Ft4>();
+    }
+
+    /// The tones ft8_lib's `ft4_encode` gives for this message, ramps as 0:
+    /// a check on the scrambling, CRC, code and layout that does not lean on
+    /// this crate's own encoder agreeing with its decoder.
+    #[test]
+    fn ft4_tones_match_ft8_lib() {
+        const REFERENCE: &str = "001321033112330313103200000101033110230102230131213032303210313333223100223030333122133200022033012032010";
+        let payload = pack_std(2, call28("SM0ABC"), 0, grid("JO89"));
+        let ours: std::string::String =
+            tones::<Ft4>(&payload).iter().map(|t| char::from(b'0' + t.unwrap_or(0))).collect();
+        assert_eq!(ours, REFERENCE);
     }
 }
