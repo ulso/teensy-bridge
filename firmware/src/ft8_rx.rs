@@ -115,6 +115,10 @@ const LOG_LEN: usize = 60;
 /// Unix time in milliseconds minus uptime in milliseconds, once known.
 static CLOCK_OFFSET_MS: AtomicI64 = AtomicI64::new(0);
 static CLOCK_SET: AtomicBool = AtomicBool::new(false);
+/// A large jump waits here until the next poll confirms it; `NO_PENDING`
+/// when none waits.
+static PENDING_OFFSET_MS: AtomicI64 = AtomicI64::new(NO_PENDING);
+const NO_PENDING: i64 = i64::MIN;
 
 /// One mode's switch, dial and figures for the page.
 struct Channel {
@@ -269,19 +273,38 @@ pub fn is_enabled() -> bool {
 }
 
 /// Records the browser's clock, in Unix milliseconds.
+///
+/// The time is read when the browser sends the request, so a request held
+/// up on the way (Safari did so for 1.3 s when a tab was hidden or shown)
+/// arrives with an old time. A single large jump is therefore not believed:
+/// the clock moves only when the next poll agrees with it.
 #[inline(never)]
 #[unsafe(link_section = ".xip.ft8")]
 pub fn set_time(unix_ms: u64) {
     let offset = unix_ms as i64 - Instant::now().as_millis() as i64;
-    let previous = CLOCK_OFFSET_MS.swap(offset, Ordering::AcqRel);
-    let was_set = CLOCK_SET.swap(true, Ordering::AcqRel);
-    // Small corrections are the network's jitter and change nothing. A large
-    // one means the slot boundary was in the wrong place.
-    if was_set && (offset - previous).abs() > 500 {
-        defmt::warn!("ft8: clock moved by {=i64} ms", offset - previous);
-        FT8.resync.store(true, Ordering::Release);
-        FT4.resync.store(true, Ordering::Release);
+    if !CLOCK_SET.load(Ordering::Acquire) {
+        CLOCK_OFFSET_MS.store(offset, Ordering::Release);
+        CLOCK_SET.store(true, Ordering::Release);
+        return;
     }
+    let current = CLOCK_OFFSET_MS.load(Ordering::Acquire);
+    // Small corrections are the network's jitter and change nothing.
+    if (offset - current).abs() <= 500 {
+        CLOCK_OFFSET_MS.store(offset, Ordering::Release);
+        PENDING_OFFSET_MS.store(NO_PENDING, Ordering::Release);
+        return;
+    }
+    let pending = PENDING_OFFSET_MS.swap(offset, Ordering::AcqRel);
+    if pending == NO_PENDING || (offset - pending).abs() > 500 {
+        defmt::info!("ft8: clock sample {=i64} ms off, waiting for the next", offset - current);
+        return;
+    }
+    // Two polls in a row agree: the slot boundary was in the wrong place.
+    PENDING_OFFSET_MS.store(NO_PENDING, Ordering::Release);
+    CLOCK_OFFSET_MS.store(offset, Ordering::Release);
+    defmt::warn!("ft8: clock moved by {=i64} ms", offset - current);
+    FT8.resync.store(true, Ordering::Release);
+    FT4.resync.store(true, Ordering::Release);
 }
 
 fn utc_ms(now: Instant) -> Option<u64> {
