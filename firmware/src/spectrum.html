@@ -614,6 +614,9 @@ function connect() {
   };
 
   ws.onmessage = ev => {
+    // Text is the answer to an FT8 poll, binary is a spectrum frame. Only the
+    // spectrum counts as a sign of life: it is what the watchdog looks for.
+    if (typeof ev.data === 'string') { showFt8Status(JSON.parse(ev.data)); return; }
     lastFrame = Date.now();
     const view = new DataView(ev.data);
     const centre = view.getUint32(0, true);
@@ -676,7 +679,8 @@ setInterval(() => {
 
 // A tab nobody can see gets no spectrum: with the display off Safari throttles
 // hidden pages so hard that frames stall for minutes and the watchdog above
-// reconnected every 240 s all night. The FT8 list keeps polling; while audio
+// reconnected every 240 s all night. The FT8 list keeps polling, but slowly;
+// see pollFt8. While audio
 // plays the spectrum socket stays, since the audio settings go over it too.
 let paused = false;
 
@@ -1226,10 +1230,31 @@ function showFt8(list) {
   while (at) { const next = at.nextSibling; at.remove(); at = next; }
 }
 
+// Asked for over the spectrum socket when there is one. As a request of its own
+// this was a new TCP connection every two seconds, and twice Safari stopped
+// getting any through until it was restarted -- perhaps because of it. Without
+// the socket -- the tab hidden, or reconnecting -- one request a minute is enough
+// to keep the board's clock right.
+const FT8_SLOW_MS = 60000;
+let ft8Asked = 0;
 async function pollFt8() {
-  let d;
   // The board has no clock of its own: every poll carries this one.
-  try { d = await (await fetch('/api/ft8?now=' + Date.now())).json(); } catch { return; }
+  if (socket && socket.readyState === WebSocket.OPEN) {
+    ft8Asked = Date.now();
+    socket.send('n' + ft8Asked);
+    return;
+  }
+  if (Date.now() - ft8Asked < FT8_SLOW_MS) return;
+  ft8Asked = Date.now();
+  try {
+    const r = await fetch('/api/ft8?now=' + ft8Asked, { signal: AbortSignal.timeout(10000) });
+    showFt8Status(await r.json());
+  } catch { }
+}
+
+function showFt8Status(d) {
+  // An answer can arrive just after FT8 was switched off.
+  if (!ft8On) return;
   el('ft8state').textContent = d.state;
   el('ft8slots').textContent = d.slots;
   el('ft8found').textContent = d.found;

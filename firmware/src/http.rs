@@ -413,6 +413,11 @@ async fn write_status(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp
 
 /// Computes the `Sec-WebSocket-Accept` value: SHA-1 of the client key plus the
 /// protocol's fixed GUID, base64 encoded.
+///
+/// In flash with the hash beneath it: it runs once per WebSocket opened, and
+/// instruction memory is full.
+#[inline(never)]
+#[unsafe(link_section = ".xip.http")]
 fn websocket_accept(key: &str, out: &mut [u8; 28]) {
     const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     let mut input = heapless::Vec::<u8, 96>::new();
@@ -422,6 +427,8 @@ fn websocket_accept(key: &str, out: &mut [u8; 28]) {
     base64_20(&digest, out);
 }
 
+#[inline(never)]
+#[unsafe(link_section = ".xip.http")]
 fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
     let bit_len = (data.len() as u64) * 8;
@@ -456,6 +463,8 @@ fn sha1(data: &[u8]) -> [u8; 20] {
     out
 }
 
+#[inline(never)]
+#[unsafe(link_section = ".xip.http")]
 fn sha1_block(block: &[u8; 64], h: &mut [u32; 5]) {
     let mut w = [0u32; 80];
     for i in 0..16 {
@@ -493,6 +502,8 @@ fn sha1_block(block: &[u8; 64], h: &mut [u32; 5]) {
 }
 
 /// Base64 of exactly 20 bytes, which is 28 characters with one pad.
+#[inline(never)]
+#[unsafe(link_section = ".xip.http")]
 fn base64_20(input: &[u8; 20], out: &mut [u8; 28]) {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut o = 0;
@@ -523,13 +534,6 @@ async fn stream_spectrum(
     upgrade(socket, accept).await?;
     defmt::info!("http: spectrum client connected");
 
-    let mut frame = spectrum_feed::Frame {
-        sequence: 0,
-        center_hz: 0,
-        sample_rate_hz: 0,
-        inverted: false,
-        bins: [0; spectrum::FFT_LEN],
-    };
     let mut seen = u32::MAX;
     let mut inbox = [0u8; 128];
 
@@ -542,50 +546,89 @@ async fn stream_spectrum(
             break;
         }
 
-        // Either a new frame to send, or a command from the client. Racing the
-        // two means a retune is acted on immediately rather than waiting for
-        // the next frame boundary.
-        let event = embassy_futures::select::select3(
-            spectrum_feed::next_after(seen, &mut frame),
-            socket.wait_read_ready(),
-            Timer::after(Duration::from_secs(1)),
-        )
-        .await;
-
-        match event {
-            embassy_futures::select::Either3::First(()) => {}
-            embassy_futures::select::Either3::Second(()) => {
-                match read_client_frame(socket, &mut inbox).await {
-                    Ok(true) => continue,
-                    Ok(false) | Err(_) => break,
+        match send_frame_or_hear(socket, &mut seen).await {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(_) => break,
+        }
+        match read_client_frame(socket, &mut inbox).await {
+            Ok(Heard::Command) => {}
+            Ok(Heard::Ft8Poll) => {
+                if send_ft8_list(socket).await.is_err() {
+                    break;
                 }
             }
-            embassy_futures::select::Either3::Third(()) => continue,
-        }
-        seen = frame.sequence;
-
-        // Header: centre frequency, sample rate and a flag, so the page can
-        // label its axes without a second request and stays correct when the
-        // user retunes from an SDR client.
-        let mut header = [0u8; 12];
-        header[0..4].copy_from_slice(&frame.center_hz.to_le_bytes());
-        header[4..8].copy_from_slice(&frame.sample_rate_hz.to_le_bytes());
-        header[8..12].copy_from_slice(&(frame.inverted as u32).to_le_bytes());
-
-        let payload_len = header.len() + frame.bins.len();
-        // Binary frame, unmasked (servers never mask), with a 16-bit length.
-        let ws_header = [0x82u8, 126, (payload_len >> 8) as u8, payload_len as u8];
-
-        if socket.write_all(&ws_header).await.is_err()
-            || socket.write_all(&header).await.is_err()
-            || socket.write_all(&frame.bins).await.is_err()
-        {
-            break;
+            Ok(Heard::Leaving) | Err(_) => break,
         }
     }
 
     defmt::info!("http: spectrum client disconnected");
     Ok(())
+}
+
+/// Sends the next spectrum frame, unless the client speaks first.
+///
+/// Returns `true` when the client has something to say. A function of its own
+/// so that the frame is gone by the time the FT8 list is written: six of these
+/// futures sit in the tightly-coupled memory, and they share the space.
+async fn send_frame_or_hear(
+    socket: &mut TcpSocket<'_>,
+    seen: &mut u32,
+) -> Result<bool, embassy_net::tcp::Error> {
+    let mut frame = spectrum_feed::Frame {
+        sequence: 0,
+        center_hz: 0,
+        sample_rate_hz: 0,
+        inverted: false,
+        bins: [0; spectrum::FFT_LEN],
+    };
+
+    // Either a new frame to send, or a command from the client. Racing the
+    // two means a retune is acted on immediately rather than waiting for the
+    // next frame boundary.
+    let event = embassy_futures::select::select3(
+        spectrum_feed::next_after(*seen, &mut frame),
+        socket.wait_read_ready(),
+        Timer::after(Duration::from_secs(1)),
+    )
+    .await;
+    match event {
+        embassy_futures::select::Either3::First(()) => {}
+        embassy_futures::select::Either3::Second(()) => return Ok(true),
+        embassy_futures::select::Either3::Third(()) => return Ok(false),
+    }
+    *seen = frame.sequence;
+
+    // Header: centre frequency, sample rate and a flag, so the page can label
+    // its axes without a second request and stays correct when the user
+    // retunes from an SDR client.
+    let mut header = [0u8; 12];
+    header[0..4].copy_from_slice(&frame.center_hz.to_le_bytes());
+    header[4..8].copy_from_slice(&frame.sample_rate_hz.to_le_bytes());
+    header[8..12].copy_from_slice(&(frame.inverted as u32).to_le_bytes());
+
+    let payload_len = header.len() + frame.bins.len();
+    // Binary frame, unmasked (servers never mask), with a 16-bit length.
+    let ws_header = [0x82u8, 126, (payload_len >> 8) as u8, payload_len as u8];
+
+    socket.write_all(&ws_header).await?;
+    socket.write_all(&header).await?;
+    socket.write_all(&frame.bins).await?;
+    Ok(false)
+}
+
+/// Answers an FT8 poll with the same JSON as `/api/ft8`, as a text frame.
+///
+/// The spectrum frames beside it are binary, which is how the page tells them
+/// apart.
+async fn send_ft8_list(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error> {
+    let mut body = heapless::String::<4096>::new();
+    crate::ft8_rx::to_json(&mut body).await;
+    // The 16-bit length form is only for 126 bytes and up; the figures alone
+    // are several hundred.
+    let len = body.len();
+    socket.write_all(&[0x81, 126, (len >> 8) as u8, len as u8]).await?;
+    socket.write_all(body.as_bytes()).await
 }
 
 /// Streams demodulated audio until the client leaves.
@@ -624,8 +667,9 @@ async fn stream_audio(
             embassy_futures::select::Either3::First(block) => block,
             embassy_futures::select::Either3::Second(()) => {
                 match read_client_frame(socket, &mut inbox).await {
-                    Ok(true) => continue,
-                    Ok(false) | Err(_) => break Ok(()),
+                    // The FT8 list goes with the spectrum, not here.
+                    Ok(Heard::Command | Heard::Ft8Poll) => continue,
+                    Ok(Heard::Leaving) | Err(_) => break Ok(()),
                 }
             }
             embassy_futures::select::Either3::Third(()) => continue,
@@ -685,9 +729,17 @@ async fn upgrade(
     socket.write_all(b"\r\n\r\n").await
 }
 
+/// What a frame from the client amounted to.
+enum Heard {
+    /// Dealt with; nothing to send.
+    Command,
+    /// The page wants the FT8 list.
+    Ft8Poll,
+    /// The client has gone away.
+    Leaving,
+}
+
 /// Reads and acts on one frame from the client.
-///
-/// Returns `false` when the client has gone away.
 ///
 /// Client frames are always masked -- the protocol requires it, to stop a
 /// hostile page from steering intermediaries into misreading the stream as
@@ -695,10 +747,10 @@ async fn upgrade(
 async fn read_client_frame(
     socket: &mut TcpSocket<'_>,
     buf: &mut [u8; 128],
-) -> Result<bool, embassy_net::tcp::Error> {
+) -> Result<Heard, embassy_net::tcp::Error> {
     let mut header = [0u8; 2];
     if !read_exact(socket, &mut header).await? {
-        return Ok(false);
+        return Ok(Heard::Leaving);
     }
 
     let opcode = header[0] & 0x0f;
@@ -708,25 +760,25 @@ async fn read_client_frame(
     if len == 126 {
         let mut extended = [0u8; 2];
         if !read_exact(socket, &mut extended).await? {
-            return Ok(false);
+            return Ok(Heard::Leaving);
         }
         len = u16::from_be_bytes(extended) as usize;
     } else if len == 127 {
         // A command this large is not something this server sends or expects,
         // and reading it would need a buffer it does not have.
-        return Ok(false);
+        return Ok(Heard::Leaving);
     }
 
     let mut mask = [0u8; 4];
     if masked && !read_exact(socket, &mut mask).await? {
-        return Ok(false);
+        return Ok(Heard::Leaving);
     }
 
     if len > buf.len() {
-        return Ok(false);
+        return Ok(Heard::Leaving);
     }
     if !read_exact(socket, &mut buf[..len]).await? {
-        return Ok(false);
+        return Ok(Heard::Leaving);
     }
     if masked {
         for (i, byte) in buf[..len].iter_mut().enumerate() {
@@ -736,7 +788,7 @@ async fn read_client_frame(
 
     match opcode {
         // Close.
-        0x8 => return Ok(false),
+        0x8 => return Ok(Heard::Leaving),
         // Ping: answer with a pong carrying the same payload, or browsers
         // eventually decide the connection is dead.
         0x9 => {
@@ -745,17 +797,16 @@ async fn read_client_frame(
             socket.write_all(&buf[..len]).await?;
         }
         // Text: a command.
-        0x1 => handle_command(&buf[..len]),
+        0x1 => {
+            if handle_command(&buf[..len]) {
+                return Ok(Heard::Ft8Poll);
+            }
+        }
         _ => {}
     }
-    Ok(true)
+    Ok(Heard::Command)
 }
 
-/// Parses one command.
-///
-/// Deliberately a tiny text format rather than JSON: the only thing a browser
-/// needs to send is a frequency, and a JSON parser would be more code than the
-/// feature.
 /// Whether the attached radio can reach a frequency.
 ///
 /// A FUNcube Dongle Pro+ has a real hole between its two ranges: it covers up
@@ -777,15 +828,38 @@ fn tuner_covers(hz: u32) -> bool {
 const RTL_LOWEST_HZ: u32 = 500_000;
 const RTL_HIGHEST_HZ: u32 = 1_766_000_000;
 
+/// Acts on one text frame. Returns `true` when it asks for the FT8 list.
+///
+/// Deliberately a tiny text format rather than JSON: the only thing a browser
+/// needs to send is a number, and a JSON parser would be more code than the
+/// feature.
+///
 /// Runs from flash rather than instruction memory, which is full: a command
-/// arrives when someone clicks, a few times a minute at most.
+/// arrives when someone clicks, or once every two seconds while FT8 is on.
 #[inline(never)]
 #[unsafe(link_section = ".xip.http")]
-fn handle_command(payload: &[u8]) {
+fn handle_command(payload: &[u8]) -> bool {
     let Ok(text) = core::str::from_utf8(payload) else {
-        return;
+        return false;
     };
     let text = text.trim();
+    if let Some(value) = text.strip_prefix('n') {
+        // The FT8 list, asked for with the page's clock in Unix milliseconds
+        // -- `/api/ft8?now=` over the socket that is already open. A request
+        // of its own every two seconds was 1800 new TCP connections an hour.
+        if let Ok(ms) = value.trim().parse::<u64>() {
+            crate::ft8_rx::set_time(ms);
+        }
+        return true;
+    }
+    run_command(text);
+    false
+}
+
+/// The commands that want no answer.
+#[inline(never)]
+#[unsafe(link_section = ".xip.http")]
+fn run_command(text: &str) {
     if let Some(value) = text.strip_prefix('v') {
         // Vessels: AIS on or off. Like ADS-B, tuning is left to the caller so
         // the channels can be watched before decoding is switched on.
