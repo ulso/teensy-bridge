@@ -4,7 +4,10 @@
 //! `teensy-bridge.local` with its services discoverable, without configuring
 //! anything on the host.
 
+use core::future::Future;
 use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use core::pin::{pin, Pin};
+use core::task::{Context, Poll};
 
 use edge_mdns::buf::VecBufAccess;
 use edge_mdns::domain::base::Ttl;
@@ -76,9 +79,13 @@ pub async fn dhcp_server(stack: Stack<'static>) -> ! {
         {
             Ok(mut socket) => {
                 defmt::info!("DHCP server listening, offering {}", defmt::Debug2Format(&HOST_IP));
-                if let Err(e) =
-                    edge_dhcp::io::server::run(&mut server, &options, &mut socket, &mut buf).await
-                {
+                let serving = pin!(edge_dhcp::io::server::run(
+                    &mut server,
+                    &options,
+                    &mut socket,
+                    &mut buf
+                ));
+                if let Err(e) = FromFlash(serving).await {
                     defmt::warn!("DHCP server stopped: {}", defmt::Debug2Format(&e));
                 }
             }
@@ -89,6 +96,23 @@ pub async fn dhcp_server(stack: Stack<'static>) -> ! {
 
         // The link is probably down. Back off rather than spinning on bind.
         Timer::after(Duration::from_secs(1)).await;
+    }
+}
+
+/// Polls a future from flash instead of instruction memory.
+///
+/// An async function cannot be placed in a section, but its body is inlined
+/// into the one place that polls it, and that can. For services as idle as
+/// DHCP, which is spoken when the cable goes in: instruction memory is full.
+struct FromFlash<'a, F>(Pin<&'a mut F>);
+
+impl<F: Future> Future for FromFlash<'_, F> {
+    type Output = F::Output;
+
+    #[inline(never)]
+    #[unsafe(link_section = ".xip.services")]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        self.0.as_mut().poll(cx)
     }
 }
 
@@ -200,6 +224,16 @@ pub async fn mdns_responder(stack: Stack<'static>, seed: u64) -> ! {
     }
 }
 
+/// How long a querier may remember that a service exists: the PTR records that
+/// list it, and its TXT. RFC 6762 section 10 asks for 75 minutes for records
+/// that do not carry a host's name or address.
+///
+/// With the host's 60 seconds here, macOS had to refresh the listing every
+/// minute. When a few refreshes were lost it dropped the board and backed off
+/// for up to an hour, so the board was missing from every browser on the Mac
+/// while its name still resolved.
+const SERVICE_TTL: Ttl = Ttl::from_secs(4500);
+
 /// Answers for the services this bridge currently offers.
 ///
 /// `_rtl_tcp._tcp` is always advertised; `_usbserial._tcp` only while a
@@ -233,12 +267,32 @@ impl edge_mdns::HostAnswers for BridgeAnswers<'_> {
         F: FnMut(edge_mdns::HostAnswer) -> Result<(), E>,
         E: From<edge_mdns::MdnsError>,
     {
-        self.rtl_tcp.visit(&mut f)?;
-        self.http.visit(&mut f)?;
+        // edge-mdns gives every record its host's lifetime, but the records that
+        // list a service want a far longer one -- see `SERVICE_TTL`.
+        //
+        // Both visitors are passed on as trait objects: the library builds its
+        // answers in a generic function, and a copy of it for each visitor is
+        // instruction memory this firmware does not have.
+        let f: &mut dyn FnMut(edge_mdns::HostAnswer) -> Result<(), E> = &mut f;
+        let mut lasting = |mut answer: edge_mdns::HostAnswer| {
+            use edge_mdns::{domain::rdata::AllRecordData, RecordDataChain};
+            if matches!(
+                answer.data(),
+                RecordDataChain::This(_) | RecordDataChain::Next(AllRecordData::Ptr(_))
+            ) {
+                answer.set_ttl(SERVICE_TTL);
+            }
+            f(answer)
+        };
+        let lasting: &mut dyn FnMut(edge_mdns::HostAnswer) -> Result<(), E> = &mut lasting;
+        self.rtl_tcp.visit(&mut *lasting)?;
+        self.http.visit(&mut *lasting)?;
+        // Not this one: it comes and goes with the device behind it, and
+        // should be forgotten soon after that is unplugged.
         if crate::usb_host::serial_available() {
-            self.usbserial.visit(&mut f)?;
+            self.usbserial.visit(&mut *f)?;
         }
-        self.visit_nsec(&mut f)
+        self.visit_nsec(f)
     }
 }
 
