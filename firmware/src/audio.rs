@@ -22,6 +22,7 @@ use demod::{
 };
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
 
 /// Samples per block.
 pub const BLOCK: usize = 480;
@@ -102,7 +103,103 @@ pub fn listener_left() {
 }
 
 pub fn is_listening() -> bool {
-    LISTENERS.load(Ordering::Acquire) > 0
+    LISTENERS.load(Ordering::Acquire) > 0 || TAP.on.load(Ordering::Acquire)
+}
+
+/// Samples the tap holds: 21 ms, which is twice the longest the sample loop
+/// keeps the server waiting.
+const TAP_LEN: usize = 1024;
+
+/// A second way out for the audio, for the TCI server.
+///
+/// Its own, because the web page's queue has one reader: two would get every
+/// other block each. And unscaled floating point, because the page's 16-bit
+/// samples are scaled for the ear -- the noise of a quiet band is less than
+/// one step of them, and the weak signals in it would be rounded away.
+///
+/// One channel, a ring with one writer and one reader.
+struct Tap {
+    on: AtomicBool,
+    rate_hz: AtomicU32,
+    /// Where each has got to in the ring. One place is always left empty, so
+    /// that equal means there is nothing to read.
+    write_at: AtomicU32,
+    read_at: AtomicU32,
+    lost: AtomicU32,
+    ready: Signal<CriticalSectionRawMutex, ()>,
+}
+
+/// The tap's samples. In OCRAM, where a read is slow, because there are few.
+#[repr(C, align(32))]
+struct TapRing(core::cell::UnsafeCell<core::mem::MaybeUninit<[f32; TAP_LEN]>>);
+
+#[unsafe(link_section = ".uninit")]
+static TAP_RING: TapRing = TapRing(core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()));
+
+// SAFETY: a sample is touched by the writer before `write_at` passes it and by
+// the reader after, and there is one of each -- see `tap_read`.
+unsafe impl Sync for TapRing {}
+
+static TAP: Tap = Tap {
+    on: AtomicBool::new(false),
+    rate_hz: AtomicU32::new(0),
+    write_at: AtomicU32::new(0),
+    read_at: AtomicU32::new(0),
+    lost: AtomicU32::new(0),
+    ready: Signal::new(),
+};
+
+/// Opens or closes the tap. The chain runs while it is open.
+///
+/// For the TCI task only, which is its one reader.
+pub fn tap(on: bool) {
+    if on {
+        TAP.read_at.store(TAP.write_at.load(Ordering::Acquire), Ordering::Release);
+        TAP.lost.store(0, Ordering::Relaxed);
+    }
+    TAP.on.store(on, Ordering::Release);
+    DIRTY.store(true, Ordering::Release);
+}
+
+/// Waits until there may be something to read. Safe to abandon.
+pub async fn tap_ready() {
+    TAP.ready.wait().await
+}
+
+/// Fills `out` from the tap if it holds that much, and gives the rate.
+///
+/// For the TCI task only, like [`tap`].
+pub fn tap_read(out: &mut [f32]) -> Option<u32> {
+    let mut at = TAP.read_at.load(Ordering::Relaxed) as usize;
+    let end = TAP.write_at.load(Ordering::Acquire) as usize;
+    if (end + TAP_LEN - at) % TAP_LEN < out.len() {
+        return None;
+    }
+    for sample in out.iter_mut() {
+        // SAFETY: before `write_at`, so the writer is done with it.
+        *sample = unsafe { *(TAP_RING.0.get() as *const f32).add(at) };
+        at = (at + 1) % TAP_LEN;
+    }
+    TAP.read_at.store(at as u32, Ordering::Release);
+    Some(TAP.rate_hz.load(Ordering::Relaxed))
+}
+
+/// Samples dropped because the reader fell behind, since last asked.
+pub fn tap_lost() -> u32 {
+    TAP.lost.swap(0, Ordering::Relaxed)
+}
+
+/// One sample into the tap. Dropped when it is full, as with [`BLOCKS`].
+fn tap_write(sample: f32) {
+    let at = TAP.write_at.load(Ordering::Relaxed) as usize;
+    let next = (at + 1) % TAP_LEN;
+    if next == TAP.read_at.load(Ordering::Acquire) as usize {
+        TAP.lost.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    // SAFETY: not before `read_at`, so the reader is done with it.
+    unsafe { *(TAP_RING.0.get() as *mut f32).add(at) = sample };
+    TAP.write_at.store(next as u32, Ordering::Release);
 }
 
 pub fn set_stereo(on: bool) {
@@ -264,6 +361,11 @@ impl Chain {
     /// The decimation is split as evenly as the factors allow. All of it in
     /// one stage would need a very long filter; too little in the first leaves
     /// the second running at a high rate, which is where the cost is.
+    ///
+    /// From flash: it runs when someone changes something, and instruction
+    /// memory is full.
+    #[inline(never)]
+    #[unsafe(link_section = ".xip.audio")]
     pub fn reconfigure(&mut self, input_rate: u32) {
         self.input_rate = input_rate;
         self.mode = mode();
@@ -398,6 +500,7 @@ impl Chain {
         let dc = self.dc.offset();
         let mut sum = demod::C32::default();
 
+        let tapped = TAP.on.load(Ordering::Acquire);
         let lower = self.mode.is_lower();
         for pair in iq.chunks_exact(stride) {
             // Conjugated for the lower sideband, which mirrors the spectrum
@@ -439,7 +542,9 @@ impl Chain {
             let discriminated = match self.mode {
                 Mode::Am => self.am.demodulate(second),
                 Mode::Nfm | Mode::Wfm => self.fm.demodulate(second),
-                Mode::Usb | Mode::Lsb | Mode::Cw => self.ssb.demodulate(second),
+                Mode::Usb | Mode::Lsb | Mode::Cw | Mode::Digu | Mode::Digl => {
+                    self.ssb.demodulate(second)
+                }
             };
             // Narrow FM only. Broadcast FM is a continuous carrier that never
             // wants gating, and the measurement has no meaning for AM or
@@ -490,6 +595,10 @@ impl Chain {
                 right = 0.0;
             }
 
+            if tapped {
+                tap_write((left + right) * 0.5);
+            }
+
             // Clipped rather than wrapped: a loud signal should distort, not
             // invert, which is the difference between "too loud" and "broken".
             let gain = self.mode.gain();
@@ -517,6 +626,10 @@ impl Chain {
             }
         }
         self.dc.track(sum, iq.len() / stride);
+        if tapped {
+            TAP.rate_hz.store(self.output_rate, Ordering::Relaxed);
+            TAP.ready.signal(());
+        }
     }
 }
 

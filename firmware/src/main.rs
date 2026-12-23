@@ -252,6 +252,7 @@ mod rtl_tcp;
 mod rtlsdr;
 mod spectrum_feed;
 mod stack;
+mod tci;
 mod watchdog;
 mod serial_bridge;
 mod serial_cmd;
@@ -386,6 +387,7 @@ fn main() -> ! {
         for _ in 0..http::LISTENERS {
             spawner.spawn(http::run(stack).unwrap());
         }
+        spawner.spawn(tci::run(stack).unwrap());
         spawner.spawn(serial_cmd::run().unwrap());
         spawner.spawn(watchdog_feed().unwrap());
     })

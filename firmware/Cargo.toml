@@ -47,6 +47,7 @@ fcd = { path = "../crates/fcd" }
 adsb = { path = "../crates/adsb" }
 ais = { path = "../crates/ais" }
 ft8 = { path = "../crates/ft8", features = ["xip"] }
+tci = { path = "../crates/tci", features = ["xip"] }
 microfft = { version = "0.6", default-features = false, features = ["size-1024"] }
 
 defmt.workspace = true

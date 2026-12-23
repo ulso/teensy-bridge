@@ -1257,6 +1257,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tci"
+version = "0.1.0"
+
+[[package]]
 name = "teensy-bridge"
 version = "0.1.0"
 dependencies = [
@@ -1294,6 +1298,7 @@ dependencies = [
  "rtl2832",
  "spectrum",
  "static_cell",
+ "tci",
  "teensy4-bsp",
 ]
 

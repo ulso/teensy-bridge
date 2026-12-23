@@ -104,6 +104,9 @@ static WAITING: BlockingMutex<
 
 /// The sequence number of the frame in [`LATEST`].
 static SEQUENCE: AtomicU32 = AtomicU32::new(0);
+/// What that frame says of the radio, for those who want nothing else of it.
+static CENTRE_HZ: AtomicU32 = AtomicU32::new(0);
+static RATE_HZ: AtomicU32 = AtomicU32::new(0);
 
 /// Computes a frame from raw I/Q and publishes it.
 ///
@@ -168,8 +171,16 @@ async fn publish_inner(
     frame.inverted = inverted;
     drop(frame);
 
+    CENTRE_HZ.store(center_hz, Ordering::Relaxed);
+    RATE_HZ.store(sample_rate_hz, Ordering::Relaxed);
     SEQUENCE.store(next, Ordering::Relaxed);
     WAITING.lock(|w| w.borrow_mut().wake());
+}
+
+/// The radio's centre and sample rate as of the last frame, once there is one.
+pub fn tuned() -> Option<(u32, u32)> {
+    let rate = RATE_HZ.load(Ordering::Relaxed);
+    (rate != 0).then(|| (CENTRE_HZ.load(Ordering::Relaxed), rate))
 }
 
 /// Copies the most recent frame.

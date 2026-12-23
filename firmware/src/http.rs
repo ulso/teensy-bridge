@@ -28,6 +28,7 @@ const CAPABILITIES: &str = concat!(
     r#""interfaces":["usb-host","usb-serial","rtl-sdr","spectrum"],"#,
     r#""usbSerial":{"protocol":"RAW","port":7000,"service":"_usbserial._tcp"},"#,
     r#""rtlTcp":{"protocol":"RTL-TCP","port":1234,"service":"_rtl_tcp._tcp"},"#,
+    r#""tci":{"protocol":"TCI","port":40001,"receiveOnly":true},"#,
     r#""spectrum":{"websocket":"/spectrum","bins":1024,"format":"u8-db"},"#,
     r#""audio":{"websocket":"/audio","format":"PCM_S16LE","channels":2,"modes":["nfm","wfm","am","usb","lsb","cw"]},"#,
     r#""adsb":{"api":"/api/aircraft","frequencyHz":1090000000},"#,
@@ -288,7 +289,7 @@ fn request_target(request: &str) -> Option<&str> {
 
 /// Case-insensitive header lookup. Header names are not case-sensitive and
 /// browsers do not agree on capitalisation.
-fn header_value<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn header_value<'a>(request: &'a str, name: &str) -> Option<&'a str> {
     for line in request.split("\r\n").skip(1) {
         let (key, value) = line.split_once(':')?;
         if key.trim().len() == name.len() && key.trim().eq_ignore_ascii_case(name) {
@@ -432,7 +433,7 @@ async fn write_status(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp
 /// instruction memory is full.
 #[inline(never)]
 #[unsafe(link_section = ".xip.http")]
-fn websocket_accept(key: &str, out: &mut [u8; 28]) {
+pub(crate) fn websocket_accept(key: &str, out: &mut [u8; 28]) {
     const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     let mut input = heapless::Vec::<u8, 96>::new();
     let _ = input.extend_from_slice(key.as_bytes());
@@ -732,7 +733,7 @@ async fn stream_audio(
     result
 }
 
-async fn upgrade(
+pub(crate) async fn upgrade(
     socket: &mut TcpSocket<'_>,
     accept: &[u8; 28],
 ) -> Result<(), embassy_net::tcp::Error> {
@@ -827,7 +828,7 @@ async fn read_client_frame(
 /// to 240 MHz and picks up again at 420. Tuning into the gap gives a receiver
 /// that reports success and hears nothing, which is a worse failure than a
 /// refusal.
-fn tuner_covers(hz: u32) -> bool {
+pub(crate) fn tuner_covers(hz: u32) -> bool {
     if crate::funcube::is_ready() {
         return crate::funcube::COVERAGE
             .iter()
@@ -1024,7 +1025,7 @@ fn run_command(text: &str) {
     }
 }
 
-async fn read_exact(
+pub(crate) async fn read_exact(
     socket: &mut TcpSocket<'_>,
     mut out: &mut [u8],
 ) -> Result<bool, embassy_net::tcp::Error> {

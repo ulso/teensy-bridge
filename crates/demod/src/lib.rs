@@ -1016,6 +1016,10 @@ pub enum Mode {
     Usb,
     Lsb,
     Cw,
+    /// The sidebands as digital-mode programs want them: wide enough for the
+    /// signals they place above what speech needs.
+    Digu,
+    Digl,
 }
 
 impl Mode {
@@ -1027,6 +1031,8 @@ impl Mode {
             "usb" => Mode::Usb,
             "lsb" => Mode::Lsb,
             "cw" => Mode::Cw,
+            "digu" => Mode::Digu,
+            "digl" => Mode::Digl,
             _ => return None,
         })
     }
@@ -1039,6 +1045,8 @@ impl Mode {
             Mode::Usb => "usb",
             Mode::Lsb => "lsb",
             Mode::Cw => "cw",
+            Mode::Digu => "digu",
+            Mode::Digl => "digl",
         }
     }
 
@@ -1057,6 +1065,8 @@ impl Mode {
             Mode::Usb => 3,
             Mode::Lsb => 4,
             Mode::Cw => 5,
+            Mode::Digu => 6,
+            Mode::Digl => 7,
         }
     }
 
@@ -1067,6 +1077,8 @@ impl Mode {
             3 => Mode::Usb,
             4 => Mode::Lsb,
             5 => Mode::Cw,
+            6 => Mode::Digu,
+            7 => Mode::Digl,
             _ => Mode::Nfm,
         }
     }
@@ -1083,6 +1095,7 @@ impl Mode {
             // Narrow enough to pull one signal out of a crowd, which is why
             // CW works at levels voice cannot.
             Mode::Cw => 800.0,
+            Mode::Digu | Mode::Digl => 4_000.0,
         }
     }
 
@@ -1106,12 +1119,12 @@ impl Mode {
     }
 
     pub fn is_ssb(self) -> bool {
-        matches!(self, Mode::Usb | Mode::Lsb | Mode::Cw)
+        matches!(self, Mode::Usb | Mode::Lsb | Mode::Cw | Mode::Digu | Mode::Digl)
     }
 
     /// Whether the wanted sideband lies below the carrier.
     pub fn is_lower(self) -> bool {
-        matches!(self, Mode::Lsb)
+        matches!(self, Mode::Lsb | Mode::Digl)
     }
 
     pub fn pitch_hz(self) -> f32 {
@@ -1132,7 +1145,7 @@ impl Mode {
             Mode::Wfm => 5_000.0,
             Mode::Nfm => 8_000.0,
             Mode::Am => 16_000.0,
-            Mode::Usb | Mode::Lsb | Mode::Cw => 20_000.0,
+            Mode::Usb | Mode::Lsb | Mode::Cw | Mode::Digu | Mode::Digl => 20_000.0,
         }
     }
 }
@@ -1410,7 +1423,16 @@ mod tests {
         // The mode travels between tasks as an integer. A variant missing from
         // the reverse mapping silently becomes narrow FM, which presents as a
         // demodulator that ignores the mode selector entirely.
-        for mode in [Mode::Nfm, Mode::Wfm, Mode::Am, Mode::Usb, Mode::Lsb, Mode::Cw] {
+        for mode in [
+            Mode::Nfm,
+            Mode::Wfm,
+            Mode::Am,
+            Mode::Usb,
+            Mode::Lsb,
+            Mode::Cw,
+            Mode::Digu,
+            Mode::Digl,
+        ] {
             assert_eq!(Mode::from_code(mode.code()), mode, "{mode:?} did not round-trip");
             assert_eq!(Mode::from_name(mode.name()), Some(mode), "{mode:?} name");
         }
@@ -1418,7 +1440,16 @@ mod tests {
 
     #[test]
     fn mode_codes_are_distinct() {
-        let modes = [Mode::Nfm, Mode::Wfm, Mode::Am, Mode::Usb, Mode::Lsb, Mode::Cw];
+        let modes = [
+            Mode::Nfm,
+            Mode::Wfm,
+            Mode::Am,
+            Mode::Usb,
+            Mode::Lsb,
+            Mode::Cw,
+            Mode::Digu,
+            Mode::Digl,
+        ];
         for (i, a) in modes.iter().enumerate() {
             for b in &modes[i + 1..] {
                 assert_ne!(a.code(), b.code(), "{a:?} and {b:?} share a code");
