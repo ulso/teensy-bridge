@@ -1175,11 +1175,18 @@ function country(call) {
   const home = parts.find(p => CALL.test(p));
   if (!home) return null;
   const where = parts.length === 2 ? parts.find(p => p !== home) : home;
-  // Russia's call areas tell the parts apart: 2 is Kaliningrad, 8, 9 and 0
-  // are east of the Urals.
-  const ru = /^(?:R|U[A-I])[A-Z]?([0-9])/.exec(where);
-  if (ru) return ru[1] === '2' ? 'Kaliningrad'
-    : '890'.includes(ru[1]) ? 'Asiatic Russia' : 'European Russia';
+  // Russia's call areas tell the parts apart, with the letter after the digit
+  // (as cty.dat has it). 8, 9 and 0 are Asiatic but for Perm (F, G) and Komi
+  // (X); 2 is Kaliningrad with F or K, and with any letter after RA2 or
+  // UA2-UI2. More than one digit is an anniversary, not an area: RT85ZK.
+  const ru = /^(R[A-Z]?|U[A-I]|U(?!5))([0-9]+)([A-Z]?)/.exec(where);
+  if (ru) {
+    const [, prefix, area, letter] = ru;
+    if (area.length > 1) return 'Russia';
+    if (area === '2' && (/^(RA|U[A-I])$/.test(prefix) || /[FK]/.test(letter))) return 'Kaliningrad';
+    if (area === '0' || ('89'.includes(area) && !/[FGX]/.test(letter))) return 'Asiatic Russia';
+    return 'European Russia';
+  }
   for (let n = Math.min(where.length, 4); n > 0; n--) {
     const name = COUNTRY.get(where.slice(0, n));
     if (name) return name;
