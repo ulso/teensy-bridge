@@ -624,7 +624,12 @@ function connect() {
     const inverted = view.getUint32(8, true) !== 0;
     const bins = new Uint8Array(ev.data, 12);
 
+    const wanted = radioCentre();
     lastCentre = centre; lastRate = rate; lastBins = bins;
+    // Switching FT8 on narrows an RTL-SDR's span, and the first tuning was
+    // worked out for the wider one. Only when the answer differs, so that a
+    // radio moved by hand is otherwise left where it was put.
+    if (ft8On && radioCentre() !== wanted) tuneFt8();
     // The pan target is cleared once the hardware reports it, so the display
     // goes back to showing what the radio is actually tuned to.
     if (panPending !== null && Math.abs(centre - panPending) < rate / 1024) {
@@ -1076,6 +1081,16 @@ function ft8Check(hz) {
   if (ft8On && Math.abs(hz - radioCentre()) > FT8_TOLERANCE) setFt8(false);
 }
 
+// Tunes the radio for the chosen band, and says where everything is.
+function tuneFt8() {
+  tune(radioCentre());
+  const mhz = v => (v / 1e6).toFixed(v % 1e3 ? 4 : 3) + ' MHz';
+  el('ft8dial').textContent = `FT8 ${mhz(ft8Dial())}`
+    + (ft4Dial() ? ` · FT4 ${mhz(ft4Dial())}` : ' · no FT4 on this band')
+    + ` · radio at ${mhz(radioCentre())}`;
+  el('dial').textContent = mhz(ft8Dial());
+}
+
 function setFt8(on) {
   ft8On = on;
   el('ft8toggle').classList.toggle('active', on);
@@ -1086,12 +1101,7 @@ function setFt8(on) {
     socket.send(on && ft4Dial() ? '4' + ft4Dial() : '40');
   }
   if (on) {
-    tune(radioCentre());
-    const mhz = v => (v / 1e6).toFixed(v % 1e3 ? 4 : 3) + ' MHz';
-    el('ft8dial').textContent = `FT8 ${mhz(ft8Dial())}`
-      + (ft4Dial() ? ` · FT4 ${mhz(ft4Dial())}` : ' · no FT4 on this band')
-      + ` · radio at ${mhz(radioCentre())}`;
-    el('dial').textContent = mhz(ft8Dial());
+    tuneFt8();
     pollFt8();
     // Already running when only the band was changed.
     if (ft8Timer) clearInterval(ft8Timer);
