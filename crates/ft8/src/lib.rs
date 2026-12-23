@@ -31,6 +31,7 @@
 
 #![no_std]
 
+mod backlog;
 mod crc;
 mod decode;
 mod ldpc;
@@ -39,6 +40,7 @@ mod monitor;
 mod protocol;
 mod tables;
 
+pub use backlog::Backlog;
 pub use decode::{Decoded, Decoder, Step, MAX_CANDIDATES};
 pub use message::{CallsignTable, Text};
 pub use monitor::Monitor;

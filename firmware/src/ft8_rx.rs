@@ -65,7 +65,7 @@ use demod::{FirDecimator, Nco, Ssb, C32};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Instant};
-use ft8::{CallsignTable, Decoder, Ft4, Ft8, Monitor, Protocol, Step, Text};
+use ft8::{Backlog, CallsignTable, Decoder, Ft4, Ft8, Monitor, Protocol, Step, Text};
 use portable_atomic::AtomicI64;
 
 /// The sample rate asked of an RTL-SDR when FT8 is switched on.
@@ -702,6 +702,8 @@ enum Phase {
     Waiting,
     Collecting,
     Decoding,
+    /// Collecting again after a decode, a piece of the backlog at a time.
+    CatchingUp,
 }
 
 /// The receiver, owned by a sample loop: one for each mode.
@@ -772,10 +774,10 @@ impl Receiver {
         let budget = Duration::from_micros(self.credit_us as u64);
         self.credit_us -= if ft4 && (self.ft4_next || !ft8) {
             self.ft4_next = false;
-            self.ft4.decode_some(budget).await
+            self.ft4.work_some(budget).await
         } else {
             self.ft4_next = true;
-            self.ft8.decode_some(budget).await
+            self.ft8.work_some(budget).await
         };
     }
 }
@@ -794,9 +796,9 @@ struct ModeReceiver<P: Mode> {
     slot_ms: u64,
     /// The dial the slot is being heard at.
     dial_hz: u32,
-    /// Audio held during a decode, and where in its slot it begins, in
-    /// samples.
-    backlog_len: usize,
+    /// Audio held during a decode and until it has been caught up with, and
+    /// where in its slot it begins, in samples.
+    backlog: Backlog,
     backlog_at: usize,
     backlog_slot_ms: u64,
     backlog_overflowed: bool,
@@ -812,7 +814,7 @@ impl<P: Mode> ModeReceiver<P> {
             phase: Phase::Waiting,
             slot_ms: 0,
             dial_hz: 0,
-            backlog_len: 0,
+            backlog: Backlog::new(),
             backlog_at: 0,
             backlog_slot_ms: 0,
             backlog_overflowed: false,
@@ -831,7 +833,8 @@ impl<P: Mode> ModeReceiver<P> {
         ((utc % P::SLOT_MS as u64) * P::RATE_NUM as u64 / (P::RATE_DEN as u64 * 1000)) as usize
     }
 
-    /// Takes one buffer. Returns whether a decode is under way.
+    /// Takes one buffer. Returns whether there is more to do with what has
+    /// been taken: a decode, or a backlog to catch up with.
     fn take(
         &mut self,
         iq: &[u8],
@@ -882,7 +885,7 @@ impl<P: Mode> ModeReceiver<P> {
         self.feed(iq, stride, rate, center_hz, utc);
         crate::cycles::FT8.record(started);
 
-        self.phase == Phase::Decoding
+        matches!(self.phase, Phase::Decoding | Phase::CatchingUp)
     }
 
     /// Filters one buffer down to audio and places it: in the waterfall, in
@@ -941,7 +944,7 @@ impl<P: Mode> ModeReceiver<P> {
     /// Abandons the slot in progress.
     fn restart(&mut self) {
         self.phase = Phase::Waiting;
-        self.backlog_len = 0;
+        self.backlog.clear();
         self.backlog_overflowed = false;
     }
 
@@ -967,7 +970,7 @@ impl<P: Mode> ModeReceiver<P> {
                 if into > P::BLOCK_SAMPLES {
                     channel.late_starts.fetch_add(1, Ordering::Relaxed);
                 }
-                pad_to(&mut w.monitor, into);
+                w.monitor.pad_to(into);
                 w.monitor.push(audio);
                 channel.set_state(State::Collecting);
             }
@@ -983,7 +986,7 @@ impl<P: Mode> ModeReceiver<P> {
                 // and was restarted, say. More than a symbol behind is filled
                 // with silence, so everything after stays where it belongs.
                 if into > w.monitor.samples() + P::BLOCK_SAMPLES {
-                    pad_to(&mut w.monitor, into);
+                    w.monitor.pad_to(into);
                 }
                 w.monitor.push(audio);
                 if w.monitor.is_full() {
@@ -994,22 +997,26 @@ impl<P: Mode> ModeReceiver<P> {
                 // The tail of the slot being decoded, which nothing listens
                 // to any more, or a mode with no backlog: its next slot is
                 // joined late once the decode is over.
-                let capacity = w.backlog.as_ref().len();
-                if slot_ms == self.slot_ms || capacity == 0 {
+                let store = w.backlog.as_mut();
+                if slot_ms == self.slot_ms || store.is_empty() {
                     return;
                 }
-                if self.backlog_len == 0 {
+                if self.backlog.is_empty() || slot_ms != self.backlog_slot_ms {
+                    self.backlog.clear();
                     self.backlog_at = into;
                     self.backlog_slot_ms = slot_ms;
                 }
-                let room = capacity - self.backlog_len;
-                let n = audio.len().min(room);
-                w.backlog.as_mut()[self.backlog_len..self.backlog_len + n].copy_from_slice(&audio[..n]);
-                self.backlog_len += n;
-                if n < audio.len() && !self.backlog_overflowed {
+                let dropped = self.backlog.push(store, audio);
+                self.backlog_at += dropped;
+                if dropped > 0 && !self.backlog_overflowed {
                     self.backlog_overflowed = true;
                     channel.overflows.fetch_add(1, Ordering::Relaxed);
                 }
+            }
+            // Behind what is there already. It goes down far faster than it
+            // grows, so there is room.
+            Phase::CatchingUp => {
+                self.backlog.push(w.backlog.as_mut(), audio);
             }
         }
     }
@@ -1022,7 +1029,7 @@ impl<P: Mode> ModeReceiver<P> {
         channel.level.store(mean_level(&w.monitor), Ordering::Relaxed);
         w.decoder.start();
         self.phase = Phase::Decoding;
-        self.backlog_len = 0;
+        self.backlog.clear();
         self.backlog_overflowed = false;
         self.decode_began = Instant::now();
         self.decode_cycles = 0;
@@ -1031,10 +1038,16 @@ impl<P: Mode> ModeReceiver<P> {
         let _ = (crate::cycles::IQ_READ.take(), crate::cycles::FT8.take(), crate::cycles::FT8_YIELD.take());
     }
 
-    /// Runs decoder steps for `budget`, then lets the rest of the board in.
-    /// Returns the microseconds the steps took.
-    async fn decode_some(&mut self, budget: Duration) -> i32 {
+    /// Decodes for `budget`, or catches up by one transform, and then lets the
+    /// rest of the board in. Returns the microseconds the work took.
+    async fn work_some(&mut self, budget: Duration) -> i32 {
         let started = crate::cycles::now();
+        if self.phase == Phase::CatchingUp {
+            self.catch_up();
+            let spent = crate::cycles::now().wrapping_sub(started) as u64;
+            let_others_in().await;
+            return crate::cycles::micros(spent) as i32;
+        }
         let mut heard: heapless::Vec<Entry, 8> = heapless::Vec::new();
         let slot_s = (self.slot_ms / 1000) as u32;
         let done = match self.work.as_mut() {
@@ -1107,21 +1120,36 @@ impl<P: Mode> ModeReceiver<P> {
 
         let Some(w) = self.work.as_mut() else { return };
         w.monitor.reset();
-        if self.backlog_len == 0 {
+        if self.backlog.is_empty() {
             // Finished before the next slot began, or a mode with no backlog.
             self.phase = Phase::Waiting;
             channel.set_state(State::Waiting);
             return;
         }
-        // The next slot began during the decode: its start is in the backlog.
-        // Overflowed or not, what is there is in order from its start, and
-        // anything lost after it is padded over by the next buffer.
+        // The next slot began during the decode, and the latest of it is in
+        // the backlog: all of it, unless the decode took long.
         self.slot_ms = self.backlog_slot_ms;
-        self.phase = Phase::Collecting;
-        pad_to(&mut w.monitor, self.backlog_at);
-        w.monitor.push(&w.backlog.as_ref()[..self.backlog_len]);
-        self.backlog_len = 0;
+        self.phase = Phase::CatchingUp;
+        w.monitor.pad_to(self.backlog_at);
         channel.set_state(State::Collecting);
+    }
+
+    /// Takes from the backlog as much as one transform needs.
+    ///
+    /// All of it at once was eight transforms and thirty milliseconds, twice
+    /// what the queue of samples from a FUNcube holds: every slot decoded cost
+    /// a piece of the audio for everyone else.
+    #[inline(never)]
+    #[unsafe(link_section = ".xip.ft8")]
+    fn catch_up(&mut self) {
+        let Some(w) = self.work.as_mut() else { return };
+        let store = w.backlog.as_ref();
+        let piece = self.backlog.front(store, w.monitor.until_transform());
+        w.monitor.push(piece);
+        self.backlog.pop(store, piece.len());
+        if self.backlog.is_empty() {
+            self.phase = Phase::Collecting;
+        }
     }
 }
 
@@ -1195,15 +1223,6 @@ fn tenths(seconds: f32) -> i8 {
     let x = seconds * 10.0;
     let rounded = if x < 0.0 { x - 0.5 } else { x + 0.5 };
     rounded.clamp(-128.0, 127.0) as i8
-}
-
-/// Pushes silence until the monitor has `samples` samples.
-fn pad_to<P: Protocol>(monitor: &mut Monitor<P>, samples: usize) {
-    const ZEROS: [f32; 256] = [0.0; 256];
-    while monitor.samples() < samples && !monitor.is_full() {
-        let n = (samples - monitor.samples()).min(ZEROS.len());
-        monitor.push(&ZEROS[..n]);
-    }
 }
 
 /// Average waterfall byte, sampled.

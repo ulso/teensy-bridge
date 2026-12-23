@@ -117,6 +117,34 @@ impl<P: Protocol> Monitor<P> {
         }
     }
 
+    /// Samples until the next transform. Pushing no more than this at a time
+    /// does at most one of them, which is most of what a push costs.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
+    pub fn until_transform(&self) -> usize {
+        Self::SUBBLOCK - self.written % Self::SUBBLOCK
+    }
+
+    /// Adds silence until there are `samples` samples in all.
+    ///
+    /// At the start of a slot, where a late start puts most of it, this costs
+    /// next to nothing: silence after nothing but silence has a spectrum that
+    /// is known.
+    #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
+    pub fn pad_to(&mut self, samples: usize) {
+        if self.written == 0 {
+            let whole = (samples / Self::SUBBLOCK).min(P::MAX_BLOCKS * TIME_OSR);
+            // The bottom of the scale. The ring is all zeros already.
+            self.mag.as_mut()[..whole * FREQ_OSR * num_bins::<P>()].fill(0);
+            self.num_blocks = whole / TIME_OSR;
+            self.written = whole * Self::SUBBLOCK;
+        }
+        while self.written < samples && !self.is_full() {
+            const ZEROS: [f32; 256] = [0.0; 256];
+            let n = (samples - self.written).min(ZEROS.len());
+            self.push(&ZEROS[..n]);
+        }
+    }
+
     /// Transforms the `NFFT` samples ending at the current position, which
     /// completes sub-block `index` of the slot.
     #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
@@ -158,5 +186,60 @@ impl<P: Protocol> Monitor<P> {
     #[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
     pub fn decode(&self, calls: &mut CallsignTable, found: impl FnMut(&Decoded)) -> usize {
         decode::decode(self, calls, found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use std::boxed::Box;
+
+    use super::*;
+    use crate::protocol::Ft4;
+
+    /// Silence put in directly against silence transformed, with something
+    /// after it that reaches back into it.
+    fn padding_is_silence<P: Protocol>() {
+        let tone: std::vec::Vec<f32> = (0..3 * P::BLOCK_SAMPLES).map(|i| libm::sinf(i as f32 * 0.4)).collect();
+        for samples in [0, 1, 700, P::BLOCK_SAMPLES / 2, 5 * P::BLOCK_SAMPLES + 77] {
+            let (mut a, mut b) = (Box::new_uninit(), Box::new_uninit());
+            let (a, b) = (Monitor::<P>::init(&mut a), Monitor::<P>::init(&mut b));
+            // Something to be cleared away first.
+            a.push(&tone);
+            a.reset();
+            a.pad_to(samples);
+            b.push(&std::vec![0.0; samples]);
+            assert_eq!(a.samples(), samples);
+            a.push(&tone);
+            b.push(&tone);
+            assert_eq!((a.samples(), a.blocks()), (b.samples(), b.blocks()));
+            assert!(a.waterfall() == b.waterfall(), "{samples}");
+        }
+    }
+
+    #[test]
+    fn padding_is_the_same_as_pushing_silence() {
+        padding_is_silence::<Ft8>();
+        padding_is_silence::<Ft4>();
+    }
+
+    #[test]
+    fn padding_past_the_end_fills_the_slot() {
+        let mut m = Box::new_uninit();
+        let m = Monitor::<Ft4>::init(&mut m);
+        m.pad_to(usize::MAX);
+        assert!(m.is_full());
+    }
+
+    #[test]
+    fn a_push_of_until_transform_does_exactly_one() {
+        let mut m = Box::new_uninit();
+        let m = Monitor::<Ft8>::init(&mut m);
+        m.push(&[0.5; 100]);
+        let n = m.until_transform();
+        m.push(&std::vec![0.5; n - 1]);
+        assert_eq!(m.until_transform(), 1);
+        m.push(&[0.5]);
+        assert_eq!(m.until_transform(), n + 100);
     }
 }
