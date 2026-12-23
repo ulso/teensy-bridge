@@ -616,6 +616,12 @@ impl<'d, D: Driver<'d>> Receiver<'d, D> {
             let datagram_index = u16::from_le_bytes(ndp[8..10].try_into().unwrap()) as usize;
             let datagram_len = u16::from_le_bytes(ndp[10..12].try_into().unwrap()) as usize;
 
+            // Asked for one, in the NTB parameters, and only one is decoded. A
+            // host that sends more loses the rest, which should be seen.
+            if ntb.get(ndp_idx + 12..ndp_idx + 16).is_some_and(|next| next[..2] != [0, 0] && next[2..] != [0, 0]) {
+                log_warn!("ncm: more than one datagram in an NTB, the rest dropped");
+            }
+
             if datagram_index == 0 || datagram_len == 0 {
                 // empty, ignore. This is allowed by the spec, so don't warn.
                 continue;
