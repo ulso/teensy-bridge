@@ -12,11 +12,16 @@
 //!
 //! # Layout
 //!
-//! Each slot is a whole 4 KiB page. That is not just tidiness: a qTD describes
-//! its buffer as a list of page pointers, and a page-aligned buffer of exactly
-//! one page needs no second pointer and can never straddle a boundary. It also
+//! Each slot is a whole 4 KiB page, or an even fraction of one. That is not
+//! just tidiness: a qTD describes its buffer as a list of page pointers, and a
+//! buffer that lies within one page needs no second pointer. It also
 //! guarantees each slot owns its cache lines, so invalidating one slot cannot
 //! discard a neighbour's data.
+//!
+//! A slot holds one transfer, and a transfer ends at a short packet. An
+//! isochronous device sends one packet a frame, so there a slot is a
+//! millisecond however large it is, and small slots buy time: see the `L`
+//! parameter of [`StreamMemory`].
 
 use core::cell::UnsafeCell;
 
@@ -40,42 +45,47 @@ use crate::Error;
 pub const RING_SLOTS: usize = 4;
 
 /// Most slots a ring may have; [`StreamSnapshot`] has room for this many.
-pub const MAX_RING_SLOTS: usize = 8;
+pub const MAX_RING_SLOTS: usize = 16;
 
-/// Bytes per slot. One page -- see the layout note above.
+/// Bytes per slot unless asked otherwise. One page -- see the layout note above.
 pub const SLOT_LEN: usize = 4096;
 
 #[repr(C, align(32))]
 struct AlignedQtd(UnsafeCell<Qtd>);
 
 #[repr(C, align(4096))]
-struct AlignedSlot(UnsafeCell<[u8; SLOT_LEN]>);
+struct Slots<const S: usize, const L: usize>([UnsafeCell<[u8; L]>; S]);
 
 /// Descriptors and buffers for one streaming endpoint.
 ///
+/// `S` slots of `L` bytes. `L` must divide a page, and hold at least one of
+/// the endpoint's packets.
+///
 /// Must be `static`: the controller holds pointers into it.
 #[repr(C)]
-pub struct StreamMemory<const S: usize = RING_SLOTS> {
+pub struct StreamMemory<const S: usize = RING_SLOTS, const L: usize = SLOT_LEN> {
     qtds: [AlignedQtd; S],
-    slots: [AlignedSlot; S],
+    slots: Slots<S, L>,
 }
 
 // SAFETY: a `StreamPipe` owns its `StreamMemory` exclusively; the cells exist
 // because the controller writes into it behind our back.
-unsafe impl<const S: usize> Sync for StreamMemory<S> {}
+unsafe impl<const S: usize, const L: usize> Sync for StreamMemory<S, L> {}
 
-impl<const S: usize> Default for StreamMemory<S> {
+impl<const S: usize, const L: usize> Default for StreamMemory<S, L> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const S: usize> StreamMemory<S> {
+impl<const S: usize, const L: usize> StreamMemory<S, L> {
     pub const fn new() -> Self {
         assert!(S >= 2 && S <= MAX_RING_SLOTS);
+        // Within a page, and a whole number of cache lines.
+        assert!(L >= 32 && L.is_multiple_of(32) && 4096usize.is_multiple_of(L));
         Self {
             qtds: [const { AlignedQtd(UnsafeCell::new(Qtd::new())) }; S],
-            slots: [const { AlignedSlot(UnsafeCell::new([0; SLOT_LEN])) }; S],
+            slots: Slots([const { UnsafeCell::new([0; L]) }; S]),
         }
     }
 
@@ -86,13 +96,13 @@ impl<const S: usize> StreamMemory<S> {
     }
 
     fn slot_ptr(&self, index: usize) -> *mut u8 {
-        self.slots[index].0.get() as *mut u8
+        self.slots.0[index].get() as *mut u8
     }
 }
 
 /// A bulk IN endpoint driven as a continuous stream.
-pub struct StreamPipe<const N: u8, const S: usize = RING_SLOTS> {
-    mem: &'static StreamMemory<S>,
+pub struct StreamPipe<const N: u8, const S: usize = RING_SLOTS, const L: usize = SLOT_LEN> {
+    mem: &'static StreamMemory<S, L>,
     qh: &'static UnsafeCell<Qh>,
     state: RingState<S>,
     running: bool,
@@ -100,7 +110,7 @@ pub struct StreamPipe<const N: u8, const S: usize = RING_SLOTS> {
     delivered: u64,
 }
 
-impl<const N: u8, const S: usize> StreamPipe<N, S> {
+impl<const N: u8, const S: usize, const L: usize> StreamPipe<N, S, L> {
     /// Binds a stream to a queue head that is already linked into the
     /// asynchronous schedule.
     ///
@@ -108,7 +118,7 @@ impl<const N: u8, const S: usize> StreamPipe<N, S> {
     ///
     /// `qh` must be in the schedule and used by nothing else, and `mem` must
     /// live for the controller's lifetime.
-    pub unsafe fn new(mem: &'static StreamMemory<S>, qh: &'static UnsafeCell<Qh>) -> Self {
+    pub unsafe fn new(mem: &'static StreamMemory<S, L>, qh: &'static UnsafeCell<Qh>) -> Self {
         Self {
             mem,
             qh,
@@ -216,7 +226,7 @@ impl<const N: u8, const S: usize> StreamPipe<N, S> {
         let ptr = self.mem.slot_ptr(index);
         // Clean before the controller writes: a dirty line evicted later would
         // land on top of received data.
-        dcache::clean_invalidate(ptr as usize, SLOT_LEN);
+        dcache::clean_invalidate(ptr as usize, L);
 
         let next = self.mem.qtd((index + 1) % S) as *const Qtd;
         let qtd = self.mem.qtd(index);
@@ -225,7 +235,7 @@ impl<const N: u8, const S: usize> StreamPipe<N, S> {
         // that goes quiet mid-ring would stall until the backstop timer.
         //
         // Linked before it is made active -- see `Qtd::prepare_linked`.
-        qtd.prepare_linked(pid::IN, ptr, SLOT_LEN, false, true, next);
+        qtd.prepare_linked(pid::IN, ptr, L, false, true, next);
     }
 
     /// Points a descriptor at its successor, for both the normal and the
@@ -285,14 +295,22 @@ impl<const N: u8, const S: usize> StreamPipe<N, S> {
             return Err(Error::TransferFailed);
         }
 
-        let received = SLOT_LEN - qtd.bytes_remaining();
+        let received = L - qtd.bytes_remaining();
         let copied = received.min(buf.len());
         if copied > 0 {
-            dcache::invalidate(self.mem.slot_ptr(index) as usize, SLOT_LEN);
+            dcache::invalidate(self.mem.slot_ptr(index) as usize, L);
             // SAFETY: bounded by both the slot length and the caller's buffer.
             unsafe {
                 core::ptr::copy_nonoverlapping(self.mem.slot_ptr(index), buf.as_mut_ptr(), copied);
             }
+        }
+
+        // The slot behind this one is the last the controller comes to. Filled,
+        // it has nowhere left to put what the device sends.
+        let last = self.mem.qtd((index + S - 1) % S);
+        last.invalidate();
+        if !last.is_active() {
+            self.state.note_overrun();
         }
 
         self.state.consume();
@@ -314,12 +332,19 @@ impl<const N: u8, const S: usize> StreamPipe<N, S> {
         // The controller stops at the first descriptor it finds unarmed and
         // does not resume by itself, so a ring that ran dry needs a kick.
         if drained {
-            self.state.note_overrun();
             self.restart();
         }
         self.check_halted();
 
         Ok(copied)
+    }
+
+    /// Whether a filled slot is waiting, so that the next [`Self::read`] will
+    /// return at once. For a loop with other work that can wait.
+    pub fn is_waiting(&self) -> bool {
+        let qtd = self.mem.qtd(self.state.head());
+        qtd.invalidate();
+        self.running && !qtd.is_active()
     }
 
     /// Points the queue head back at the ring after it ran dry.

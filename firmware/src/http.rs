@@ -130,6 +130,17 @@ pub async fn run(stack: Stack<'static>) -> ! {
     }
 }
 
+/// Awaits a future whose code is to run from flash: see
+/// [`crate::services::FromFlash`]. One for each of the larger things `serve`
+/// can turn into, which together were most of ten kilobytes of instruction
+/// memory, for work counted in requests and frames a second. All of `serve` at
+/// once is too large for the compiler to inline, and then it stays put.
+macro_rules! from_flash {
+    ($future:expr) => {
+        crate::services::FromFlash(core::pin::pin!($future)).await
+    };
+}
+
 async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error> {
     crate::faultlog::phase(6);
     let mut buf = [0u8; 1024];
@@ -162,7 +173,7 @@ async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error
         if let Some(key) = header_value(request, "sec-websocket-key") {
             let mut accept = [0u8; 28];
             websocket_accept(key, &mut accept);
-            return stream_audio(socket, &accept).await;
+            return from_flash!(stream_audio(socket, &accept));
         }
     }
 
@@ -172,7 +183,7 @@ async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error
         {
             let mut accept = [0u8; 28];
             websocket_accept(key, &mut accept);
-            return stream_spectrum(socket, &accept).await;
+            return from_flash!(stream_spectrum(socket, &accept));
         }
     }
 
@@ -180,7 +191,7 @@ async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error
         "/" | "/index.html" => {
             write_response(socket, "text/html; charset=utf-8", &INDEX_HTML).await
         }
-        "/api/status" => write_status(socket).await,
+        "/api/status" => from_flash!(write_status(socket)),
         "/api/tuner" => {
             use core::fmt::Write as _;
             let mut body = heapless::String::<256>::new();
@@ -204,10 +215,11 @@ async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error
             }
             write_response(socket, "application/json", body.as_bytes()).await
         }
-        _ if target.starts_with("/api/funcube") => funcube_api(socket, target).await,
+        _ if target.starts_with("/api/funcube") => from_flash!(funcube_api(socket, target)),
         "/api/iq" => {
             use core::fmt::Write as _;
             let (packets, rate, shortest, empty) = crate::funcube::stream_stats();
+            let (overruns, longest_us) = crate::funcube::stream_pressure();
             // Audio load as parts per thousand of wall time, over whatever
             // window has elapsed since this was last read.
             let (cycles, window_ms) = crate::cycles::AUDIO.take();
@@ -215,13 +227,15 @@ async fn serve(socket: &mut TcpSocket<'_>) -> Result<(), embassy_net::tcp::Error
             let mut body = heapless::String::<256>::new();
             let _ = write!(
                 body,
-                r#"{{"packets":{},"bytesPerSecond":{},"nominal":768000,"percent":{},"shortest":{},"empty":{},"restarts":{},"audioLoadPermille":{}}}"#,
+                r#"{{"packets":{},"bytesPerSecond":{},"nominal":768000,"percent":{},"shortest":{},"empty":{},"restarts":{},"overruns":{},"longestUs":{},"audioLoadPermille":{}}}"#,
                 packets,
                 rate,
                 rate / 7680,
                 shortest,
                 empty,
                 crate::funcube::stream_restarts(),
+                overruns,
+                longest_us,
                 load
             );
             write_response(socket, "application/json", body.as_bytes()).await

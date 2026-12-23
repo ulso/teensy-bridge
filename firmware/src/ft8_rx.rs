@@ -103,10 +103,18 @@ const AUDIO_CHUNK: usize = 256;
 /// Audio held while an FT8 slot is being decoded: 0.64 s at 12.8 kHz.
 const FT8_BACKLOG: usize = 8192;
 
-/// Decoding time spent after each buffer of samples before letting other
-/// tasks in, shared between the modes decoding at the time. A buffer lasts
-/// 8 ms at 256 kHz, and the sample loop needs a fraction of that.
-const STEP_BUDGET: Duration = Duration::from_millis(3);
+/// The most decoding time spent after a buffer of samples before letting other
+/// tasks in, shared between the modes decoding at the time. An RTL-SDR's
+/// buffer lasts 8 ms at 256 kHz, and the sample loop needs a fraction of that.
+const STEP_BUDGET_US: i32 = 3_000;
+
+/// The share of a buffer's own length that may go to decoding, in tenths.
+///
+/// A FUNcube's buffers last one millisecond, so three milliseconds after each
+/// lost most of the samples that arrived during a decode. What is left over is
+/// for the audio chain, and for the network: with less, a TCI client's audio
+/// stood still for as long as the decode took.
+const DECODE_SHARE_TENTHS: u32 = 6;
 
 /// Messages kept for the page, newest replacing oldest.
 const LOG_LEN: usize = 60;
@@ -515,6 +523,22 @@ unsafe impl Sync for Ft4Area {}
 static FT4_AREA: Ft4Area = Ft4Area(core::cell::UnsafeCell::new(MaybeUninit::uninit()));
 static FT4_CLAIMED: AtomicBool = AtomicBool::new(false);
 
+/// The modes' filters, FT8's and then FT4's, in DTCM.
+///
+/// The work areas are in OCRAM, which has no data cache in front of it on this
+/// board: a read there is tens of cycles, and a filter makes three for every
+/// tap. With the filters in the work areas the two modes took 65% of the
+/// processor between them just listening, and a decode on top of that was more
+/// than there was.
+struct Fronts([core::cell::UnsafeCell<MaybeUninit<FrontEnd>>; 2]);
+
+// SAFETY: each is used only through its mode's work area, of which there is
+// one at a time.
+unsafe impl Sync for Fronts {}
+
+static FRONTS: Fronts =
+    Fronts([const { core::cell::UnsafeCell::new(MaybeUninit::uninit()) }; 2]);
+
 // ── The work area ───────────────────────────────────────────────────────────
 
 /// Everything a mode's receiver needs while it is on.
@@ -522,7 +546,8 @@ struct Work<P: Mode> {
     monitor: Monitor<P>,
     decoder: Decoder<P>,
     calls: CallsignTable,
-    front: FrontEnd,
+    /// Not in here with the rest: see [`FRONTS`].
+    front: &'static mut FrontEnd,
     backlog: P::Backlog,
 }
 
@@ -542,7 +567,9 @@ fn claim_work<P: Mode>() -> Option<&'static mut Work<P>> {
         Monitor::init(&mut *(core::ptr::addr_of_mut!((*w).monitor) as *mut MaybeUninit<Monitor<P>>));
         core::ptr::addr_of_mut!((*w).decoder).write(Decoder::new());
         core::ptr::addr_of_mut!((*w).calls).write(CallsignTable::new());
-        FrontEnd::init(core::ptr::addr_of_mut!((*w).front), P::RATE_NUM, P::RATE_DEN);
+        let front = FRONTS.0[P::IS_FT4 as usize].get() as *mut FrontEnd;
+        FrontEnd::init(front, P::RATE_NUM, P::RATE_DEN);
+        core::ptr::addr_of_mut!((*w).front).write(&mut *front);
         core::ptr::write_bytes(core::ptr::addr_of_mut!((*w).backlog), 0, 1);
         Some(&mut *w)
     }
@@ -597,6 +624,8 @@ impl FrontEnd {
 
     /// Rebuilds the filters if the rate or offset changed. Returns the state
     /// to report if this rate or offset cannot be received.
+    #[inline(never)]
+    #[unsafe(link_section = ".xip.ft8")]
     fn configure(&mut self, rate: u32, offset_hz: i32) -> Result<(), State> {
         if rate != self.rate {
             self.rate = rate;
@@ -631,6 +660,31 @@ impl FrontEnd {
         Ok(())
     }
 
+    /// Filters interleaved I/Q, 8-bit when `stride` is two bytes and 16-bit
+    /// when it is four, and returns how many audio samples it gave.
+    ///
+    /// Once for both modes and both widths, and in instruction memory unlike
+    /// the rest: it runs for every sample, and during a decode it and the
+    /// decoder would take turns to throw each other out of the cache.
+    #[inline(never)]
+    fn filter(&mut self, iq: &[u8], stride: usize, audio: &mut [f32; AUDIO_CHUNK]) -> usize {
+        let mut n = 0;
+        for s in iq.chunks_exact(stride) {
+            let sample = match *s {
+                [i, q] => demod::from_iq(i, q),
+                [i0, i1, q0, q1] => {
+                    demod::from_iq16(i16::from_le_bytes([i0, i1]), i16::from_le_bytes([q0, q1]))
+                }
+                _ => return n,
+            };
+            if let Some(a) = self.push(sample) {
+                audio[n] = a;
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// One complex sample in, perhaps one audio sample out.
     #[inline(always)]
     fn push(&mut self, sample: C32) -> Option<f32> {
@@ -658,11 +712,17 @@ enum Phase {
 pub struct Receiver {
     ft8: ModeReceiver<Ft8>,
     ft4: ModeReceiver<Ft4>,
+    /// Decoding time earned by the samples received and not yet spent, in
+    /// microseconds. Negative after a step that ran over, which a single step
+    /// of the decoder can do to a short buffer's share.
+    credit_us: i32,
+    /// Whose turn it is when both are decoding.
+    ft4_next: bool,
 }
 
 impl Receiver {
     pub const fn new() -> Self {
-        Self { ft8: ModeReceiver::new(), ft4: ModeReceiver::new() }
+        Self { ft8: ModeReceiver::new(), ft4: ModeReceiver::new(), credit_us: 0, ft4_next: false }
     }
 
     /// Whether there is anything to do: either mode switched on, or still
@@ -673,19 +733,14 @@ impl Receiver {
 
     /// Feeds one buffer of interleaved 8-bit I/Q, as an RTL-SDR sends it.
     pub async fn process(&mut self, iq: &[u8], rate: u32, center_hz: u32) {
-        self.process_with(iq, 2, rate, center_hz, |p| demod::from_iq(p[0], p[1]))
-            .await;
+        self.process_with(iq, 2, rate, center_hz, false).await;
     }
 
-    /// Feeds 16-bit signed I/Q, as a FUNcube Dongle Pro+ sends it.
-    pub async fn process_iq16(&mut self, iq: &[u8], rate: u32, center_hz: u32) {
-        self.process_with(iq, 4, rate, center_hz, |q| {
-            demod::from_iq16(
-                i16::from_le_bytes([q[0], q[1]]),
-                i16::from_le_bytes([q[2], q[3]]),
-            )
-        })
-        .await;
+    /// Feeds 16-bit signed I/Q, as a FUNcube Dongle Pro+ sends it. `behind` is
+    /// whether another packet is waiting already: decoding is then put off,
+    /// since a step can take eleven milliseconds and the queue holds sixteen.
+    pub async fn process_iq16(&mut self, iq: &[u8], rate: u32, center_hz: u32, behind: bool) {
+        self.process_with(iq, 4, rate, center_hz, behind).await;
     }
 
     async fn process_with(
@@ -694,23 +749,34 @@ impl Receiver {
         stride: usize,
         rate: u32,
         center_hz: u32,
-        decode: impl Fn(&[u8]) -> C32,
+        behind: bool,
     ) {
         let utc = utc_ms(Instant::now());
-        let ft8 = self.ft8.take(iq, stride, rate, center_hz, utc, &decode);
-        let ft4 = self.ft4.take(iq, stride, rate, center_hz, utc, &decode);
-        // One budget, shared: two decodes at once must not hold the sample
-        // loop for twice as long.
-        let budget = match (ft8, ft4) {
-            (true, true) => STEP_BUDGET / 2,
-            _ => STEP_BUDGET,
+        let ft8 = self.ft8.take(iq, stride, rate, center_hz, utc);
+        let ft4 = self.ft4.take(iq, stride, rate, center_hz, utc);
+        if !ft8 && !ft4 {
+            self.credit_us = 0;
+            return;
+        }
+        let lasts_us = (iq.len() / stride) as u64 * 1_000_000 / rate.max(1) as u64;
+        let earned = (lasts_us as u32 * DECODE_SHARE_TENTHS / 10) as i32;
+        self.credit_us = (self.credit_us + earned).min(STEP_BUDGET_US);
+        if behind || self.credit_us <= 0 {
+            // Buffers may be waiting, and then nothing else in the loop lets
+            // the network in.
+            let_others_in().await;
+            return;
+        }
+        // In turn when both are decoding, so that no more than one long step
+        // passes without a buffer read.
+        let budget = Duration::from_micros(self.credit_us as u64);
+        self.credit_us -= if ft4 && (self.ft4_next || !ft8) {
+            self.ft4_next = false;
+            self.ft4.decode_some(budget).await
+        } else {
+            self.ft4_next = true;
+            self.ft8.decode_some(budget).await
         };
-        if ft8 {
-            self.ft8.decode_some(budget).await;
-        }
-        if ft4 {
-            self.ft4.decode_some(budget).await;
-        }
     }
 }
 
@@ -773,7 +839,6 @@ impl<P: Mode> ModeReceiver<P> {
         rate: u32,
         center_hz: u32,
         utc: Option<u64>,
-        decode: &impl Fn(&[u8]) -> C32,
     ) -> bool {
         let channel = P::channel();
         if !channel.is_enabled() {
@@ -814,7 +879,7 @@ impl<P: Mode> ModeReceiver<P> {
         }
 
         let started = crate::cycles::now();
-        self.feed(iq, stride, rate, center_hz, utc, decode);
+        self.feed(iq, stride, rate, center_hz, utc);
         crate::cycles::FT8.record(started);
 
         self.phase == Phase::Decoding
@@ -823,8 +888,7 @@ impl<P: Mode> ModeReceiver<P> {
     /// Filters one buffer down to audio and places it: in the waterfall, in
     /// the backlog, or nowhere.
     ///
-    /// Out of line and in flash, like [`run_steps`] and for the same reason;
-    /// it is a small loop that the instruction cache holds.
+    /// Out of line and in flash, like [`run_steps`] and for the same reason.
     #[inline(never)]
     #[unsafe(link_section = ".xip.ft8")]
     fn feed(
@@ -834,7 +898,6 @@ impl<P: Mode> ModeReceiver<P> {
         rate: u32,
         center_hz: u32,
         utc: u64,
-        decode: &impl Fn(&[u8]) -> C32,
     ) {
         let offset = self.dial_hz as i64 - center_hz as i64;
         let offset = offset.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
@@ -856,12 +919,7 @@ impl<P: Mode> ModeReceiver<P> {
         for part in iq.chunks(piece) {
             let mut n = 0;
             if let Some(w) = self.work.as_mut() {
-                for s in part.chunks_exact(stride) {
-                    if let Some(a) = w.front.push(decode(s)) {
-                        audio[n] = a;
-                        n += 1;
-                    }
-                }
+                n = w.front.filter(part, stride, &mut audio);
             }
             self.take_audio(&audio[..n], utc);
         }
@@ -970,10 +1028,12 @@ impl<P: Mode> ModeReceiver<P> {
         self.decode_cycles = 0;
         self.found = 0;
         channel.set_state(State::Decoding);
+        let _ = (crate::cycles::IQ_READ.take(), crate::cycles::FT8.take(), crate::cycles::FT8_YIELD.take());
     }
 
     /// Runs decoder steps for `budget`, then lets the rest of the board in.
-    async fn decode_some(&mut self, budget: Duration) {
+    /// Returns the microseconds the steps took.
+    async fn decode_some(&mut self, budget: Duration) -> i32 {
         let started = crate::cycles::now();
         let mut heard: heapless::Vec<Entry, 8> = heapless::Vec::new();
         let slot_s = (self.slot_ms / 1000) as u32;
@@ -981,7 +1041,8 @@ impl<P: Mode> ModeReceiver<P> {
             Some(w) => run_steps(w, Instant::now() + budget, slot_s, self.dial_hz, &mut heard),
             None => false,
         };
-        self.decode_cycles += crate::cycles::now().wrapping_sub(started) as u64;
+        let spent = crate::cycles::now().wrapping_sub(started) as u64;
+        self.decode_cycles += spent;
         crate::cycles::FT8_DECODE.record(started);
 
         if !heard.is_empty() {
@@ -1002,7 +1063,8 @@ impl<P: Mode> ModeReceiver<P> {
         }
         // Whether or not anything else is waiting, so that a run of buffers
         // that are always ready cannot keep the executor to this task.
-        embassy_futures::yield_now().await;
+        let_others_in().await;
+        crate::cycles::micros(spent) as i32
     }
 
     #[inline(never)]
@@ -1031,6 +1093,18 @@ impl<P: Mode> ModeReceiver<P> {
             );
         }
 
+        let (read, packets) = crate::cycles::IQ_READ.take();
+        let (feed, _) = crate::cycles::FT8.take();
+        let (others, yields) = crate::cycles::FT8_YIELD.take();
+        defmt::info!(
+            "ft8: meanwhile {=u32} packets, {=u64} us reading, {=u64} us filtering, {=u64} us elsewhere in {=u32} yields",
+            packets,
+            crate::cycles::micros(read),
+            crate::cycles::micros(feed),
+            crate::cycles::micros(others),
+            yields
+        );
+
         let Some(w) = self.work.as_mut() else { return };
         w.monitor.reset();
         if self.backlog_len == 0 {
@@ -1057,16 +1131,30 @@ impl<P: Mode> Drop for ModeReceiver<P> {
     }
 }
 
+/// Lets every other task have a few turns, during a decode.
+///
+/// One is not enough. A network packet goes out in up to four pieces, and each
+/// waits for a turn after the one before it: at a turn for every millisecond
+/// of samples, a TCI client got half of its audio.
+async fn let_others_in() {
+    let started = crate::cycles::now();
+    for _ in 0..4 {
+        embassy_futures::yield_now().await;
+    }
+    crate::cycles::FT8_YIELD.record(started);
+}
+
 /// Runs decoder steps until `until`, or until `heard` is full. Returns true
 /// when the slot is finished.
 ///
 /// Out of line and in flash, on purpose. Everything the decoder does --
-/// sync search, soft bits, belief propagation, CRC, unpacking -- is inlined
+/// sync search, soft bits, CRC, unpacking -- is inlined
 /// into whatever calls it, and inlined into the sample loop it took 18 KB of
 /// instruction memory that is not there. Placed in `.xip` it runs from the
 /// QSPI flash through the instruction cache instead, along with everything
 /// inlined into it. The cost is the cache's to absorb: the loops are small
-/// and run many times over.
+/// and run many times over. Belief propagation is the exception, being where
+/// the longest steps are: see `ft8::ldpc::decode`.
 #[inline(never)]
 #[unsafe(link_section = ".xip.ft8")]
 fn run_steps<P: Mode>(

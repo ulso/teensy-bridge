@@ -30,7 +30,10 @@ pub fn parity_errors(bits: &[u8; LDPC_N]) -> usize {
 /// checks it still fails; zero means a valid codeword. Stops at the first
 /// valid codeword, and gives up on an all-zero one, which no real message
 /// produces and noise converges to readily.
-#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
+///
+/// Not in the `.xip` section with the rest: this is the longest thing the
+/// decoder does without a pause, and it is a kilobyte.
+#[inline(never)]
 pub fn decode(llr: &[f32; LDPC_N], max_iterations: usize, bits: &mut [u8; LDPC_N]) -> usize {
     // Messages from each bit to its three checks, and from each check to its
     // (up to) seven bits.
@@ -90,7 +93,7 @@ pub fn decode(llr: &[f32; LDPC_N], max_iterations: usize, bits: &mut [u8; LDPC_N
 }
 
 /// Padé approximant of tanh, clamped where it would overshoot.
-#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
+#[inline(always)]
 fn fast_tanh(x: f32) -> f32 {
     if x < -4.97 {
         return -1.0;
@@ -105,7 +108,7 @@ fn fast_tanh(x: f32) -> f32 {
 }
 
 /// Padé approximant of atanh.
-#[cfg_attr(feature = "xip", unsafe(link_section = ".xip.ft8"))]
+#[inline(always)]
 fn fast_atanh(x: f32) -> f32 {
     let x2 = x * x;
     let a = x * (945.0 + x2 * (-735.0 + x2 * 64.0));

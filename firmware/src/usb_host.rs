@@ -104,7 +104,24 @@ pub type BulkStream = imxrt_usbh::StreamPipe<2, BULK_RING_SLOTS>;
 /// clear sixteen kilobytes it does not need to.
 #[cfg(feature = "funcube")]
 #[unsafe(link_section = ".uninit")]
-static ISO_STREAM_MEMORY: imxrt_usbh::StreamMemory = imxrt_usbh::StreamMemory::new();
+static ISO_STREAM_MEMORY: imxrt_usbh::StreamMemory<ISO_RING_SLOTS, ISO_SLOT_LEN> =
+    imxrt_usbh::StreamMemory::new();
+
+/// Slots in the isochronous ring, each a kilobyte: sixteen milliseconds.
+///
+/// A full-speed isochronous packet is at most 1,023 bytes and there is one a
+/// frame, so a slot is a millisecond whatever its size. Four pages held four
+/// milliseconds, and a FUNcube lost a quarter of its samples while FT8 was
+/// being decoded: a step of that takes three to eleven. The same memory holds four
+/// times as long.
+#[cfg(feature = "funcube")]
+pub const ISO_RING_SLOTS: usize = 16;
+#[cfg(feature = "funcube")]
+pub const ISO_SLOT_LEN: usize = 1024;
+
+/// The isochronous stream a FUNcube is read by.
+#[cfg(feature = "funcube")]
+pub type IsoStream<const N: u8> = imxrt_usbh::StreamPipe<N, ISO_RING_SLOTS, ISO_SLOT_LEN>;
 
 /// Zeroes [`STREAM_MEMORY`]. Must run before the controller is given a pointer
 /// into it, and exactly once.
@@ -273,7 +290,7 @@ pub async fn run(
     let mut stream = unsafe { BulkStream::new(&STREAM_MEMORY, HOST_MEMORY.stream_qh()) };
     #[cfg(feature = "funcube")]
     let mut iso_stream =
-        unsafe { imxrt_usbh::StreamPipe::<2>::new(&ISO_STREAM_MEMORY, HOST_MEMORY.iso_qh()) };
+        unsafe { IsoStream::<2>::new(&ISO_STREAM_MEMORY, HOST_MEMORY.iso_qh()) };
 
     defmt::info!("USB host port powered, waiting for a device");
 

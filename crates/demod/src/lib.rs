@@ -211,6 +211,29 @@ pub fn lowpass(taps: &mut [f32], cutoff: f32) {
     }
 }
 
+/// Adds the products of a run of samples and as many taps, four at a time
+/// where there are four.
+#[inline(always)]
+fn accumulate(mut acc: C32, samples: &[C32], taps: &[f32]) -> C32 {
+    let (samples4, samples1) = samples.as_chunks::<4>();
+    let (taps4, taps1) = taps.as_chunks::<4>();
+    for (s, t) in samples4.iter().zip(taps4) {
+        acc.re += s[0].re * t[0];
+        acc.im += s[0].im * t[0];
+        acc.re += s[1].re * t[1];
+        acc.im += s[1].im * t[1];
+        acc.re += s[2].re * t[2];
+        acc.im += s[2].im * t[2];
+        acc.re += s[3].re * t[3];
+        acc.im += s[3].im * t[3];
+    }
+    for (s, t) in samples1.iter().zip(taps1) {
+        acc.re += s.re * t;
+        acc.im += s.im * t;
+    }
+    acc
+}
+
 /// A decimating FIR over complex samples.
 ///
 /// Only computes an output for samples it keeps, so the cost is the output
@@ -241,7 +264,10 @@ impl<const TAPS: usize> FirDecimator<TAPS> {
     #[inline]
     pub fn push(&mut self, sample: C32) -> Option<C32> {
         self.history[self.position] = sample;
-        self.position = (self.position + 1) % TAPS;
+        self.position += 1;
+        if self.position == TAPS {
+            self.position = 0;
+        }
 
         self.countdown -= 1;
         if self.countdown != 0 {
@@ -249,15 +275,13 @@ impl<const TAPS: usize> FirDecimator<TAPS> {
         }
         self.countdown = self.factor;
 
-        let mut acc = C32::default();
-        let mut index = self.position;
-        for tap in self.taps.iter() {
-            let s = self.history[index];
-            acc.re += s.re * tap;
-            acc.im += s.im * tap;
-            index = (index + 1) % TAPS;
-        }
-        Some(acc)
+        // Oldest first: from here to the end of the history, then from its
+        // start. As two plain runs, since a wrap to check for at every tap
+        // cost more than the arithmetic.
+        let (newer, older) = self.history.split_at(self.position);
+        let (first, rest) = self.taps.split_at(older.len());
+        let acc = accumulate(C32::default(), older, first);
+        Some(accumulate(acc, newer, rest))
     }
 
     pub fn factor(&self) -> usize {
@@ -295,7 +319,10 @@ impl<const TAPS: usize> RealFirDecimator<TAPS> {
     #[inline]
     pub fn push(&mut self, sample: f32) -> Option<f32> {
         self.history[self.position] = sample;
-        self.position = (self.position + 1) % TAPS;
+        self.position += 1;
+        if self.position == TAPS {
+            self.position = 0;
+        }
 
         self.countdown -= 1;
         if self.countdown != 0 {
@@ -303,11 +330,11 @@ impl<const TAPS: usize> RealFirDecimator<TAPS> {
         }
         self.countdown = self.factor;
 
+        let (newer, older) = self.history.split_at(self.position);
+        let (first, rest) = self.taps.split_at(older.len());
         let mut acc = 0.0;
-        let mut index = self.position;
-        for tap in self.taps.iter() {
-            acc += self.history[index] * tap;
-            index = (index + 1) % TAPS;
+        for (s, tap) in older.iter().zip(first).chain(newer.iter().zip(rest)) {
+            acc += s * tap;
         }
         Some(acc)
     }
@@ -1113,6 +1140,35 @@ impl Mode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The filter against its definition, through every position of the ring.
+    #[test]
+    fn a_decimating_filter_is_the_sum_it_should_be() {
+        const TAPS: usize = 23;
+        let mut taps = [0.0f32; TAPS];
+        lowpass(&mut taps, 0.2);
+        let x: Vec<C32> =
+            (0..300).map(|i| C32::new((i as f32 * 0.7).sin(), (i as f32 * 0.31).cos())).collect();
+        let mut complex = FirDecimator::<TAPS>::new(3, 0.2);
+        let mut real = RealFirDecimator::<TAPS>::new(3, 0.2);
+        let mut outputs = 0;
+        for n in 0..x.len() {
+            let (c, r) = (complex.push(x[n]), real.push(x[n].re));
+            assert_eq!(c.is_some(), (n + 1) % 3 == 0);
+            let (Some(c), Some(r)) = (c, r) else { continue };
+            let (mut re, mut im) = (0.0f32, 0.0f32);
+            for (k, t) in taps.iter().enumerate() {
+                if let Some(i) = (n + 1 + k).checked_sub(TAPS) {
+                    re += x[i].re * t;
+                    im += x[i].im * t;
+                }
+            }
+            assert!((c.re - re).abs() < 1e-5 && (c.im - im).abs() < 1e-5, "at {n}");
+            assert!((r - re).abs() < 1e-5, "at {n}");
+            outputs += 1;
+        }
+        assert_eq!(outputs, 100);
+    }
 
     #[test]
     fn signed_iq_maps_zero_to_zero_and_full_scale_to_about_one() {

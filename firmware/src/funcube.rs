@@ -385,6 +385,18 @@ static EMPTY_READS: AtomicU32 = AtomicU32::new(0);
 /// after [`restart_quiet_stream`].
 static RESTARTS: AtomicU32 = AtomicU32::new(0);
 
+/// Times the ring ran dry because this loop came back too late, each of them
+/// samples lost.
+static OVERRUNS: AtomicU32 = AtomicU32::new(0);
+/// Longest time between taking one packet and asking for the next, in
+/// microseconds, since last read.
+static LONGEST_US: AtomicU32 = AtomicU32::new(0);
+
+/// Overruns since boot, and the longest pass of the loop since last asked.
+pub fn stream_pressure() -> (u32, u32) {
+    (OVERRUNS.load(Ordering::Relaxed), LONGEST_US.swap(0, Ordering::Relaxed))
+}
+
 pub fn stream_restarts() -> u32 {
     RESTARTS.load(Ordering::Relaxed)
 }
@@ -417,7 +429,7 @@ const QUIET_LIMIT: embassy_time::Duration = embassy_time::Duration::from_secs(1)
 async fn restart_quiet_stream<const N: u8>(
     host: &mut imxrt_usbh::HostController<N>,
     pipe: &mut imxrt_usbh::ControlPipe<N>,
-    stream: &mut imxrt_usbh::StreamPipe<N>,
+    stream: &mut crate::usb_host::IsoStream<N>,
     endpoint: Endpoint,
     iso: &imxrt_usbh::IsoEndpoint,
     attempts: u8,
@@ -433,7 +445,7 @@ async fn restart_quiet_stream<const N: u8>(
         usbcmd,
         usbsts
     );
-    let restart = |stream: &mut imxrt_usbh::StreamPipe<N>| {
+    let restart = |stream: &mut crate::usb_host::IsoStream<N>| {
         stream.stop();
         stream.start_periodic(
             endpoint,
@@ -477,7 +489,7 @@ async fn restart_quiet_stream<const N: u8>(
 pub async fn stream_iq<const N: u8>(
     host: &mut imxrt_usbh::HostController<N>,
     pipe: &mut imxrt_usbh::ControlPipe<N>,
-    stream: &mut imxrt_usbh::StreamPipe<N>,
+    stream: &mut crate::usb_host::IsoStream<N>,
     endpoint: Endpoint,
     iso: imxrt_usbh::IsoEndpoint,
 ) {
@@ -512,7 +524,8 @@ pub async fn stream_iq<const N: u8>(
     // a FUNcube, so the buffer FT8 borrows from it is free.
     let mut ft8 = crate::ft8_rx::Receiver::new();
 
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; crate::usb_host::ISO_SLOT_LEN];
+    let mut overruns = stream.overruns();
     let mut window = embassy_time::Instant::now();
     let mut window_bytes = 0u32;
 
@@ -531,10 +544,12 @@ pub async fn stream_iq<const N: u8>(
     let mut attempts = 0u8;
 
     loop {
-        match stream
+        let asked = crate::cycles::now();
+        let read = stream
             .read(&mut buf, embassy_time::Duration::from_millis(100))
-            .await
-        {
+            .await;
+        crate::cycles::IQ_READ.record(asked);
+        match read {
             Ok(0) => {
                 EMPTY_READS.fetch_add(1, Ordering::Relaxed);
                 let now = embassy_time::Instant::now();
@@ -569,6 +584,9 @@ pub async fn stream_iq<const N: u8>(
                 next_attempt = last_data + QUIET_LIMIT;
                 PACKETS.fetch_add(1, Ordering::Relaxed);
                 window_bytes = window_bytes.wrapping_add(n as u32);
+                let ran_dry = stream.overruns();
+                OVERRUNS.fetch_add(ran_dry.wrapping_sub(overruns), Ordering::Relaxed);
+                overruns = ran_dry;
                 SHORTEST.fetch_min(n as u32, Ordering::Relaxed);
                 LONGEST.fetch_max(n as u32, Ordering::Relaxed);
                 // Only when someone is listening. The chain is not free, and
@@ -579,7 +597,8 @@ pub async fn stream_iq<const N: u8>(
                         .await;
                 }
                 if ft8.is_active() {
-                    ft8.process_iq16(&buf[..n], SAMPLE_RATE_HZ, current_hz()).await;
+                    let behind = stream.is_waiting();
+                    ft8.process_iq16(&buf[..n], SAMPLE_RATE_HZ, current_hz(), behind).await;
                 }
                 if crate::audio::is_listening() {
                     // Timed, because this chain has now overrun the processor
@@ -634,6 +653,7 @@ pub async fn stream_iq<const N: u8>(
                 } else if fft_fill >= spectrum::IQ16_BYTES {
                     fft_fill = 0;
                 }
+                LONGEST_US.fetch_max(last_data.elapsed().as_micros() as u32, Ordering::Relaxed);
             }
             Err(e) => {
                 defmt::warn!("funcube: stream read failed: {}", e);

@@ -95,6 +95,10 @@ pub static ADSB: Meter = Meter::new();
 pub static AIS: Meter = Meter::new();
 /// FT8's channel filter, per buffer of samples.
 pub static FT8: Meter = Meter::new();
+/// Waiting for a FUNcube's next packet, copying it out included.
+pub static IQ_READ: Meter = Meter::new();
+/// Everything else on the board, let in between steps of a decode.
+pub static FT8_YIELD: Meter = Meter::new();
 /// FT8 decoding, per run of steps.
 pub static FT8_DECODE: Meter = Meter::new();
 

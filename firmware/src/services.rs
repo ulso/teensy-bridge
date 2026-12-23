@@ -104,7 +104,7 @@ pub async fn dhcp_server(stack: Stack<'static>) -> ! {
 /// An async function cannot be placed in a section, but its body is inlined
 /// into the one place that polls it, and that can. For services as idle as
 /// DHCP, which is spoken when the cable goes in: instruction memory is full.
-struct FromFlash<'a, F>(Pin<&'a mut F>);
+pub(crate) struct FromFlash<'a, F>(pub(crate) Pin<&'a mut F>);
 
 impl<F: Future> Future for FromFlash<'_, F> {
     type Output = F::Output;
