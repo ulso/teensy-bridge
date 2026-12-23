@@ -22,6 +22,11 @@ use imxrt_ral as ral;
 
 /// `STAT.RDRF`: receive data register full.
 const STAT_RDRF: u32 = 1 << 21;
+/// `STAT`'s receive errors, cleared by writing ones: overrun, noise, framing
+/// and parity.
+const STAT_ERRORS: u32 = 0xf << 16;
+/// The other flags in `STAT` that a one clears, which are left as they are.
+const STAT_OTHER_W1C: u32 = 0b11 << 30 | 1 << 20 | 0b11 << 14;
 /// `CTRL.RE`: receiver enable.
 const CTRL_RE: u32 = 1 << 18;
 
@@ -44,6 +49,15 @@ pub async fn run() -> ! {
 
     loop {
         Timer::after(Duration::from_millis(20)).await;
+
+        // After an overrun nothing more is received until the flag is
+        // cleared. Bytes sent faster than this polls are enough: a radio
+        // program that opened the port to look for a transceiver left the
+        // board deaf to 'b' until its next power cycle.
+        let stat = uart.STAT.read();
+        if stat & STAT_ERRORS != 0 {
+            uart.STAT.write(stat & !STAT_OTHER_W1C);
+        }
 
         while uart.STAT.read() & STAT_RDRF != 0 {
             let byte = (uart.DATA.read() & 0xff) as u8;
