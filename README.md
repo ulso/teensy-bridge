@@ -22,7 +22,7 @@ Everything below runs on a Teensy 4.1 and has been verified on hardware;
 | CDC-ACM serial bridge on TCP 7000 | working |
 | RTL-SDR (RTL2832U + R820T/R828D) and FUNcube Dongle | working |
 | `rtl_tcp` server on TCP 1234 | working, SDR++ and iOS clients |
-| TCI server on TCP 40001, for WSJT-X, JTDX and the like | works against `tools/tci_probe.py`, with audio good enough to decode FT8 from while the board decodes its own; not yet tried with one of those programs. Tuning, mode and 48 kHz audio over one WebSocket; transmitting is refused |
+| TCI server on TCP 40001, for WSJT-X, JTDX and the like | works with qFT8 3.50 on a Mac, which decodes FT8 from it while the board decodes its own; not yet tried with WSJT-X or JTDX. In qFT8 the port goes with the address, `192.168.10.1:40001`. Tuning, mode and 48 kHz audio over one WebSocket; transmitting is refused |
 | Spectrum, waterfall and demodulation (NFM, WFM stereo, AM, USB, LSB, CW) in the browser | working |
 | ADS-B and AIS decoding | working |
 | FT8 decoding (RTL-SDR at 256 kHz, FUNcube at 192 kHz) | runs on the board, slots decode in about 0.6 s; 160 m to 70 cm in the menu, short wave with a FUNcube or an RTL-SDR Blog V4 (through its upconverter). Heard off air with a FUNcube on 160, 80, 40, 20 and 15 m and with the V4 on 40 m, nothing yet on VHF. While it is on, `rtl_tcp` is closed: FT8 borrows its buffer |
