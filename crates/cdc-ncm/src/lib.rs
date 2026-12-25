@@ -598,7 +598,7 @@ impl<'d, D: Driver<'d>> Receiver<'d, D> {
             };
             let sig = u32::from_le_bytes(nth[0..4].try_into().unwrap());
             if sig != SIG_NTH {
-                log_warn!("Received bad NTH sig.");
+                log_warn!("Received bad NTH sig: {}, in an NTB of {}", sig, ntb.len());
                 continue;
             }
             let ndp_idx = u16::from_le_bytes(nth[10..12].try_into().unwrap()) as usize;
@@ -629,7 +629,13 @@ impl<'d, D: Driver<'d>> Receiver<'d, D> {
 
             // Process actual datagram, finally.
             let Some(datagram) = ntb.get(datagram_index..datagram_index + datagram_len) else {
-                log_warn!("NDP has a datagram pointer out of range.");
+                log_warn!(
+                    "NDP has a datagram pointer out of range: {} bytes at {}, in an NTB of {} (NDP at {})",
+                    datagram_len,
+                    datagram_index,
+                    ntb.len(),
+                    ndp_idx
+                );
                 continue;
             };
             buf[..datagram_len].copy_from_slice(datagram);
