@@ -602,10 +602,15 @@ function clickToTune(canvas) {
 clickToTune(trace);
 clickToTune(fall);
 
+let connectedAt = 0, retryTimer = 0;
+
 function connect() {
+  clearTimeout(retryTimer);
+  dropSocket();
   const ws = new WebSocket(`ws://${location.host}/spectrum`);
   ws.binaryType = 'arraybuffer';
   socket = ws;
+  connectedAt = Date.now();
 
   ws.onopen = () => {
     lastFrame = Date.now();
@@ -659,7 +664,8 @@ function connect() {
   const retry = () => {
     el('dot').classList.remove('on');
     el('note').textContent = 'disconnected — retrying';
-    setTimeout(() => { if (!paused) connect(); }, 1000);
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => { if (!paused) connect(); }, 1000);
   };
   ws.onclose = retry;
   ws.onerror = () => ws.close();
@@ -669,17 +675,23 @@ function connect() {
 // kept a tab saying "streaming" for hours with the board long gone from the
 // other end. A socket that has been open but silent for 5 s is dropped and
 // a new one opened.
+//
+// One that never opens gets as long. On an iPad the spectrum did not come
+// back after a visit to another tab until the page was reloaded: nothing
+// watched a connection that hung before it was open, and nothing noticed if
+// the tab became visible without the event that says so.
 const QUIET_MS = 5000;
 setInterval(() => {
-  if (paused || !socket || socket.readyState !== WebSocket.OPEN) return;
-  const quiet = Date.now() - lastFrame;
+  if (paused) { resumeIfVisible(); return; }
+  if (!socket) return;
+  const open = socket.readyState === WebSocket.OPEN;
+  const quiet = Date.now() - (open ? lastFrame : connectedAt);
   if (quiet < QUIET_MS) return;
-  const old = socket;
-  old.onopen = old.onmessage = old.onclose = old.onerror = null;
-  old.close();
-  el('dot').classList.remove('on');
-  el('note').textContent = `no data for ${Math.round(quiet / 1000)} s — reconnecting`;
   connect();
+  el('dot').classList.remove('on');
+  el('note').textContent = open
+    ? `no data for ${Math.round(quiet / 1000)} s — reconnecting`
+    : `no answer for ${Math.round(quiet / 1000)} s — reconnecting`;
 }, 1000);
 
 // A tab nobody can see gets no spectrum: with the display off Safari throttles
@@ -700,6 +712,7 @@ function dropSocket() {
 function pauseIfHidden() {
   if (!document.hidden || paused || audioWs) return;
   paused = true;
+  clearTimeout(retryTimer);
   dropSocket();
   el('dot').classList.remove('on');
   el('note').textContent = 'paused — tab hidden';
